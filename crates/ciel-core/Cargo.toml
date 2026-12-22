@@ -1,0 +1,13 @@
+[package]
+name = "ciel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ciel inference core: local GGUF model engine on top of llama.cpp"
+
+[dependencies]
+llama-cpp-2.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
