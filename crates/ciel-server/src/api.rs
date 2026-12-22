@@ -11,6 +11,7 @@ use axum::{
     Json, Router,
 };
 use ciel_core::engine::Engine;
+use ciel_core::grammar;
 use ciel_core::types::{
     ChatMessage, FinishReason, GenEvent, GenerationParams, GenerationStats, Role,
 };
@@ -114,6 +115,116 @@ fn stop_vec(field: Option<StopField>) -> Vec<String> {
     field.map(StopField::into_vec).unwrap_or_default()
 }
 
+/// How tool calls are handled for one request.
+#[derive(Debug, Clone)]
+enum ToolMode {
+    /// No tools (or `tool_choice: "none"`): plain completion.
+    Off,
+    /// Tools available, the model decides; the output is post-parsed as a
+    /// `{"name": ..., "arguments": {...}}` envelope.
+    Auto,
+    /// `tool_choice: {"function": ...}`: a grammar forces the call envelope.
+    Forced(String),
+}
+
+/// Everything the response paths need to know about tool calling.
+#[derive(Debug, Clone)]
+struct ToolCtx {
+    mode: ToolMode,
+    names: Vec<String>,
+}
+
+/// Deterministic tool manifest injected into the system prompt for `auto`
+/// tool choice. Determinism matters: an identical manifest across turns keeps
+/// the engine's KV-cache prefix reusable.
+fn tool_manifest(tools: &[ToolDef]) -> String {
+    let mut out = String::from(
+        "# Tools\n\
+You have access to the functions listed below. To call one, reply with ONLY a \
+single JSON object in this exact shape, with no other text and no code fences:\n\
+{\"name\": \"<function_name>\", \"arguments\": <arguments_object>}\n\
+If no function call is needed, reply normally.\n\n\
+Available functions:\n",
+    );
+    for t in tools {
+        out.push_str(&format!(
+            "- {}: {}",
+            t.function.name,
+            t.function
+                .description
+                .as_deref()
+                .unwrap_or("(no description)")
+        ));
+        if let Some(p) = &t.function.parameters {
+            out.push_str(&format!("\n  parameters: {p}"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Try to interpret `text` as the tool-call envelope
+/// `{"name": ..., "arguments": {...}}`. Surrounding markdown fences and
+/// stray whitespace are tolerated. Returns `(name, arguments_json)`.
+fn parse_tool_call(text: &str, names: &[String], forced: Option<&str>) -> Option<(String, String)> {
+    let body = strip_fence(text.trim());
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let obj = value.as_object()?;
+    let name = obj.get("name")?.as_str()?.to_string();
+    match forced {
+        Some(f) if name != f => return None,
+        _ => {
+            if !names.is_empty() && !names.iter().any(|n| n == &name) {
+                return None;
+            }
+        }
+    }
+    let arguments = obj.get("arguments")?;
+    if !arguments.is_object() {
+        return None;
+    }
+    Some((name, arguments.to_string()))
+}
+
+/// Strip one surrounding markdown code fence, if present.
+fn strip_fence(s: &str) -> &str {
+    let s = s
+        .strip_prefix("```json")
+        .or_else(|| s.strip_prefix("```"))
+        .unwrap_or(s);
+    let s = s.strip_suffix("```").unwrap_or(s);
+    s.trim()
+}
+
+fn tool_call_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("call_{nanos:x}")
+}
+
+fn make_tool_call(name: String, arguments: String) -> ToolCallOut {
+    ToolCallOut {
+        id: tool_call_id(),
+        kind: "function",
+        function: ToolCallFunction { name, arguments },
+    }
+}
+
+/// One complete tool-call delta (id + name + arguments in a single chunk).
+fn tool_call_delta(name: &str, arguments: &str) -> ToolCallDelta {
+    ToolCallDelta {
+        index: 0,
+        id: Some(tool_call_id()),
+        kind: Some("function"),
+        function: ToolCallFunctionDelta {
+            name: Some(name.to_string()),
+            arguments: Some(arguments.to_string()),
+        },
+    }
+}
+
 // ---------- handlers ----------
 
 /// GET /health
@@ -174,6 +285,125 @@ pub async fn chat_completions(
         Ok(m) => m,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
     };
+
+    // ---- tools / response_format ------------------------------------
+    // Validation happens before the model check: bad input is a 4xx
+    // regardless of engine state.
+    let tools = req.tools.clone().unwrap_or_default();
+    let mut tool_names: Vec<String> = Vec::new();
+    for t in &tools {
+        if t.kind != "function" {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "only tools with `type: \"function\"` are supported",
+                "invalid_request_error",
+            );
+        }
+        let name = t.function.name.trim().to_string();
+        if name.is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "`tools[].function.name` must not be empty",
+                "invalid_request_error",
+            );
+        }
+        if tool_names.contains(&name) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("duplicate tool name: '{name}'"),
+                "invalid_request_error",
+            );
+        }
+        tool_names.push(name);
+    }
+
+    let tool_mode = if tools.is_empty() {
+        ToolMode::Off
+    } else {
+        match &req.tool_choice {
+            Some(ToolChoice::Named(n)) if n == "none" => ToolMode::Off,
+            Some(ToolChoice::Function(f)) => {
+                let name = f.function.name.trim().to_string();
+                if !tool_names.contains(&name) {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("`tool_choice` references unknown tool: '{name}'"),
+                        "invalid_request_error",
+                    );
+                }
+                ToolMode::Forced(name)
+            }
+            _ => ToolMode::Auto,
+        }
+    };
+
+    let mut grammar_spec = match req.response_format {
+        Some(ResponseFormat::JsonObject) => Some(grammar::json_object_grammar()),
+        Some(ResponseFormat::JsonSchema { ref json_schema }) => {
+            match grammar::json_schema_grammar(&json_schema.schema.to_string()) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid `response_format.json_schema`: {e}"),
+                        "invalid_request_error",
+                    )
+                }
+            }
+        }
+        _ => None,
+    };
+    // A forced tool call constrains the output to the call envelope and takes
+    // precedence over `response_format`.
+    if let ToolMode::Forced(name) = &tool_mode {
+        let parameters = tools
+            .iter()
+            .find(|t| t.function.name.trim() == *name)
+            .and_then(|t| t.function.parameters.clone())
+            .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+        let envelope = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "enum": [name.as_str()] },
+                "arguments": parameters,
+            },
+            "required": ["name", "arguments"],
+            "additionalProperties": false,
+        });
+        match grammar::json_schema_grammar(&envelope.to_string()) {
+            Ok(g) => grammar_spec = Some(g),
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("tool `parameters` schema is not usable as a grammar: {e}"),
+                    "invalid_request_error",
+                )
+            }
+        }
+    }
+
+    // `auto` mode: the model is not grammar-constrained (it may also answer
+    // in plain text), so inject the tool manifest into the system prompt.
+    let mut messages = messages;
+    if matches!(tool_mode, ToolMode::Auto) {
+        let manifest = tool_manifest(&tools);
+        if messages.first().map(|m| m.role == Role::System) == Some(true) {
+            messages[0].content = format!("{manifest}\n\n{}", messages[0].content);
+        } else {
+            messages.insert(
+                0,
+                ChatMessage {
+                    role: Role::System,
+                    content: manifest,
+                },
+            );
+        }
+    }
+    let tool_ctx = ToolCtx {
+        mode: tool_mode,
+        names: tool_names,
+    };
+
     let status = match state.engine.status().await {
         Ok(s) => s,
         Err(e) => {
@@ -202,6 +432,7 @@ pub async fn chat_completions(
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
         use_template: true,
+        grammar: grammar_spec,
     };
     let name = req.model.unwrap_or_else(|| {
         status
@@ -211,9 +442,9 @@ pub async fn chat_completions(
     });
 
     if req.stream.unwrap_or(false) {
-        stream_chat(state, name, messages, params, req.stream_options)
+        stream_chat(state, name, messages, params, req.stream_options, tool_ctx)
     } else {
-        one_shot_chat(state, name, messages, params).await
+        one_shot_chat(state, name, messages, params, tool_ctx).await
     }
 }
 
@@ -222,6 +453,7 @@ async fn one_shot_chat(
     name: String,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
+    tool_ctx: ToolCtx,
 ) -> Response {
     let id = request_id();
     let created = now();
@@ -256,6 +488,27 @@ async fn one_shot_chat(
         }
     }
 
+    // Tool-call post-processing: in `auto` mode the model may or may not
+    // have produced a call envelope; in `forced` mode the grammar
+    // guarantees one, so a parse failure is a server error.
+    let (content, tool_calls, finish_reason) = match &tool_ctx.mode {
+        ToolMode::Off => (Some(text), None, map_finish(finish)),
+        ToolMode::Auto => match parse_tool_call(&text, &tool_ctx.names, None) {
+            Some((name, args)) => (None, Some(vec![make_tool_call(name, args)]), "tool_calls"),
+            None => (Some(text), None, map_finish(finish)),
+        },
+        ToolMode::Forced(f) => match parse_tool_call(&text, &tool_ctx.names, Some(f)) {
+            Some((name, args)) => (None, Some(vec![make_tool_call(name, args)]), "tool_calls"),
+            None => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "model did not produce a valid tool call",
+                    "server_error",
+                )
+            }
+        },
+    };
+
     let resp = ChatCompletionResponse {
         id,
         object: "chat.completion",
@@ -265,9 +518,10 @@ async fn one_shot_chat(
             index: 0,
             message: ChatMessageResp {
                 role: "assistant",
-                content: text,
+                content,
+                tool_calls,
             },
-            finish_reason: map_finish(finish),
+            finish_reason,
         }],
         usage: usage_from(stats.as_ref()),
     };
@@ -280,6 +534,7 @@ fn stream_chat(
     messages: Vec<ChatMessage>,
     params: GenerationParams,
     stream_options: Option<StreamOptions>,
+    tool_ctx: ToolCtx,
 ) -> Response {
     let id = request_id();
     let created = now();
@@ -298,11 +553,21 @@ fn stream_chat(
         }
     };
 
+    // With tools enabled the completion is buffered and delivered as a
+    // single final delta (a tool call is only complete once its whole
+    // envelope has arrived). Without tools, tokens stream as usual.
+    let buffer_tools = !matches!(tool_ctx.mode, ToolMode::Off);
+    let mut buf = String::new();
+
     let mut first = true;
     let stream = ReceiverStream::new(rx).flat_map(move |ev| {
         let mut out: Vec<Result<String, axum::BoxError>> = Vec::new();
         match ev {
             GenEvent::Token { piece } => {
+                if buffer_tools {
+                    buf.push_str(&piece);
+                    return stream::iter(out);
+                }
                 let delta_role = if first { Some("assistant") } else { None };
                 first = false;
                 let chunk = ChatCompletionChunk {
@@ -315,6 +580,7 @@ fn stream_chat(
                         delta: ChunkDelta {
                             role: delta_role,
                             content: Some(piece),
+                            tool_calls: None,
                         },
                         finish_reason: None,
                     }],
@@ -331,6 +597,77 @@ fn stream_chat(
                 } else {
                     None
                 };
+                if buffer_tools {
+                    let (content, tool_calls, finish_str, err) = match &tool_ctx.mode {
+                        ToolMode::Auto => match parse_tool_call(&buf, &tool_ctx.names, None) {
+                            Some((name, args)) => (
+                                None,
+                                Some(vec![tool_call_delta(&name, &args)]),
+                                "tool_calls",
+                                None,
+                            ),
+                            None => (
+                                Some(std::mem::take(&mut buf)),
+                                None,
+                                map_finish(finish_reason),
+                                None,
+                            ),
+                        },
+                        ToolMode::Forced(f) => {
+                            match parse_tool_call(&buf, &tool_ctx.names, Some(f)) {
+                                Some((name, args)) => (
+                                    None,
+                                    Some(vec![tool_call_delta(&name, &args)]),
+                                    "tool_calls",
+                                    None,
+                                ),
+                                None => (
+                                    None,
+                                    None,
+                                    "stop",
+                                    Some("model did not produce a valid tool call"),
+                                ),
+                            }
+                        }
+                        ToolMode::Off => (
+                            Some(std::mem::take(&mut buf)),
+                            None,
+                            map_finish(finish_reason),
+                            None,
+                        ),
+                    };
+                    if let Some(msg) = err {
+                        let body = ErrorResponse {
+                            error: ErrorBody {
+                                message: msg.to_string(),
+                                kind: "server_error",
+                                code: None,
+                            },
+                        };
+                        out.push(Ok(sse(&serde_json::to_string(&body).unwrap())));
+                        out.push(Ok("data: [DONE]\n\n".to_string()));
+                        return stream::iter(out);
+                    }
+                    let chunk = ChatCompletionChunk {
+                        id: id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: name.clone(),
+                        choices: vec![ChunkChoice {
+                            index: 0,
+                            delta: ChunkDelta {
+                                role: Some("assistant"),
+                                content,
+                                tool_calls,
+                            },
+                            finish_reason: Some(finish_str),
+                        }],
+                        usage,
+                    };
+                    out.push(Ok(sse(&serde_json::to_string(&chunk).unwrap())));
+                    out.push(Ok("data: [DONE]\n\n".to_string()));
+                    return stream::iter(out);
+                }
                 let chunk = ChatCompletionChunk {
                     id: id.clone(),
                     object: "chat.completion.chunk",
@@ -341,6 +678,7 @@ fn stream_chat(
                         delta: ChunkDelta {
                             role: None,
                             content: None,
+                            tool_calls: None,
                         },
                         finish_reason: Some(map_finish(finish_reason)),
                     }],
@@ -679,4 +1017,88 @@ pub fn router(state: SharedState) -> Router {
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names() -> Vec<String> {
+        vec!["get_weather".to_string(), "set_alarm".to_string()]
+    }
+
+    #[test]
+    fn parse_tool_call_plain_envelope() {
+        let text = r#"{"name": "get_weather", "arguments": {"location": "Paris", "days": 3}}"#;
+        let (name, args) = parse_tool_call(text, &names(), None).expect("should parse");
+        assert_eq!(name, "get_weather");
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["location"], "Paris");
+        assert_eq!(v["days"], 3);
+    }
+
+    #[test]
+    fn parse_tool_call_with_code_fence() {
+        // Models often wrap the envelope in a code fence.
+        let text = "```json\n{\"name\": \"set_alarm\", \"arguments\": {\"time\": \"07:00\"}}\n```";
+        let (name, args) = parse_tool_call(text, &names(), None).expect("should parse");
+        assert_eq!(name, "set_alarm");
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["time"], "07:00");
+    }
+
+    #[test]
+    fn parse_tool_call_rejects_unknown_name_in_auto() {
+        let text = r#"{"name": "launch_missiles", "arguments": {}}"#;
+        assert!(parse_tool_call(text, &names(), None).is_none());
+    }
+
+    #[test]
+    fn parse_tool_call_forced_requires_exact_name() {
+        let text = r#"{"name": "set_alarm", "arguments": {}}"#;
+        assert!(parse_tool_call(text, &names(), Some("get_weather")).is_none());
+        assert!(parse_tool_call(text, &names(), Some("set_alarm")).is_some());
+    }
+
+    #[test]
+    fn parse_tool_call_rejects_non_object_arguments() {
+        let text = r#"{"name": "get_weather", "arguments": "Paris"}"#;
+        assert!(parse_tool_call(text, &names(), None).is_none());
+    }
+
+    #[test]
+    fn parse_tool_call_rejects_prose() {
+        assert!(parse_tool_call("I cannot call tools right now.", &names(), None).is_none());
+    }
+
+    #[test]
+    fn tool_manifest_is_deterministic_and_complete() {
+        let tools = vec![
+            ToolDef {
+                kind: "function".into(),
+                function: ToolFunctionDef {
+                    name: "get_weather".into(),
+                    description: Some("Get the weather".into()),
+                    parameters: Some(serde_json::json!({"type": "object"})),
+                },
+            },
+            ToolDef {
+                kind: "function".into(),
+                function: ToolFunctionDef {
+                    name: "set_alarm".into(),
+                    description: None,
+                    parameters: None,
+                },
+            },
+        ];
+        let m1 = tool_manifest(&tools);
+        let m2 = tool_manifest(&tools);
+        assert_eq!(
+            m1, m2,
+            "manifest must be deterministic (KV-cache prefix stability)"
+        );
+        assert!(m1.contains("get_weather"));
+        assert!(m1.contains("set_alarm"));
+        assert!(m1.contains("Get the weather"));
+    }
 }

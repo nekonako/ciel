@@ -60,7 +60,9 @@ Supported request fields: `model`, `messages`, `temperature`, `top_p`, `top_k`, 
 `stop` (string or array; matched sequences are trimmed from the output — OpenAI semantics),
 `max_tokens` / `max_completion_tokens`, `frequency_penalty`, `presence_penalty`,
 `repeat_penalty` (Ciel/Ollama extension), `stream`, `stream_options.include_usage`,
-`n`, `response_format`, `tools`/`tool_choice` (accepted, not yet applied).
+`n`, `response_format` (`json_object` / `json_schema` via GBNF grammar-constrained
+decoding), `tools` + `tool_choice` (`none`/`auto`/`required`/forced function — the model
+replies with a `tool_calls` message in the OpenAI envelope).
 
 Error responses always use the OpenAI envelope: `{"error": {"message", "type", "code"}}`.
 
@@ -87,6 +89,12 @@ and stop-sequence trimming.
   falls back to ChatML otherwise.
 - **Streaming**: tokens are emitted as bytes with UTF-8 boundary protection and stop-sequence
   holdback, so output matches OpenAI semantics even for multi-token stop strings.
+- **KV-cache reuse**: one persistent `LlamaContext` per engine; multi-turn requests reuse the
+  common token prefix (longest-common-prefix resume) and only decode the new suffix. Warm-cache
+  output is bit-identical to a cold prefill. `POST`-side reset is available via the engine API.
+- **Structured output & tools**: `response_format` and forced `tool_choice` compile JSON Schemas
+  to GBNF grammars applied as a sampler mask; `auto` mode injects a deterministic tool manifest
+  into the system prompt and parses the `{"name", "arguments"}` envelope from the reply.
 - **Voice**: `ciel-voice` links `sherpa-onnx` with the `shared` feature (mode `shared`).
   Prebuilt sherpa/ORT static libs are built with GCC 11 + old COW `std::string` ABI, which
   mixes catastrophically with system-GCC-compiled llama.cpp (new SSO ABI) through weak
@@ -94,9 +102,9 @@ and stop-sequence trimming.
   The shared `.so`s stay self-consistent; the build script copies them next to the binary and
   `.cargo/config.toml` adds `$ORIGIN` RUNPATH (ELF targets only) so no `LD_LIBRARY_PATH` is
   needed. Bundle the 3 `.so` files alongside the executable when distributing.
-- **Roadmap**: KV-cache reuse across turns, grammar-constrained output (JSON mode),
-  function/tool calling, vision models, multi-model hot-swap. Frontend undecided: Dioxus
-  desktop-first vs native mobile bindings — core is renderer-agnostic either way.
+- **Roadmap**: vision models, multi-model hot-swap, config file (`ciel.toml`), Dockerfile +
+  systemd unit, CI. Frontend undecided: Dioxus desktop-first vs native mobile bindings — core
+  is renderer-agnostic either way.
 
 ## License
 

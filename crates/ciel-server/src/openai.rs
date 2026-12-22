@@ -35,6 +35,16 @@ pub struct ChatCompletionRequest {
     pub stream: Option<bool>,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
+    /// Structured output mode: `text` (default), `json_object`, or `json_schema`.
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
+    /// Tool definitions for function calling (OpenAI-compatible).
+    #[serde(default)]
+    pub tools: Option<Vec<ToolDef>>,
+    /// Tool choice: `"none"`, `"auto"`, `"required"`, or
+    /// `{"function": {"name": "..."}}` to force a specific tool.
+    #[serde(default)]
+    pub tool_choice: Option<ToolChoice>,
 }
 
 impl ChatCompletionRequest {
@@ -71,6 +81,65 @@ impl StopField {
 pub struct StreamOptions {
     #[serde(default)]
     pub include_usage: Option<bool>,
+}
+
+// ---------- response_format / tools (function calling) ----------
+
+/// `response_format` field: plain text (default), any JSON, or a specific JSON schema.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { json_schema: JsonSchemaDef },
+}
+
+/// The `json_schema` payload of `response_format` (OpenAI `structured outputs`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct JsonSchemaDef {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub strict: Option<bool>,
+    pub schema: serde_json::Value,
+}
+
+/// One tool definition. Only `type: "function"` is supported.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolDef {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionDef,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolFunctionDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// JSON Schema for the arguments object.
+    #[serde(default)]
+    pub parameters: Option<serde_json::Value>,
+}
+
+/// `tool_choice`: either a named mode (`none`/`auto`/`required`) or a forced function.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ToolChoice {
+    Named(String),
+    Function(ToolFunctionChoice),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolFunctionChoice {
+    pub function: ToolFunctionRef,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolFunctionRef {
+    pub name: String,
 }
 
 /// `POST /v1/completions` (legacy) request body.
@@ -132,7 +201,26 @@ pub struct ChatChoice {
 #[derive(Debug, Serialize)]
 pub struct ChatMessageResp {
     pub role: &'static str,
-    pub content: String,
+    /// `null` when the message carries `tool_calls` instead of text.
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallOut>>,
+}
+
+/// A tool call inside a non-streaming chat completion message.
+#[derive(Debug, Serialize)]
+pub struct ToolCallOut {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub function: ToolCallFunction,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToolCallFunction {
+    pub name: String,
+    /// JSON-encoded arguments object (a string on the wire, per OpenAI).
+    pub arguments: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +248,27 @@ pub struct ChunkDelta {
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+/// One tool-call delta inside a streaming chunk.
+#[derive(Debug, Serialize)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    pub function: ToolCallFunctionDelta,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToolCallFunctionDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
