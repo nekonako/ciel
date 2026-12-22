@@ -2,7 +2,8 @@
 
 Local-first AI server in Rust: load a GGUF model and serve an **OpenAI-compatible API** from it, or point any OpenAI client at a model running elsewhere.
 
-The engine (`ciel-core`) is a pure-Rust wrapper around [llama.cpp](https://github.com/ggml-org/llama.cpp) — no Python, no Electron, no webview. The same core is designed to be embedded later by native UIs (Dioxus, Kotlin/Swift via FFI).
+The engine (`ciel-core`) is a pure-Rust wrapper around [llama.cpp](https://github.com/ggml-org/llama.cpp) — no Python, no Electron, no webview. A Flutter multi-platform app lives in `frontend/` as a thin client over the
+OpenAI-compatible API; the core stays embeddable later via FFI.
 
 ## Crates
 
@@ -103,8 +104,8 @@ and stop-sequence trimming.
   `.cargo/config.toml` adds `$ORIGIN` RUNPATH (ELF targets only) so no `LD_LIBRARY_PATH` is
   needed. Bundle the 3 `.so` files alongside the executable when distributing.
 - **Roadmap**: vision models, multi-model hot-swap, config file (`ciel.toml`), Dockerfile +
-  systemd unit, CI. Frontend undecided: Dioxus desktop-first vs native mobile bindings — core
-  is renderer-agnostic either way.
+  systemd unit, CI. Frontend polish: streaming rendering, conversation persistence, and
+  native mobile bindings once the Flutter app settles.
 
 ## License
 
