@@ -53,8 +53,29 @@ fn download_action(st: AppState, repo: String, filename: String) -> Element {
                 span { class: "dl-pct", "{pct}%" }
             }
         },
-        Some(DownloadState::Done) => rsx! {
-            span { class: "dl-ready", "✓ Ready — serve with --model models/{filename}" }
+        Some(DownloadState::Done) => {
+            let running = st.running_load.read().as_deref() == Some(file_dl.as_str());
+            let loaded = st.loaded_file.read().as_deref() == Some(file_dl.as_str());
+            let load_err = st.load_err.read().clone();
+            rsx! {
+                div { class: "dl-done",
+                    span { class: "dl-ready", "✓ Ready" }
+                    if running {
+                        span { class: "dl-pct", "Loading…" }
+                    } else if loaded {
+                        span { class: "dl-loaded", "✓ Loaded — chat ready" }
+                    } else {
+                        button {
+                            class: "pill-btn sm primary",
+                            onclick: move |_| { st_dl.load_model(&file_dl); },
+                            "Run"
+                        }
+                    }
+                    if let Some(e) = load_err {
+                        span { class: "dl-err-msg", "{e}" }
+                    }
+                }
+            }
         },
         Some(DownloadState::Error(e)) => rsx! {
             div { class: "dl-err",

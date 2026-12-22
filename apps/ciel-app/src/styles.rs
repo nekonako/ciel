@@ -420,6 +420,10 @@ pub const CSS: &str = r#"
   .dl-bar { position: absolute; top: 0; bottom: 0; left: 0; background: var(--primary); opacity: .35; }
   .dl-pct { position: relative; z-index: 1; display: block; text-align: center; font-family: var(--mono); font-size: 10.5px; line-height: 22px; color: var(--text-strong); }
   .dl-ready { font-size: 11.5px; color: var(--success); }
+  .dl-done { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .dl-loaded { font-size: 11.5px; color: var(--success); }
+  .nomodel-bar { display: flex; align-items: center; gap: 10px; margin: 10px 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); font-size: 12px; color: var(--muted); }
+  .nomodel-bar .pill-btn { margin-left: auto; flex-shrink: 0; }
   .dl-err { display: flex; align-items: center; gap: 10px; }
   .dl-err-msg { font-size: 11px; color: var(--danger); max-width: 260px; overflow-wrap: anywhere; }
 

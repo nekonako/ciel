@@ -36,12 +36,19 @@ Flow:
    with human-readable sizes.
 5. Each file row has a **Download** action that calls the local server
    `POST /api/download {repo, file}` (new endpoint; SSE progress events).
-   The row shows a live progress bar, then a "Ready" badge on completion.
+   The row shows a live progress bar, then a "✓ Ready" badge on completion.
    Download state lives in app-level state keyed by `repo/file`, so it
    survives navigating away and back. The server enforces one download at
    a time (409 while busy).
-6. Completed files land in the server's `models/` directory; the row
-   explains how to serve it (`--model models/<file>`).
+6. Ready rows offer a **Run** button that loads the file into the running
+   engine via `POST /api/load {file}` (the row shows "Loading…" while the
+   engine swaps models, then "✓ Loaded — chat ready"). Loading refreshes
+   the served-model list, so the chat composer chip and the token meter
+   pick the model up without a server restart. Load errors render inline
+   in the row.
+7. Completed files land in the server's `models/` directory; a model can
+   also be served by restarting with `--model models/<file>`, but Run
+   covers the whole no-model → download → run → chat flow in one place.
 
 Errors surface inline (server unreachable, HF API failure, 409 busy).
 
@@ -91,6 +98,13 @@ Persistence keys: `ciel.settings`, `ciel.chats`, `ciel.stats`.
   (`progress` / `done` / `error` events). One download at a time via a
   mutex; the download continues server-side even if the UI disconnects.
 - `--models-dir` CLI flag (default `models`) sets the download target.
+- `POST /api/load {file}` — loads a GGUF already present in the models
+  directory into the engine (replacing any loaded model); returns the
+  served model name and context size as JSON.
+- `POST /api/unload` — frees the loaded model.
+- `--model` is optional: the server also starts empty and waits for
+  `/api/load`, which is what makes the in-app download → run → chat flow
+  work without restarting anything.
 - CORS is already permissive, so browser clients on any origin work.
 
 ## 6. Visual language

@@ -88,6 +88,12 @@ pub struct AppState {
     pub server_url: Signal<String>,
     pub stats: Signal<Stats>,
     pub downloads: Signal<HashMap<String, DownloadState>>,
+    /// File currently being loaded into the engine via `POST /api/load`.
+    pub running_load: Signal<Option<String>>,
+    /// File that was loaded successfully last (drives the hub Run button).
+    pub loaded_file: Signal<Option<String>>,
+    /// Error from the most recent load attempt, shown in the hub.
+    pub load_err: Signal<Option<String>>,
 }
 
 impl AppState {
@@ -155,13 +161,64 @@ impl AppState {
     pub fn reconnect(&self) {
         let c = self.client.clone();
         let u = self.server_url.read().clone();
-        let (models, model, error, ctx) = (self.models, self.model, self.error, self.ctx);
+        let (models, model, error, ctx, loaded) = (
+        self.models,
+        self.model,
+        self.error,
+        self.ctx,
+        self.loaded_file,
+    );
         spawn(async move {
-            refresh(c, u, models, model, error, ctx).await;
+            refresh(c, u, models, model, error, ctx, loaded).await;
         });
     }
 
     /// Kick off a server-side download of `repo/file`, tracking SSE progress.
+    /// Load a downloaded GGUF file into the running engine (`POST /api/load`).
+    pub fn load_model(&self, file: &str) {
+        // Signals are Copy handles: copy them out so `&self` stays callable.
+        let mut running = self.running_load;
+        let mut err = self.load_err;
+        if running.read().as_deref() == Some(file) {
+            return;
+        }
+        running.set(Some(file.to_string()));
+        err.set(None);
+        let st = self.clone();
+        let file = file.to_string();
+        spawn(async move {
+            let url = format!("{}/api/load", st.server_url.read().trim_end_matches('/'));
+            let outcome: Result<(), String> = async {
+                let resp = st
+                    .client
+                    .post(&url)
+                    .json(&serde_json::json!({ "file": file }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("server unreachable: {e}"))?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(format!("server returned {status}: {text}"));
+                }
+                Ok(())
+            }
+            .await;
+            running.set(None);
+            match outcome {
+                Ok(()) => {
+                    let mut loaded = st.loaded_file;
+                    loaded.set(Some(file));
+                    st.reconnect();
+                }
+                Err(e) => {
+                    let mut err = st.load_err;
+                    err.set(Some(e));
+                }
+            }
+        });
+    }
+
     pub fn start_download(&self, repo: &str, file: &str) {
         let key = format!("{repo}/{file}");
         if matches!(self.downloads.read().get(&key), Some(DownloadState::Running(_))) {
@@ -761,6 +818,11 @@ pub fn App() -> Element {
     let mut code_on = use_signal(|| false);
     let mut voice_notice = use_signal(|| Option::<bool>::None);
 
+    // -- runtime model loading state (hub Run button) --
+    let running_load = use_signal(|| Option::<String>::None);
+    let loaded_file = use_signal(|| Option::<String>::None);
+    let load_err = use_signal(|| Option::<String>::None);
+
     // -- shared state for the hub / library / settings pages --
     let app_state = AppState {
         client: client.clone(),
@@ -774,6 +836,9 @@ pub fn App() -> Element {
         server_url,
         stats,
         downloads,
+        running_load,
+        loaded_file,
+        load_err,
     };
     // Own clone handed to context; `app_state` itself stays alive for the rsx.
     let provided_state = app_state.clone();
@@ -786,7 +851,7 @@ pub fn App() -> Element {
         let c = init_client.clone();
         let u = init_url.clone();
         async move {
-            refresh(c, u, models, model, error, ctx).await;
+            refresh(c, u, models, model, error, ctx, loaded_file).await;
         }
     });
 
@@ -1249,6 +1314,19 @@ pub fn App() -> Element {
                         }
                     }
 
+                    // Shown in both the greeting view and an open chat:
+                    // without a served model there is nothing to talk to.
+                    if models().is_empty() {
+                        div { class: "nomodel-bar",
+                            "No model loaded — fetch one from the Model hub to start chatting."
+                            button {
+                                class: "pill-btn sm",
+                                onclick: move |_| route.set(Route::Hub),
+                                "Open Model hub"
+                            }
+                        }
+                    }
+
                     if let Some(idx) = active() {
                         if let Some(chat) = chats().get(idx) {
                             // ---- chat transcript ----
@@ -1535,11 +1613,17 @@ async fn refresh(
     mut model: Signal<String>,
     mut error: Signal<Option<String>>,
     mut ctx: Signal<usize>,
+    mut loaded: Signal<Option<String>>,
 ) {
     match api::list_models(&client, &url).await {
         Ok(list) => {
             models.set(list);
-            if model().is_empty() && !models().is_empty() {
+            if models().is_empty() {
+                // Nothing served: drop the stale selection so the UI shows
+                // the "no model" state instead of a ghost model chip.
+                model.set(String::new());
+                loaded.set(None);
+            } else if model().is_empty() {
                 model.set(models()[0].clone());
             }
             if let Ok((_, n)) = api::health(&client, &url).await {
