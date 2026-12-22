@@ -10,7 +10,7 @@ use ciel_server::api::{self, ApiState};
 
 /// Boot the router on an ephemeral port; returns the base URL.
 async fn spawn_server(engine: Engine) -> String {
-    let state = Arc::new(ApiState { engine });
+    let state = Arc::new(ApiState::new(engine, "models"));
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

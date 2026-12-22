@@ -41,6 +41,10 @@ struct Args {
     /// Lock the model in RAM
     #[arg(long, default_value_t = false)]
     mlock: bool,
+
+    /// Directory that /api/download writes fetched models into
+    #[arg(long, default_value = "models")]
+    models_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -71,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status.n_ctx
     );
 
-    let state: SharedState = Arc::new(ApiState { engine });
+    let state: SharedState = Arc::new(ApiState::new(engine, args.models_dir));
     let app = api::router(state);
 
     let addr = format!("{}:{}", args.host, args.port);

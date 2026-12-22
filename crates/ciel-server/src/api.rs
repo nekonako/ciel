@@ -16,6 +16,8 @@ use ciel_core::types::{
     ChatMessage, FinishReason, GenEvent, GenerationParams, GenerationStats, Role,
 };
 use futures_util::{stream, StreamExt};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::openai::*;
@@ -24,6 +26,20 @@ pub type SharedState = Arc<ApiState>;
 
 pub struct ApiState {
     pub engine: Engine,
+    /// Directory downloaded models are written to (default: ./models).
+    pub models_dir: std::path::PathBuf,
+    /// Serializes downloads — one file at a time (compare-and-swap flag).
+    pub download_busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ApiState {
+    pub fn new(engine: Engine, models_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            engine,
+            models_dir: models_dir.into(),
+            download_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 // ---------- helpers ----------
@@ -1009,6 +1025,138 @@ pub async fn embeddings(State(state): State<SharedState>, bytes: axum::body::Byt
     Json(resp).into_response()
 }
 
+// ---------- model download ----------
+
+/// Body of `POST /api/download`.
+#[derive(Deserialize)]
+pub struct DownloadRequest {
+    /// Hugging Face repo id, e.g. `bartowski/Qwen2.5-0.5B-Instruct-GGUF`.
+    pub repo: String,
+    /// File name inside the repo, e.g. `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`.
+    pub file: String,
+}
+
+/// True when a file name is safe to join onto the models directory.
+fn valid_model_file(file: &str) -> bool {
+    file.to_ascii_lowercase().ends_with(".gguf")
+        && !file.is_empty()
+        && file != "."
+        && file != ".."
+        && !file.contains('/')
+        && !file.contains('\\')
+        && !file.contains('\0')
+}
+
+/// Releases the single-download flag when dropped (even on panic).
+struct DownloadGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Stream one GGUF file from Hugging Face into `dir`, sending SSE events
+/// (`progress`, `done`, `error`) on `tx`. The download guard is owned by
+/// this task, so the single-download lock is held for its duration.
+async fn run_download(
+    repo: String,
+    file: String,
+    dir: std::path::PathBuf,
+    guard: DownloadGuard,
+    tx: tokio::sync::mpsc::Sender<String>,
+) {
+    let _guard = guard;
+    let result: Result<(), String> = async {
+        let url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            repo.trim_start_matches("https://huggingface.co/"),
+            file
+        );
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let out = dir.join(&file);
+        let resp = reqwest::get(&url)
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let total = resp.content_length().unwrap_or(0);
+        let mut f = tokio::fs::File::create(&out).await.map_err(|e| e.to_string())?;
+        let mut downloaded: u64 = 0;
+        let mut last_sent: u64 = 0;
+        let mut bytes = resp.bytes_stream();
+        while let Some(chunk) = bytes.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            downloaded += chunk.len() as u64;
+            // Emit on every whole percent (when size is known) or every 4 MiB.
+            let step = (total / 100).max(1);
+            let due = (total > 0 && downloaded / step > last_sent / step)
+                || downloaded - last_sent >= 4 << 20;
+            if due {
+                let pct = if total > 0 { (downloaded * 100 / total).min(100) } else { 0 };
+                let event = serde_json::json!({ "downloaded": downloaded, "total": total, "pct": pct });
+                let _ = tx.send(format!("event: progress\ndata: {event}\n\n")).await;
+                last_sent = downloaded;
+            }
+        }
+        f.flush().await.map_err(|e| e.to_string())?;
+        drop(f);
+        let event = serde_json::json!({ "path": out.display().to_string(), "bytes": downloaded });
+        let _ = tx.send(format!("event: done\ndata: {event}\n\n")).await;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        let event = serde_json::json!({ "error": e });
+        let _ = tx.send(format!("event: error\ndata: {event}\n\n")).await;
+    }
+}
+
+/// POST /api/download — fetch a GGUF file from Hugging Face into the
+/// server's models directory, reporting progress over SSE.
+///
+/// Responds 409 while another download is in flight. The download keeps
+/// running server-side even if the client disconnects.
+pub async fn download_model(
+    State(state): State<SharedState>,
+    Json(req): Json<DownloadRequest>,
+) -> Response {
+    let repo = req.repo.trim().to_string();
+    let file = req.file.trim().to_string();
+    if repo.is_empty() || !valid_model_file(&file) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "repo required; file must be a .gguf file name" })),
+        )
+            .into_response();
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    if state
+        .download_busy
+        .compare_exchange(false, true, SeqCst, SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "a download is already in progress" })),
+        )
+            .into_response();
+    }
+    let guard = DownloadGuard(state.download_busy.clone());
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let dir = state.models_dir.clone();
+    tokio::spawn(run_download(repo, file, dir, guard, tx));
+    let body = Body::from_stream(
+        ReceiverStream::new(rx).map(|line| Ok::<_, std::io::Error>(axum::body::Bytes::from(line))),
+    );
+    (
+        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
+        body,
+    )
+        .into_response()
+}
+
 // ---------- router ----------
 
 /// Build the full API router. Shared by `main` and integration tests.
@@ -1022,6 +1170,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(legacy_completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/api/download", post(download_model))
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
