@@ -39,6 +39,69 @@ impl Chat {
     }
 }
 
+/// Host part of a backend URL, scheme and port stripped.
+fn url_host(url: &str) -> String {
+    url.trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string()
+}
+
+/// Hosts that only resolve to the machine running the browser.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    is_loopback_host(&url_host(url))
+}
+
+/// Hostname the page itself was served from, web builds only.
+#[cfg(target_arch = "wasm32")]
+fn page_host() -> Option<String> {
+    web_sys::window()
+        .and_then(|w| w.location().hostname().ok())
+        .filter(|h| !h.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn page_host() -> Option<String> {
+    None
+}
+
+/// Backend URL used when nothing sensible was saved: the host serving this
+/// page on port 8080, so opening the UI through a Tailscale/LAN address
+/// works without any configuration. Loopback is the last fallback.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn default_server_url() -> String {
+    page_host()
+        .map(|h| format!("http://{h}:8080"))
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_server_url() -> String {
+    "http://127.0.0.1:8080".to_string()
+}
+
+/// First-launch backend URL. A saved setting wins, except a loopback one
+/// seen from a remote page: 127.0.0.1 can never be the server there, so the
+/// page's own host is used instead (the saved value stays untouched until
+/// the user saves again, and Settings shows what is actually in effect).
+fn initial_server_url() -> String {
+    let saved = store::load_json::<SavedSettings>(store::KEY_SETTINGS).map(|s| s.server_url);
+    let saved = match (&saved, page_host()) {
+        (Some(u), Some(h)) if !is_loopback_host(&h) && is_loopback_url(u) => None,
+        _ => saved,
+    };
+    saved.unwrap_or_else(default_server_url)
+}
+
 /// Epoch seconds — Chat.updated timestamps.
 fn now_epoch() -> i64 {
     chrono::Local::now().timestamp()
@@ -195,7 +258,9 @@ impl AppState {
                     .json(&serde_json::json!({ "file": file }))
                     .send()
                     .await
-                    .map_err(|e| format!("server unreachable: {e}"))?;
+                    .map_err(|e| {
+                        format!("cannot reach {url} ({e}) — check the backend URL in Settings")
+                    })?;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
@@ -238,7 +303,9 @@ impl AppState {
                     .json(&payload)
                     .send()
                     .await
-                    .map_err(|e| format!("server unreachable: {e}"))?;
+                    .map_err(|e| {
+                        format!("cannot reach {url} ({e}) — check the backend URL in Settings")
+                    })?;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
@@ -776,11 +843,7 @@ pub fn App() -> Element {
     let mut route = use_signal(|| Route::Chat);
     let mut stats = use_signal(|| store::load_json::<Stats>(store::KEY_STATS).unwrap_or_default());
     let downloads = use_signal(HashMap::<String, DownloadState>::new);
-    let server_url = use_signal(|| {
-        store::load_json::<SavedSettings>(store::KEY_SETTINGS)
-            .map(|s| s.server_url)
-            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
-    });
+    let server_url = use_signal(initial_server_url);
     let client = use_hook(reqwest::Client::new);
 
     // -- configuration panel state --

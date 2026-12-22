@@ -37,4 +37,4 @@ urlencoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 # window().inner_width() drives the initial sidebar state (drawer vs. in-flow);
 # window().local_storage() persists chats, settings and stats.
-web-sys = { version = "0.3", features = ["Window", "Storage", "Document", "Element"] }
+web-sys = { version = "0.3", features = ["Window", "Storage", "Document", "Element", "Location"] }

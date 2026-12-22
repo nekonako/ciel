@@ -25,6 +25,24 @@ fn voice_probe_note() -> Element {
     }
 }
 
+/// One-click fill of the URL field with the host serving this page, for the
+/// case where a saved hostname does not resolve on the current machine.
+#[cfg(target_arch = "wasm32")]
+fn use_page_host_button(mut url: Signal<String>) -> Element {
+    rsx! {
+        button {
+            class: "pill-btn",
+            onclick: move |_| { url.set(crate::app::default_server_url()); },
+            "Use page host"
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn use_page_host_button(_url: Signal<String>) -> Element {
+    rsx! {}
+}
+
 #[derive(Clone)]
 enum TestState {
     Idle,
@@ -111,7 +129,13 @@ pub fn SettingsPage() -> Element {
                         saved_flash.set(false);
                     },
                 }
+                div { class: "settings-note",
+                    "Defaults to the host serving this page on port 8080, so no setup is needed"
+                    " when the UI and ciel-server run on the same machine. A saved loopback URL"
+                    " is ignored while browsing from a remote machine."
+                }
                 div { class: "btn-row",
+                    {use_page_host_button(url)}
                     button { class: "pill-btn", onclick: move |_| do_test(), "Test connection" }
                     button {
                         class: "pill-btn primary",
