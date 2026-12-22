@@ -1,4 +1,29 @@
+# Build artifacts
 /target
-models/
+/dist
+
+# Models (large binaries; fetched via ciel-get or manual download)
+/models
 *.gguf
 *.gguf.part
+*.onnx
+*.bin
+
+# Voice/selftest audio artifacts
+*.wav
+*.pcm
+
+# Secrets & local config
+.env
+.env.*
+*.pem
+*.key
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Logs
+*.log
