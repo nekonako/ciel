@@ -23,20 +23,24 @@ the app.
 
 Flow:
 1. On open, load **trending GGUF models**
-   (`GET https://huggingface.co/api/models?library=gguf&sort=downloads&limit=24`).
+   (`GET https://huggingface.co/api/models?library=gguf&sort=downloads&limit=18`).
 2. Search box queries the same endpoint with `search=<query>` (also
    filtered to GGUF). Results render as a card grid: repo id, download
    count, tag chips.
-3. Clicking a card opens the **detail view** (in-page, with a back
+3. **Pagination**: 18 models per page via `limit=18&skip=<page*18>`; a
+   prev/next pager above the grid shows the current page and result
+   count. "Next" stays disabled once a short page proves there is no
+   more; changing pages scrolls the view back to the top.
+4. Clicking a card opens the **detail view** (in-page, with a back
    button): repo id as title, list of GGUF files from the repo tree API
    with human-readable sizes.
-4. Each file row has a **Download** action that calls the local server
+5. Each file row has a **Download** action that calls the local server
    `POST /api/download {repo, file}` (new endpoint; SSE progress events).
    The row shows a live progress bar, then a "Ready" badge on completion.
    Download state lives in app-level state keyed by `repo/file`, so it
    survives navigating away and back. The server enforces one download at
    a time (409 while busy).
-5. Completed files land in the server's `models/` directory; the row
+6. Completed files land in the server's `models/` directory; the row
    explains how to serve it (`--model models/<file>`).
 
 Errors surface inline (server unreachable, HF API failure, 409 busy).

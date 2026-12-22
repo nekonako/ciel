@@ -101,10 +101,13 @@ pub const CSS: &str = r#"
   .side-foot .icon-btn { margin-left: auto; }
 
   /* ---- main column ---- */
-  .main-col { flex: 1; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  /* The main column owns the page scroll so the scrollbar always sits at
+     the window edge; the top bar sticks while content scrolls underneath. */
+  .main-col { flex: 1; display: flex; flex-direction: column; overflow-x: hidden; overflow-y: auto; position: relative; }
 
   /* top bar: token meter right, sidebar toggle left */
   .topbar2 {
+    position: sticky; top: 0; z-index: 5; background: var(--bg);
     display: flex; align-items: center; padding: 10px 16px; gap: 10px;
   }
   .token-meter { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
@@ -117,7 +120,7 @@ pub const CSS: &str = r#"
   .topbar2 .right { margin-left: auto; display: flex; align-items: center; gap: 4px; }
 
   /* content area */
-  .content { flex: 1; overflow-y: auto; display: flex; flex-direction: column; padding: 0 24px 18px; }
+  .content { flex: 1 0 auto; display: flex; flex-direction: column; padding: 0 24px 18px; }
   .center-col { max-width: 720px; width: 100%; margin: 0 auto; }
 
   .greet {
@@ -371,7 +374,7 @@ pub const CSS: &str = r#"
 
   /* ---- dedicated pages (hub / library / settings) ---- */
   .content.page-hidden { display: none; }
-  .page { flex: 1; overflow-y: auto; padding: 26px 30px 40px; width: 100%; max-width: 1020px; margin: 0 auto; }
+  .page { flex: 1 0 auto; padding: 26px 30px 40px; width: 100%; max-width: 1020px; margin: 0 auto; }
   .page-head { margin-bottom: 20px; }
   .page-title { font-family: var(--font-heading); font-size: 21px; font-weight: 600; color: var(--text-strong); overflow-wrap: anywhere; }
   .page-sub { color: var(--muted); font-size: 13px; margin-top: 5px; line-height: 1.5; }
@@ -390,6 +393,10 @@ pub const CSS: &str = r#"
   }
   .hub-search input:focus { border-color: var(--primary); }
   .hub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; }
+  .pager { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .pager .pg-note { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+  .pill-btn:disabled { opacity: .45; cursor: default; }
+  .pill-btn:disabled:hover { color: var(--muted); border-color: var(--border-soft); }
   .hub-card {
     text-align: left; background: var(--surface); border: 1px solid var(--border-soft); border-radius: 12px;
     padding: 13px 15px; cursor: pointer; font-family: inherit; color: var(--text);

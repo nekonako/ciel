@@ -5,20 +5,34 @@
 
 use dioxus::prelude::*;
 
-use crate::api::{hf_files, hf_search, HubFile, HubModel};
+use crate::api::{hf_files, hf_search, HubFile, HubModel, HUB_PAGE_SIZE};
 use crate::app::{fmt_count, fmt_size, AppState, DownloadState};
+
+/// Scroll the main column back to the top after changing hub pages.
+fn scroll_page_top() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use web_sys::{Document, Element};
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Ok(Some(el)) = doc.query_selector(".main-col") {
+                let _ = el.set_scroll_top(0);
+            }
+        }
+    }
+}
 
 /// Run one Hugging Face search into the given signals.
 async fn run_search(
     st: AppState,
     query: String,
+    page: usize,
     mut results: Signal<Vec<HubModel>>,
     mut busy: Signal<bool>,
     mut load_err: Signal<Option<String>>,
 ) {
     busy.set(true);
     load_err.set(None);
-    match hf_search(&st.client, &query).await {
+    match hf_search(&st.client, &query, page).await {
         Ok(list) => results.set(list),
         Err(e) => load_err.set(Some(e)),
     }
@@ -72,8 +86,9 @@ pub fn HubPage() -> Element {
     let mut files = use_signal(Vec::<HubFile>::new);
     let mut files_busy = use_signal(|| false);
     let files_err = use_signal(|| Option::<String>::None);
+    let mut page = use_signal(|| 0usize);
 
-    // Initial load: trending GGUF repos by downloads.
+    // Initial load: trending GGUF repos by downloads, first page.
     let init_st = st.clone();
     use_future(move || {
         let st = init_st.clone();
@@ -81,18 +96,48 @@ pub fn HubPage() -> Element {
         let busy = busy;
         let load_err = load_err;
         async move {
-            run_search(st, String::new(), results, busy, load_err).await;
+            run_search(st, String::new(), 0, results, busy, load_err).await;
         }
     });
 
     let search_st = st.clone();
     let do_search = move || {
         let q = query.read().clone();
+        // `mut` shadow keeps this closure `Fn` (Signal::set takes &mut self).
+        let mut page_c = page;
+        page_c.set(0);
         let st2 = search_st.clone();
         spawn(async move {
-            run_search(st2, q, results, busy, load_err).await;
+            run_search(st2, q, 0, results, busy, load_err).await;
         });
     };
+
+    // Pager: step one Hugging Face page at a time and scroll back to the top.
+    let pager_st = st.clone();
+    let pager_query = query;
+    let pager_results = results;
+    let pager_busy = busy;
+    let pager_err = load_err;
+    let mut pager_page = page;
+    let page_go = move |delta: i32| {
+        let target = pager_page() as i64 + delta as i64;
+        if target < 0 {
+            return;
+        }
+        if delta > 0 && pager_results().len() < HUB_PAGE_SIZE {
+            return;
+        }
+        let mut pager_page_c = pager_page;
+        pager_page_c.set(target as usize);
+        scroll_page_top();
+        let st2 = pager_st.clone();
+        let q = pager_query.read().clone();
+        spawn(async move {
+            run_search(st2, q, target as usize, pager_results, pager_busy, pager_err).await;
+        });
+    };
+    let page_go_prev = page_go.clone();
+    let page_go_next = page_go.clone();
     // The handler is referenced from two places — give each its own copy.
     let do_search_enter = do_search.clone();
     let do_search_btn = do_search.clone();
@@ -179,6 +224,23 @@ pub fn HubPage() -> Element {
                 }
                 if busy() { div { class: "page-note", "Searching Hugging Face…" } }
                 if let Some(e) = load_err() { div { class: "errorbar inline", "{e}" } }
+                if !busy() && load_err().is_none() && !results().is_empty() {
+                    div { class: "pager",
+                        button {
+                            class: "pill-btn sm",
+                            disabled: page() == 0,
+                            onclick: move |_| page_go_prev(-1),
+                            "← Prev"
+                        }
+                        span { class: "pg-note", "Page {page() + 1} · {results().len()} models" }
+                        button {
+                            class: "pill-btn sm",
+                            disabled: results().len() < HUB_PAGE_SIZE,
+                            onclick: move |_| page_go_next(1),
+                            "Next →"
+                        }
+                    }
+                }
                 div { class: "hub-grid",
                     for m in results().clone() {
                         {

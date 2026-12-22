@@ -249,14 +249,27 @@ pub async fn stream_chat(
     Ok(full)
 }
 
+/// Results returned per Hugging Face hub page (prev/next paging via `skip`).
+pub const HUB_PAGE_SIZE: usize = 18;
+
 /// Search Hugging Face for GGUF model repos (public API, CORS-friendly).
-/// An empty query returns trending GGUF repos sorted by downloads.
-pub async fn hf_search(client: &reqwest::Client, query: &str) -> Result<Vec<HubModel>, String> {
+/// An empty query returns trending GGUF repos sorted by downloads;
+/// `page` selects which HUB_PAGE_SIZE-sized page to fetch.
+pub async fn hf_search(
+    client: &reqwest::Client,
+    query: &str,
+    page: usize,
+) -> Result<Vec<HubModel>, String> {
     let q = urlencoding::encode(query.trim());
+    let skip = page * HUB_PAGE_SIZE;
     let url = if q.is_empty() {
-        "https://huggingface.co/api/models?library=gguf&sort=downloads&limit=24".to_string()
+        format!(
+            "https://huggingface.co/api/models?library=gguf&sort=downloads&limit={HUB_PAGE_SIZE}&skip={skip}"
+        )
     } else {
-        format!("https://huggingface.co/api/models?search={q}&library=gguf&sort=downloads&limit=24")
+        format!(
+            "https://huggingface.co/api/models?search={q}&library=gguf&sort=downloads&limit={HUB_PAGE_SIZE}&skip={skip}"
+        )
     };
     let resp = client
         .get(&url)

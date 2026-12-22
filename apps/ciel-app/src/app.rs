@@ -909,7 +909,7 @@ pub fn App() -> Element {
         hub_busy.set(true);
         let c = search_client.clone();
         spawn(async move {
-            hub_results.set(api::hf_search(&c, &q).await.unwrap_or_default());
+            hub_results.set(api::hf_search(&c, &q, 0).await.unwrap_or_default());
             hub_selected.set(None);
             hub_quants.set(Vec::new());
             hub_busy.set(false);
