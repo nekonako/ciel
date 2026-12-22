@@ -1,0 +1,20 @@
+# rpath "$ORIGIN": sherpa-onnx in `shared` mode copies the runtime .so files
+# (libsherpa-onnx-c-api.so, libonnxruntime.so, etc.) next to the executable in
+# target/{debug,release}/. With $ORIGIN in the RUNPATH the binary finds them
+# without LD_LIBRARY_PATH.
+# SCOPED to ELF targets only (linux/android): $ORIGIN is invalid on Mach-O/PE,
+# and -Wl is rejected by lld-link on Windows. macOS/Windows do not need this
+# (no libstdc++ ABI issue there); when building for those platforms, add the
+# respective [target.*] sections (e.g. @loader_path for macOS).
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]

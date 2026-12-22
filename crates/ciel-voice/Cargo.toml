@@ -1,0 +1,42 @@
+[package]
+name = "ciel-voice"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Local voice pipeline: mic -> VAD -> wake word -> STT -> ciel-core LLM -> TTS -> speaker"
+
+[lib]
+name = "ciel_voice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ciel-voice"
+path = "src/main.rs"
+
+[dependencies]
+ciel-core = { path = "../ciel-core" }
+# NOTE: use the `shared` link mode, not `static` (the default).
+# Reason: on Linux the prebuilt static sherpa-onnx/ONNX Runtime libs are
+# compiled with _GLIBCXX_USE_CXX11_ABI=0 (COW strings, GCC 11), while
+# llama.cpp is compiled with the new ABI (GCC 16). std::regex templates
+# (_Scanner<char>, _Compiler<char>, etc.) have IDENTICAL mangled names across
+# ABIs (the string type does not appear in their signatures), so the linker
+# merges weak symbols inconsistently: the constructor writes the 8-byte COW
+# layout while assignment code reads the 32-byte SSO layout -> std::bad_alloc
+# of ~94TB on the first regex compilation (json-schema-to-grammar.cpp).
+# With shared linking, sherpa's C++ code lives inside its own .so
+# (self-consistent) and no longer competes for symbols with llama.cpp in the
+# executable. macOS (libc++) and Windows (MSVC) are unaffected by this ABI
+# issue, but shared mode stays safe and consistent on every platform
+# (android/ios are always shared anyway).
+sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
+cpal = "0.15"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+serde = { workspace = true }
+serde_json = "1"
+tokio = { workspace = true }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,94 @@
+//! Configuration for the voice pipeline.
+
+use std::path::{Path, PathBuf};
+
+/// Where the voice models live.
+#[derive(Debug, Clone)]
+pub struct ModelPaths {
+    /// Silero VAD onnx model.
+    pub vad: PathBuf,
+    /// Offline ASR model directory (e.g. whisper int8): needs encoder/decoder/tokens.
+    pub asr_dir: PathBuf,
+    /// TTS model directory (VITS/Piper style): needs model.onnx, tokens.txt, ...
+    pub tts_dir: PathBuf,
+}
+
+impl ModelPaths {
+    /// Default layout under a base models directory:
+    /// `<base>/vad/silero_vad.onnx`, `<base>/asr/<name>/*`, `<base>/tts/<name>/*`.
+    pub fn standard(base: impl AsRef<Path>) -> Self {
+        let base = base.as_ref();
+        Self {
+            vad: base.join("vad").join("silero_vad.onnx"),
+            asr_dir: base.join("asr").join("whisper-tiny-int8"),
+            tts_dir: base.join("tts").join("default"),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let missing = |p: &Path| format!("missing model path: {}", p.display());
+        if !self.vad.exists() {
+            return Err(missing(&self.vad));
+        }
+        for f in ["model.onnx", "tokens.txt"] {
+            let p = self.tts_dir.join(f);
+            if !p.exists() {
+                return Err(missing(&p));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Full runtime configuration.
+#[derive(Debug, Clone)]
+pub struct VoiceConfig {
+    pub models: ModelPaths,
+    /// Words that wake the assistant, e.g. ["ciel", "ciel"].
+    pub wake_words: Vec<String>,
+    /// If an utterance is only the wake word(s), stay active for this long (s).
+    pub active_timeout_secs: u64,
+    /// VAD thresholds.
+    pub vad_threshold: f32,
+    pub min_silence_secs: f32,
+    pub min_speech_secs: f32,
+    pub max_speech_secs: f32,
+    /// Sample rate fed to VAD/ASR (resampled from the device rate).
+    pub target_sample_rate: u32,
+    /// LLM generation params for spoken answers (short by default).
+    pub max_answer_tokens: usize,
+    /// System prompt for spoken answers.
+    pub system_prompt: String,
+    /// Optional ASR language hint (None = auto-detect, multilingual whisper).
+    pub asr_language: Option<String>,
+    /// Optional device name substrings (default devices when None).
+    pub mic_device: Option<String>,
+    pub speaker_device: Option<String>,
+    /// TTS voice id (multi-speaker models) and speed.
+    pub tts_sid: i32,
+    pub tts_speed: f32,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            models: ModelPaths::standard("models/voice"),
+            wake_words: vec!["ciel".into(), "ciel".into()],
+            active_timeout_secs: 10,
+            vad_threshold: 0.5,
+            min_silence_secs: 0.35,
+            min_speech_secs: 0.2,
+            max_speech_secs: 15.0,
+            target_sample_rate: 16000,
+            max_answer_tokens: 256,
+            // The LLM must answer in the user's language; the prompt itself stays
+            // English (project-wide docs language) but instructs short spoken answers.
+            system_prompt: "You are Ciel, a local voice assistant. Answer briefly and clearly in 1-3 sentences, in the same language the user speaks, because your answer will be spoken aloud.".to_string(),
+            asr_language: None,
+            mic_device: None,
+            speaker_device: None,
+            tts_sid: 0,
+            tts_speed: 1.05,
+        }
+    }
+}
