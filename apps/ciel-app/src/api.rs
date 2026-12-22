@@ -1,8 +1,13 @@
 //! Minimal OpenAI-compatible HTTP client for the ciel-server API.
 //!
-//! Only the endpoints the chat UI needs are implemented:
-//! * `GET  /v1/models`           — list served model ids
-//! * `POST /v1/chat/completions` — streaming chat over SSE
+//! Endpoints used by the chat UI:
+//! * `GET  /v1/models`            — list served model ids
+//! * `GET  /health`               — server status + context size (token meter)
+//! * `POST /v1/chat/completions`  — streaming chat over SSE
+//!
+//! Plus the public Hugging Face API for the model hub dropdown:
+//! * `GET https://huggingface.co/api/models?search=…`            — model search
+//! * `GET https://huggingface.co/api/models/{id}/tree/main`      — file list
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -14,11 +19,45 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Sampling / generation knobs mirrored from the configuration panel.
+/// Every field is optional — `None` leaves the server default in place.
+#[derive(Default, Clone, Copy)]
+pub struct GenParams {
+    pub temperature: Option<f32>,
+    pub top_k: Option<i32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<usize>,
+    pub repeat_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    /// Sent for forward compatibility; the server ignores it until wired.
+    pub min_p: Option<f32>,
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
     stream: bool,
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Deserialize)]
@@ -32,9 +71,18 @@ struct ModelEntry {
 }
 
 #[derive(Deserialize)]
+struct HealthResponse {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    n_ctx: u32,
+}
+
+#[derive(Deserialize)]
 struct StreamChunk {
     #[serde(default)]
     choices: Vec<Choice>,
+    usage: Option<Usage>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +93,40 @@ struct Choice {
 #[derive(Deserialize)]
 struct Delta {
     content: Option<String>,
+}
+
+/// Token accounting for one generation (sent in the final SSE chunk when
+/// `stream_options.include_usage` is set).
+#[derive(Clone, Copy, Debug)]
+pub struct UsageInfo {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default)]
+    prompt_tokens: usize,
+    #[serde(default)]
+    completion_tokens: usize,
+}
+
+/// A model hit from the Hugging Face search API.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HubModel {
+    pub id: String,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// One file in a Hugging Face repo tree (used to list GGUF quants).
+#[derive(Clone, Debug, Deserialize)]
+pub struct HubFile {
+    pub path: String,
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 /// Fetch the list of model ids the server currently serves.
@@ -65,19 +147,57 @@ pub async fn list_models(client: &reqwest::Client, base_url: &str) -> Result<Vec
     Ok(parsed.data.into_iter().map(|m| m.id).collect())
 }
 
-/// Stream a chat completion, invoking `on_delta` for every content chunk.
-/// Returns the full assistant text once the stream ends.
+/// Fetch server health: served model name + context window size.
+/// A missing/failed payload degrades to `(None, 0)` — the meter just shows 0.
+pub async fn health(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<(Option<String>, usize), String> {
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {url} -> HTTP {}", resp.status()));
+    }
+    let parsed: HealthResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad /health payload: {e}"))?;
+    Ok((parsed.model, parsed.n_ctx as usize))
+}
+
+/// Stream a chat completion, invoking `on_delta` for every content chunk and
+/// `on_usage` once the server reports token usage. Returns the full assistant
+/// text once the stream ends.
 pub async fn stream_chat(
     client: &reqwest::Client,
     base_url: &str,
     model: &str,
     messages: &[ChatMessage],
+    params: &GenParams,
     mut on_delta: impl FnMut(String),
+    mut on_usage: impl FnMut(UsageInfo),
 ) -> Result<String, String> {
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+    let req = ChatRequest {
+        model,
+        messages,
+        stream: true,
+        stream_options: Some(StreamOptions { include_usage: true }),
+        temperature: params.temperature,
+        top_k: params.top_k,
+        top_p: params.top_p,
+        max_tokens: params.max_tokens,
+        repeat_penalty: params.repeat_penalty,
+        presence_penalty: params.presence_penalty,
+        min_p: params.min_p,
+    };
     let resp = client
         .post(&url)
-        .json(&ChatRequest { model, messages, stream: true })
+        .json(&req)
         .send()
         .await
         .map_err(|e| format!("{url}: {e}"))?;
@@ -117,8 +237,43 @@ pub async fn stream_chat(
                     full.push_str(content);
                     on_delta(content.clone());
                 }
+                if let Some(u) = chunk.usage {
+                    on_usage(UsageInfo {
+                        prompt_tokens: u.prompt_tokens,
+                        completion_tokens: u.completion_tokens,
+                    });
+                }
             }
         }
     }
     Ok(full)
+}
+
+/// Search Hugging Face for model repos (public API, CORS-friendly).
+pub async fn hf_search(client: &reqwest::Client, query: &str) -> Result<Vec<HubModel>, String> {
+    let q = urlencoding::encode(query);
+    let url = format!("https://huggingface.co/api/models?search={q}&limit=20");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {url} -> HTTP {}", resp.status()));
+    }
+    resp.json().await.map_err(|e| format!("bad HF payload: {e}"))
+}
+
+/// List files in a Hugging Face repo's `main` branch (recursive).
+pub async fn hf_files(client: &reqwest::Client, repo_id: &str) -> Result<Vec<HubFile>, String> {
+    let url = format!("https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {url} -> HTTP {}", resp.status()));
+    }
+    resp.json().await.map_err(|e| format!("bad HF tree payload: {e}"))
 }

@@ -9,6 +9,7 @@
 
 mod api;
 mod app;
+mod styles;
 
 fn main() {
     dioxus::launch(app::App);

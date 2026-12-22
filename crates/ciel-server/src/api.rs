@@ -228,8 +228,16 @@ fn tool_call_delta(name: &str, arguments: &str) -> ToolCallDelta {
 // ---------- handlers ----------
 
 /// GET /health
-pub async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+///
+/// Besides liveness, reports the loaded model id and its context window so
+/// clients can show a token meter without parsing /v1/models.
+pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
+    let status = state.engine.status().await.ok();
+    Json(serde_json::json!({
+        "status": "ok",
+        "model": status.as_ref().and_then(|s| s.model_name.clone()),
+        "n_ctx": status.as_ref().map(|s| s.n_ctx).unwrap_or(0),
+    }))
 }
 
 /// GET /v1/models
