@@ -13,25 +13,214 @@
 use dioxus::prelude::*;
 
 use crate::api::{self, ChatMessage, GenParams, HubModel, UsageInfo};
+use crate::store;
+use std::collections::HashMap;
 
 /// One chat message.
-#[derive(Clone, Debug, PartialEq)]
-struct Message {
-    role: String,
-    content: String,
-    time: String,
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+    pub time: String,
 }
 
-/// A conversation shown in Recents.
-#[derive(Clone, Debug)]
-struct Chat {
-    title: String,
-    messages: Vec<Message>,
+/// A conversation shown in Recents; persisted to local storage.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Chat {
+    pub title: String,
+    pub messages: Vec<Message>,
+    /// Epoch seconds of the last change — drives Library ordering.
+    pub updated: i64,
 }
 
 impl Chat {
     fn fresh() -> Self {
-        Self { title: "New chat".into(), messages: Vec::new() }
+        Self { title: "New chat".into(), messages: Vec::new(), updated: now_epoch() }
+    }
+}
+
+/// Epoch seconds — Chat.updated timestamps.
+fn now_epoch() -> i64 {
+    chrono::Local::now().timestamp()
+}
+
+/// Top-level view rendered in the main column.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Route {
+    Chat,
+    Hub,
+    Library,
+    Settings,
+}
+
+/// Usage counters persisted across sessions (Library stats strip).
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Stats {
+    pub total_messages: u64,
+    pub total_tokens: u64,
+}
+
+/// Progress of one hub download, keyed by `repo/file` in AppState.
+#[derive(Clone, Debug)]
+pub enum DownloadState {
+    Running(u8),
+    Done,
+    Error(String),
+}
+
+/// Persisted settings blob (store::KEY_SETTINGS).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SavedSettings {
+    pub server_url: String,
+}
+
+/// Shared app state handed to pages via Dioxus context.
+#[derive(Clone)]
+pub struct AppState {
+    pub client: reqwest::Client,
+    pub route: Signal<Route>,
+    pub chats: Signal<Vec<Chat>>,
+    pub active: Signal<Option<usize>>,
+    pub models: Signal<Vec<String>>,
+    pub model: Signal<String>,
+    pub error: Signal<Option<String>>,
+    pub ctx: Signal<usize>,
+    pub server_url: Signal<String>,
+    pub stats: Signal<Stats>,
+    pub downloads: Signal<HashMap<String, DownloadState>>,
+}
+
+impl AppState {
+    /// Start a fresh chat session on the chat route.
+    ///
+    /// Signals are `Copy` handles, so `&self` methods copy them out before
+    /// mutating — every method stays callable from plain `Fn` closures.
+    pub fn new_chat(&self) {
+        let mut active = self.active;
+        let mut error = self.error;
+        let mut route = self.route;
+        active.set(None);
+        error.set(None);
+        route.set(Route::Chat);
+    }
+
+    /// Open conversation `i` on the chat route.
+    pub fn open_chat(&self, i: usize) {
+        if i < self.chats.read().len() {
+            let mut active = self.active;
+            let mut error = self.error;
+            let mut route = self.route;
+            active.set(Some(i));
+            error.set(None);
+            route.set(Route::Chat);
+        }
+    }
+
+    /// Delete conversation `i`, keeping the active selection consistent.
+    pub fn delete_chat(&self, i: usize) {
+        let mut chats = self.chats;
+        chats.write().remove(i);
+        self.persist_chats();
+        let mut active = self.active;
+        if let Some(a) = *self.active.read() {
+            if a == i {
+                active.set(None);
+            } else if a > i {
+                active.set(Some(a - 1));
+            }
+        }
+    }
+
+    /// Persist the chat list (called after mutations that matter).
+    pub fn persist_chats(&self) {
+        let snapshot: Vec<Chat> = self.chats.read().clone();
+        store::save_json(store::KEY_CHATS, &snapshot);
+    }
+
+    /// Persist the usage counters.
+    pub fn persist_stats(&self) {
+        let snapshot: Stats = self.stats.read().clone();
+        store::save_json(store::KEY_STATS, &snapshot);
+    }
+
+    /// Persist a new server URL, switch to it and refetch the model list.
+    pub fn apply_server_url(&self, url: String) {
+        store::save_json(store::KEY_SETTINGS, &SavedSettings { server_url: url.clone() });
+        let mut server_url = self.server_url;
+        server_url.set(url);
+        self.reconnect();
+    }
+
+    /// Refetch models + health from the current server URL.
+    pub fn reconnect(&self) {
+        let c = self.client.clone();
+        let u = self.server_url.read().clone();
+        let (models, model, error, ctx) = (self.models, self.model, self.error, self.ctx);
+        spawn(async move {
+            refresh(c, u, models, model, error, ctx).await;
+        });
+    }
+
+    /// Kick off a server-side download of `repo/file`, tracking SSE progress.
+    pub fn start_download(&self, repo: &str, file: &str) {
+        let key = format!("{repo}/{file}");
+        if matches!(self.downloads.read().get(&key), Some(DownloadState::Running(_))) {
+            return;
+        }
+        let mut downloads = self.downloads;
+        downloads
+            .write()
+            .insert(key.clone(), DownloadState::Running(0));
+        let client = self.client.clone();
+        let url = format!("{}/api/download", self.server_url.read().trim_end_matches('/'));
+        let payload = serde_json::json!({ "repo": repo, "file": file });
+        spawn(async move {
+            let outcome: Result<(), String> = async {
+                let resp = client
+                    .post(&url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| format!("server unreachable: {e}"))?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(format!("server returned {status}: {text}"));
+                }
+                use futures_util::StreamExt;
+                let mut stream = resp.bytes_stream();
+                let mut buf = String::new();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|e| e.to_string())?;
+                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(pos) = buf.find('\n') {
+                        let line = buf[..pos].trim_end().to_string();
+                        buf.drain(..=pos);
+                        let Some(data) = line.strip_prefix("data: ") else {
+                            continue;
+                        };
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                            continue;
+                        };
+                        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                            return Err(err.to_string());
+                        } else if let Some(pct) = v.get("pct").and_then(|p| p.as_u64()) {
+                            downloads.write().insert(key.clone(), DownloadState::Running(pct.min(100) as u8));
+                        } else {
+                            downloads.write().insert(key.clone(), DownloadState::Done);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = outcome {
+                let mut d = downloads.write();
+                if !matches!(d.get(&key), Some(DownloadState::Done)) {
+                    d.insert(key, DownloadState::Error(e));
+                }
+            }
+        });
     }
 }
 
@@ -72,7 +261,7 @@ fn seed_quants() -> Vec<Quant> {
 // ---------------------------------------------------------------------------
 
 /// 1300 -> "1.3k", 409600 -> "409.6k" (token meter).
-fn fmt_k(n: usize) -> String {
+pub fn fmt_k(n: usize) -> String {
     if n >= 1000 {
         let v = n as f64 / 1000.0;
         if (v * 10.0).fract() < 1e-9 {
@@ -86,7 +275,7 @@ fn fmt_k(n: usize) -> String {
 }
 
 /// 2_700_000_000 -> "2.7 GB" (quant sizes).
-fn fmt_size(b: u64) -> String {
+pub fn fmt_size(b: u64) -> String {
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
     if b >= GB {
@@ -109,7 +298,7 @@ fn fmt_num(v: f64) -> String {
 }
 
 /// Compact download counts: 793_400 -> "793.4k".
-fn fmt_count(n: u64) -> String {
+pub fn fmt_count(n: u64) -> String {
     if n >= 1000 {
         let v = n as f64 / 1000.0;
         if v >= 100.0 {
@@ -518,7 +707,7 @@ fn hub_meta(m: &HubModel) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn App() -> Element {
-    let mut chats = use_signal(Vec::<Chat>::new);
+    let mut chats = use_signal(|| store::load_json::<Vec<Chat>>(store::KEY_CHATS).unwrap_or_default());
     let mut active = use_signal(|| Option::<usize>::None);
     let mut input = use_signal(String::new);
     let models = use_signal(Vec::<String>::new);
@@ -527,7 +716,14 @@ pub fn App() -> Element {
     let mut show_sidebar = use_signal(|| wide_viewport());
     let mut streaming = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
-    let mut server_url = use_signal(|| "http://127.0.0.1:8080".to_string());
+    let mut route = use_signal(|| Route::Chat);
+    let mut stats = use_signal(|| store::load_json::<Stats>(store::KEY_STATS).unwrap_or_default());
+    let downloads = use_signal(HashMap::<String, DownloadState>::new);
+    let server_url = use_signal(|| {
+        store::load_json::<SavedSettings>(store::KEY_SETTINGS)
+            .map(|s| s.server_url)
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+    });
     let client = use_hook(reqwest::Client::new);
 
     // -- configuration panel state --
@@ -565,6 +761,24 @@ pub fn App() -> Element {
     let mut code_on = use_signal(|| false);
     let mut voice_notice = use_signal(|| Option::<bool>::None);
 
+    // -- shared state for the hub / library / settings pages --
+    let app_state = AppState {
+        client: client.clone(),
+        route,
+        chats,
+        active,
+        models,
+        model,
+        error,
+        ctx,
+        server_url,
+        stats,
+        downloads,
+    };
+    // Own clone handed to context; `app_state` itself stays alive for the rsx.
+    let provided_state = app_state.clone();
+    use_context_provider(move || provided_state);
+
     // Fetch models + health once on mount.
     let init_client = client.clone();
     let init_url = server_url();
@@ -576,19 +790,10 @@ pub fn App() -> Element {
         }
     });
 
-    // Reconnect when the server URL input is committed with Enter.
-    let reconnect_client = client.clone();
-    let reconnect = move || {
-        let c = reconnect_client.clone();
-        let u = server_url();
-        spawn(async move {
-            refresh(c, u, models, model, error, ctx).await;
-        });
-    };
-
     // Send the current input as a user turn and stream the assistant reply
     // into the active chat (creating one when needed).
     let send_client = client.clone();
+    let send_state = app_state.clone();
     let send = move || {
         let text = input().trim().to_string();
         if text.is_empty() || streaming() {
@@ -608,6 +813,7 @@ pub fn App() -> Element {
         active.set(Some(idx));
 
         let now = now_hhmm();
+        stats.write().total_messages += 1;
         // Title the new chat after its first user message.
         {
             let mut w = chats.write();
@@ -616,6 +822,7 @@ pub fn App() -> Element {
                     chat.title = text.chars().take(48).collect();
                 }
                 chat.messages.push(Message { role: "user".into(), content: text.clone(), time: now.clone() });
+                chat.updated = now_epoch();
             }
         }
         let mut history: Vec<ChatMessage> = Vec::new();
@@ -645,6 +852,7 @@ pub fn App() -> Element {
         let c = send_client.clone();
         let u = server_url();
         let m = model();
+        let st = send_state.clone();
         streaming.set(true);
         spawn(async move {
             let result = api::stream_chat(&c, &u, &m, &history, &params, |delta| {
@@ -658,9 +866,12 @@ pub fn App() -> Element {
                 }
             }, |u: UsageInfo| {
                 usage.set(Some((u.prompt_tokens, u.completion_tokens)));
+                stats.write().total_tokens += (u.prompt_tokens + u.completion_tokens) as u64;
             })
             .await;
             streaming.set(false);
+            st.persist_chats();
+            st.persist_stats();
             if let Err(e) = result {
                 error.set(Some(format!("generation failed: {e}")));
             }
@@ -673,26 +884,8 @@ pub fn App() -> Element {
     let mut send_chat_enter = send.clone();
     let mut send_chat_btn = send.clone();
 
-    let mut open_chat = move |i: usize| {
-        active.set(Some(i));
-        error.set(None);
-    };
-
-    let mut delete_chat = move |i: usize| {
-        chats.write().remove(i);
-        if let Some(a) = active() {
-            if a == i {
-                active.set(None);
-            } else if a > i {
-                active.set(Some(a - 1));
-            }
-        }
-    };
-
-    let mut new_chat = move || {
-        active.set(None);
-        error.set(None);
-    };
+    let st_new = app_state.clone();
+    let new_chat = move || st_new.new_chat();
 
     let mut toggle_sidebar = move || {
         let s = show_sidebar();
@@ -782,11 +975,6 @@ pub fn App() -> Element {
         show_models.set(true);
     };
 
-    let mut open_library = move || {
-        hub_tab.set(HubTab::Local);
-        show_models.set(true);
-    };
-
     // -- configuration actions --
     let mut do_default = move || {
         temp.set(0.7);
@@ -819,6 +1007,11 @@ pub fn App() -> Element {
     };
 
     let online = !models().is_empty();
+    let server_host = server_url()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_string();
     let sidebar_class = if show_sidebar() { "app" } else { "app nosidebar" };
     let used = usage().map(|(p, c)| p + c).unwrap_or(0);
     let pct = if ctx() > 0 { ((used as f64 / ctx() as f64) * 100.0).min(100.0) as usize } else { 0 };
@@ -954,15 +1147,21 @@ pub fn App() -> Element {
                     }
                 }
                 nav { class: "nav",
-                    button { class: "nav-item", onclick: move |_| new_chat(),
+                    button {
+                        class: if route() == Route::Chat { "nav-item active" } else { "nav-item" },
+                        onclick: move |_| new_chat(),
                         {ico_pen("15", "currentColor")}
                         "New chat"
                     }
-                    button { class: "nav-item", onclick: move |_| open_hub(),
+                    button {
+                        class: if route() == Route::Hub { "nav-item active" } else { "nav-item" },
+                        onclick: move |_| route.set(Route::Hub),
                         {ico_grid()}
                         "Model hub"
                     }
-                    button { class: "nav-item", onclick: move |_| open_library(),
+                    button {
+                        class: if route() == Route::Library { "nav-item active" } else { "nav-item" },
+                        onclick: move |_| route.set(Route::Library),
                         {ico_book()}
                         "Library"
                     }
@@ -974,10 +1173,17 @@ pub fn App() -> Element {
                 div { class: "side-label", "Recents" }
                 div { class: "recents",
                     for (i, chat) in chats().clone().into_iter().enumerate() {
-                        div {
-                            class: if active() == Some(i) { "recent active" } else { "recent" },
-                            button { class: "open", title: "{chat.title}", onclick: move |_| open_chat(i), "{chat.title}" }
-                            button { class: "del", title: "Delete", onclick: move |_| delete_chat(i), "×" }
+                        {
+                            // Fresh clones per row: each handler owns its AppState.
+                            let st_open = app_state.clone();
+                            let st_del = app_state.clone();
+                            rsx! {
+                                div {
+                                    class: if active() == Some(i) { "recent active" } else { "recent" },
+                                    button { class: "open", title: "{chat.title}", onclick: move |_| st_open.open_chat(i), "{chat.title}" }
+                                    button { class: "del", title: "Delete", onclick: move |_| st_del.delete_chat(i), "×" }
+                                }
+                            }
                         }
                     }
                 }
@@ -985,20 +1191,14 @@ pub fn App() -> Element {
                     div { class: "avatar", "N" }
                     div { class: "who",
                         div { class: "n", "nekonako" }
-                        input {
-                            class: if online { "s" } else { "s off" },
-                            title: "ciel-server URL — edit and press Enter to reconnect",
-                            value: "{server_url}",
-                            spellcheck: false,
-                            oninput: move |e| server_url.set(e.value()),
-                            onkeydown: move |e: KeyboardEvent| {
-                                if e.key() == Key::Named(NamedKey::Enter) {
-                                    reconnect();
-                                }
-                            },
+                        button {
+                            class: if online { "s on" } else { "s off" },
+                            title: "Backend API — open settings",
+                            onclick: move |_| route.set(Route::Settings),
+                            "{server_host}"
                         }
                     }
-                    button { class: "icon-btn", title: "Settings", aria_label: "Settings", onclick: move |_| toggle_config(),
+                    button { class: "icon-btn", title: "Settings", aria_label: "Settings", onclick: move |_| route.set(Route::Settings),
                         {ico_gear()}
                     }
                 }
@@ -1030,7 +1230,7 @@ pub fn App() -> Element {
                     }
                 }
 
-                div { class: "content",
+                div { class: if route() == Route::Chat { "content" } else { "content page-hidden" },
                     if let Some(reachable) = voice_notice() {
                         div { class: "notice",
                             if reachable {
@@ -1217,10 +1417,24 @@ pub fn App() -> Element {
                         }
                     }
                 }
+                // ---- dedicated pages (hub / library / settings) ----
+                // Rendered as component nodes (not direct calls) so each page
+                // owns its hook scope — switching routes must not reshuffle
+                // App's hook list.
+                if route() != Route::Chat {
+                    if route() == Route::Hub {
+                        crate::pages::hub::HubPage {}
+                    } else if route() == Route::Library {
+                        crate::pages::library::LibraryPage {}
+                    } else if route() == Route::Settings {
+                        crate::pages::settings::SettingsPage {}
+                    }
+                }
+
             }
 
-            // ---- right configuration panel ----
-            if show_config() {
+            // ---- right configuration panel (chat route only) ----
+            if show_config() && route() == Route::Chat {
                 aside { class: "config",
                     div { class: "config-head",
                         {ico_pen("15", "var(--primary)")}
@@ -1307,6 +1521,7 @@ pub fn App() -> Element {
                     }
                 }
             }
+
         }
     }
 }

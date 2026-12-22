@@ -249,10 +249,15 @@ pub async fn stream_chat(
     Ok(full)
 }
 
-/// Search Hugging Face for model repos (public API, CORS-friendly).
+/// Search Hugging Face for GGUF model repos (public API, CORS-friendly).
+/// An empty query returns trending GGUF repos sorted by downloads.
 pub async fn hf_search(client: &reqwest::Client, query: &str) -> Result<Vec<HubModel>, String> {
-    let q = urlencoding::encode(query);
-    let url = format!("https://huggingface.co/api/models?search={q}&limit=20");
+    let q = urlencoding::encode(query.trim());
+    let url = if q.is_empty() {
+        "https://huggingface.co/api/models?library=gguf&sort=downloads&limit=24".to_string()
+    } else {
+        format!("https://huggingface.co/api/models?search={q}&library=gguf&sort=downloads&limit=24")
+    };
     let resp = client
         .get(&url)
         .send()

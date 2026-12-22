@@ -35,5 +35,6 @@ urlencoding = "2"
 # "time not implemented on this platform" (hit on first chat send).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
-# window().inner_width() drives the initial sidebar state (drawer vs. in-flow)
-web-sys = { version = "0.3", features = ["Window"] }
+# window().inner_width() drives the initial sidebar state (drawer vs. in-flow);
+# window().local_storage() persists chats, settings and stats.
+web-sys = { version = "0.3", features = ["Window", "Storage"] }

@@ -9,6 +9,8 @@
 
 mod api;
 mod app;
+mod pages;
+mod store;
 mod styles;
 
 fn main() {
