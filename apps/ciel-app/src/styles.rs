@@ -371,7 +371,7 @@ pub const CSS: &str = r#"
 
   /* ---- dedicated pages (hub / library / settings) ---- */
   .content.page-hidden { display: none; }
-  .page { flex: 1; overflow-y: auto; padding: 26px 30px 40px; width: 100%; max-width: 1020px; }
+  .page { flex: 1; overflow-y: auto; padding: 26px 30px 40px; width: 100%; max-width: 1020px; margin: 0 auto; }
   .page-head { margin-bottom: 20px; }
   .page-title { font-family: var(--font-heading); font-size: 21px; font-weight: 600; color: var(--text-strong); overflow-wrap: anywhere; }
   .page-sub { color: var(--muted); font-size: 13px; margin-top: 5px; line-height: 1.5; }
