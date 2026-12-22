@@ -75,8 +75,9 @@ body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; ba
 .foot .avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--surface2); color: var(--strong); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; }
 .foot .meta { display: flex; flex-direction: column; min-width: 0; }
 .foot .meta .user { font-size: 12.5px; color: var(--text); }
-.foot .meta input.addr { font-size: 10.5px; color: var(--faint); font-family: ui-monospace, monospace; background: none; border: none; padding: 0; width: 100%; }
+.foot .meta input.addr { font-size: 10.5px; color: var(--faint); font-family: ui-monospace, monospace; background: none; border: none; border-bottom: 1px dashed transparent; padding: 0 0 1px; width: 100%; }
 .foot .meta input.addr:focus { outline: none; color: var(--gold); }
+.foot .meta input.addr.off { color: var(--rose); border-bottom-color: var(--rose); }
 
 /* ---- main ---- */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -144,7 +145,12 @@ async fn fetch_models(
                 model.set(models()[0].clone());
             }
         }
-        Err(e) => error.set(Some(format!("could not reach the local server: {e}"))),
+        Err(e) => {
+            // A failed reconnect must clear the stale model list, otherwise
+            // the UI keeps showing the old server as online.
+            models.set(Vec::new());
+            error.set(Some(format!("could not reach the local server: {e}")))
+        }
     }
 }
 
@@ -365,7 +371,7 @@ pub fn App() -> Element {
                     div { class: "meta",
                         span { class: "user", "nekonako" }
                         input {
-                            class: "addr",
+                            class: if models().is_empty() { "addr off" } else { "addr" },
                             title: "ciel-server URL — edit and press Enter to reconnect",
                             value: "{server_url}",
                             spellcheck: false,
