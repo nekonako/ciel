@@ -7,10 +7,11 @@
 //!   contexts are not thread-safe), so a dedicated thread + channels is both
 //!   the simplest and the correct design.
 //!
-//! Each generation creates a fresh `LlamaContext` from the model. That is
-//! stateless per request (which is exactly what an OpenAI-compatible API
-//! wants) at the cost of re-allocating the KV cache per request. Keeping a
-//! long-lived context (and KV reuse across turns) is a planned optimization.
+//! A persistent `LlamaContext` is kept across generations and its KV cache
+//! is reused across turns: when a new request's prompt starts with tokens
+//! already materialized in the cache (the common multi-turn case), only the
+//! new suffix is decoded. See [`KvState`] for the safety argument behind the
+//! context's erased lifetime.
 
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
@@ -18,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -81,6 +83,9 @@ enum Command {
     Status {
         reply: oneshot::Sender<EngineStatus>,
     },
+    ResetCache {
+        reply: oneshot::Sender<()>,
+    },
     Generate {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
@@ -139,6 +144,18 @@ impl Engine {
         reply_rx.await.map_err(|_| CielError::EngineGone)
     }
 
+    /// Drop the KV cache contents so the next generation re-prefills from
+    /// scratch (no cross-turn reuse). The context object itself is kept and
+    /// reused; only the cached token state — and therefore any reuse across
+    /// turns — is discarded. Useful to bound memory growth or to force a
+    /// clean conversation slate.
+    pub async fn reset_kv_cache(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send(Command::ResetCache { reply: reply_tx })?;
+        reply_rx.await.map_err(|_| CielError::EngineGone)?;
+        Ok(())
+    }
+
     /// Start a generation. Returns a receiver of streamed [`GenEvent`]s.
     ///
     /// If the receiver is dropped (e.g. the HTTP client disconnected), the
@@ -192,6 +209,7 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
     };
     let mut model: Option<LlamaModel> = None;
     let mut cfg: Option<ModelConfig> = None;
+    let mut kv = KvState::new();
     let mut status = EngineStatus::default();
 
     while let Ok(cmd) = rx.recv() {
@@ -203,6 +221,8 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
             }
 
             Command::Unload { reply } => {
+                // Order: drop the context before the model it was built from.
+                kv.invalidate();
                 model = None;
                 cfg = None;
                 status = EngineStatus::default();
@@ -214,7 +234,8 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                 cfg: new_cfg,
                 reply,
             } => {
-                // Drop the previous model before loading a new one.
+                // Drop the previous context and model before loading a new one.
+                kv.invalidate();
                 model = None;
                 status = EngineStatus::default();
 
@@ -248,6 +269,12 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                 let _ = reply.send(result);
             }
 
+            Command::ResetCache { reply } => {
+                kv.tokens.clear();
+                tracing::info!("KV cache reset");
+                let _ = reply.send(());
+            }
+
             Command::Generate {
                 messages,
                 params,
@@ -258,10 +285,14 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                     backend.as_mut(),
                     model.as_ref(),
                     cfg.as_ref(),
+                    &mut kv,
                     messages,
                     params,
                     tx,
                 ) {
+                    // KV contents are unknown after a failure; force a fresh
+                    // prefill on the next generation.
+                    kv.tokens.clear();
                     tracing::error!(%e, "generation failed");
                     let _ = tx_for_error.blocking_send(GenEvent::Error {
                         message: e.to_string(),
@@ -276,16 +307,76 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
         }
     }
 
-    // Drop order matters: model/context before the backend.
+    // Drop order matters: context before model, model before backend.
+    drop(kv);
     drop(model);
     drop(backend);
     tracing::info!("engine thread exiting");
+}
+
+/// Persistent inference state: a llama.cpp context (which owns the KV cache)
+/// plus the exact token sequence currently materialized inside it.
+///
+/// # Safety of the erased lifetime
+/// `LlamaContext<'a>` carries its model borrow only as `PhantomData` (zero
+/// sized); the underlying `llama_context` is owned by the wrapper and freed
+/// in its `Drop`. The lifetime is erased to `'static` here, and the ordering
+/// discipline is enforced manually instead: `kv` is always invalidated (which
+/// drops the context) *before* the `LlamaModel` it was built from is
+/// replaced or dropped — see the `Load`/`Unload` arms and the end-of-loop
+/// cleanup in [`engine_main`]. The engine thread is the single owner of both
+/// values, so no aliasing is possible.
+struct KvState {
+    ctx: Option<LlamaContext<'static>>,
+    tokens: Vec<LlamaToken>,
+}
+
+impl KvState {
+    fn new() -> Self {
+        Self {
+            ctx: None,
+            tokens: Vec::new(),
+        }
+    }
+
+    /// Drop the context and forget the cached token sequence.
+    fn invalidate(&mut self) {
+        self.ctx = None;
+        self.tokens.clear();
+    }
+}
+
+/// SAFETY: see [`KvState`]'s docs — the lifetime parameter is phantom-only
+/// and the drop order (context before model) is enforced by `engine_main`.
+unsafe fn erase_ctx_lifetime(ctx: LlamaContext<'_>) -> LlamaContext<'static> {
+    std::mem::transmute(ctx)
+}
+
+/// Length of the longest common prefix of two token sequences.
+fn common_prefix_len(a: &[LlamaToken], b: &[LlamaToken]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .position(|(x, y)| x != y)
+        .unwrap_or_else(|| a.len().min(b.len()))
+}
+
+/// Record the token sequence now materialized in the KV cache: the full
+/// prompt followed by everything decoded during the generation.
+fn update_kv_cache(
+    kv_tokens: &mut Vec<LlamaToken>,
+    prompt: &[LlamaToken],
+    generated: &[LlamaToken],
+) {
+    kv_tokens.clear();
+    kv_tokens.extend_from_slice(prompt);
+    kv_tokens.extend_from_slice(generated);
 }
 
 fn run_generation(
     backend: Option<&mut LlamaBackend>,
     model: Option<&LlamaModel>,
     cfg: Option<&ModelConfig>,
+    kv: &mut KvState,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
     tx: mpsc::Sender<GenEvent>,
@@ -305,7 +396,9 @@ fn run_generation(
     let prompt_token_count = tokens.len();
 
     // Keep prompt + at least one generated token inside the context window.
+    // Left-truncation shifts every position, so it forces a fresh prefill.
     let max_prompt = (n_ctx - 1).max(1) as usize;
+    let mut truncated = false;
     if tokens.len() > max_prompt {
         let excess = tokens.len() - max_prompt;
         tracing::warn!(
@@ -313,25 +406,73 @@ fn run_generation(
             "prompt too long for context window, truncating from the left"
         );
         tokens = tokens.split_off(excess);
+        truncated = true;
     }
 
-    // ---- context ---------------------------------------------------------
-    let mut ctx_params = LlamaContextParams::default()
-        .with_n_ctx(std::num::NonZeroU32::new(n_ctx as u32))
-        .with_n_batch(n_batch);
-    if let Some(t) = cfg.and_then(|c| c.n_threads) {
-        ctx_params = ctx_params.with_n_threads(t);
-    }
-    let mut ctx = model
-        .new_context(backend, ctx_params)
-        .map_err(|e| CielError::Llama(format!("failed to create context: {e}")))?;
-    ctx.clear_kv_cache();
-
-    // ---- sampler ---------------------------------------------------------
-    let mut sampler = if params.temperature <= 0.0 {
-        LlamaSampler::greedy()
+    // ---- KV cache resume decision -----------------------------------------
+    //
+    // `kv.tokens` is the exact token sequence materialized in the persistent
+    // context's KV cache. Chat templates are causal, so a multi-turn request
+    // starts with the same tokens already in the cache (system prompt +
+    // history + the previous assistant reply). Find the longest common
+    // prefix and decode only the suffix.
+    //
+    // Reuse is safe only when the new prompt is at least as long as the
+    // cache (`new_len >= cached_len`): decoding the suffix overwrites the
+    // stale cells in [start..cached_len) and extends the cache. A shorter
+    // new prompt would leave stale cells beyond its length inside the
+    // attention window, so it forces a full re-prefill instead.
+    let new_len = tokens.len();
+    let start = if !truncated && !kv.tokens.is_empty() && new_len >= kv.tokens.len() {
+        common_prefix_len(&kv.tokens, &tokens)
     } else {
-        let mut chain: Vec<LlamaSampler> = Vec::new();
+        0
+    };
+    // Exact-retry edge case: the whole new prompt is already cached
+    // (`start == new_len`). There is nothing to prefill, but the logits
+    // state belongs to the last *generated* token, so re-decode the final
+    // prompt token at its original position to refresh the logits
+    // (one token, KV unchanged).
+    let refresh_logits = start == new_len;
+    let decode_from = if refresh_logits { start - 1 } else { start };
+
+    // ---- persistent context ------------------------------------------------
+    // Created lazily on the first generation and reused afterwards; the
+    // engine thread owns it (see `KvState` for the drop-order discipline).
+    if kv.ctx.is_none() {
+        let mut ctx_params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(n_ctx as u32))
+            .with_n_batch(n_batch);
+        if let Some(t) = cfg.and_then(|c| c.n_threads) {
+            ctx_params = ctx_params.with_n_threads(t);
+        }
+        let c = model
+            .new_context(backend, ctx_params)
+            .map_err(|e| CielError::Llama(format!("failed to create context: {e}")))?;
+        kv.ctx = Some(unsafe { erase_ctx_lifetime(c) });
+    }
+    if start == 0 {
+        // Fresh prefill: wipe whatever the cache still holds.
+        kv.ctx
+            .as_mut()
+            .expect("context created above")
+            .clear_kv_cache();
+    }
+    let ctx = kv.ctx.as_mut().expect("context created above");
+
+    // ---- sampler -----------------------------------------------------------
+    // The grammar (if any) goes first: it masks logits before the other
+    // samplers see them, so constrained output stays valid token by token.
+    let mut chain: Vec<LlamaSampler> = Vec::new();
+    if let Some(g) = &params.grammar {
+        chain.push(
+            LlamaSampler::grammar(model, &g.gbnf, &g.root)
+                .map_err(|e| CielError::Llama(format!("grammar init failed: {e}")))?,
+        );
+    }
+    if params.temperature <= 0.0 {
+        chain.push(LlamaSampler::greedy());
+    } else {
         if params.has_penalties() {
             // Penalty window = the whole context; freq/presence/repeat as given.
             chain.push(LlamaSampler::penalties(
@@ -350,24 +491,43 @@ fn run_generation(
             chain.push(LlamaSampler::top_p(params.top_p, 0));
         }
         chain.push(LlamaSampler::dist(params.seed));
+    }
+    let mut sampler = if chain.len() == 1 {
+        chain.pop().expect("chain has exactly one sampler")
+    } else {
         LlamaSampler::chain_simple(chain)
     };
 
-    // ---- prefill: decode the whole prompt ---------------------------------
+    // ---- prefill: decode the prompt suffix ----------------------------------
+    // Chunked into batches of at most `n_batch` tokens (required for prompts
+    // longer than the batch size); only the very last token of the entire
+    // prefill needs logits for the first sample.
     let mut batch = LlamaBatch::new(n_batch as usize, 1);
-    let last_idx = tokens.len() as i32 - 1;
-    for (i, token) in tokens.iter().enumerate() {
-        batch
-            .add(*token, i as i32, &[0], i as i32 == last_idx)
-            .map_err(|e| CielError::Llama(format!("batch add failed: {e}")))?;
+    let mut pos = decode_from as i32;
+    let last_pos = new_len as i32 - 1;
+    for chunk in tokens[decode_from..new_len].chunks(n_batch as usize) {
+        batch.clear();
+        for (i, tok) in chunk.iter().enumerate() {
+            let p = pos + i as i32;
+            batch
+                .add(*tok, p, &[0], p == last_pos)
+                .map_err(|e| CielError::Llama(format!("batch add failed: {e}")))?;
+        }
+        ctx.decode(&mut batch)
+            .map_err(|e| CielError::Llama(format!("prefill decode failed: {e}")))?;
+        pos += chunk.len() as i32;
     }
-    ctx.decode(&mut batch)
-        .map_err(|e| CielError::Llama(format!("prefill decode failed: {e}")))?;
+    debug_assert_eq!(pos as usize, new_len);
 
-    let start = Instant::now();
-    let mut n_cur = batch.n_tokens();
+    let gen_start = Instant::now();
+    // Next context position: exactly `new_len` — the cache now holds the full
+    // prompt, whether it was prefilled fresh or resumed from the KV cache.
+    let mut n_cur = pos;
     let mut generated = 0usize;
     let mut finish = FinishReason::Length;
+    // Tokens decoded into the KV cache during this generation (stop/EOG
+    // tokens are never decoded), used to update the cache on every exit.
+    let mut decoded_gen: Vec<LlamaToken> = Vec::new();
 
     // Byte buffer + hold-back for OpenAI-compatible stop handling:
     // * never emit bytes that could still be the start of a stop sequence
@@ -390,10 +550,10 @@ fn run_generation(
     // ---- decode loop ------------------------------------------------------
     while generated < params.max_tokens && n_cur < n_ctx {
         // `sample` expects the token index *within the last decoded batch*
-        // (not the context position): prompt_len-1 after prefill, and 0 for
-        // every subsequent single-token batch below.
+        // (not the context position): the last prompt token after prefill,
+        // and 0 for every subsequent single-token batch below.
         let sample_idx = batch.n_tokens() - 1;
-        let token = sampler.sample(&ctx, sample_idx);
+        let token = sampler.sample(ctx, sample_idx);
         sampler.accept(token);
 
         if model.vocab().is_eog(token) {
@@ -425,9 +585,11 @@ fn run_generation(
         let safe = emitted + avail.min(target - emitted);
         if safe > emitted {
             let piece = String::from_utf8(raw[emitted..safe].to_vec()).unwrap_or_default();
-            // Dropped receiver (client disconnected) => abort early.
+            // Dropped receiver (client disconnected) => abort early, but
+            // keep the KV cache consistent with what was decoded.
             if tx.blocking_send(GenEvent::Token { piece }).is_err() {
                 tracing::debug!("generation receiver dropped, aborting");
+                update_kv_cache(&mut kv.tokens, &tokens, &decoded_gen);
                 return Ok(());
             }
             emitted = safe;
@@ -444,20 +606,26 @@ fn run_generation(
         n_cur += 1;
         ctx.decode(&mut batch)
             .map_err(|e| CielError::Llama(format!("decode failed: {e}")))?;
+        decoded_gen.push(token);
     }
 
     // Flush held-back bytes (end of stream: no stop sequence can complete anymore).
     if emitted < raw.len() {
         let rest = String::from_utf8_lossy(&raw[emitted..]).into_owned();
         if tx.blocking_send(GenEvent::Token { piece: rest }).is_err() {
+            update_kv_cache(&mut kv.tokens, &tokens, &decoded_gen);
             return Ok(());
         }
     }
 
-    let elapsed = start.elapsed();
+    // The cache now holds the full prompt plus everything decoded above.
+    update_kv_cache(&mut kv.tokens, &tokens, &decoded_gen);
+
+    let elapsed = gen_start.elapsed();
     let stats = GenerationStats {
         prompt_tokens: prompt_token_count,
         completion_tokens: generated,
+        cached_tokens: start,
         elapsed_ms: elapsed.as_millis() as u64,
         tokens_per_second: generated as f32 / elapsed.as_secs_f32().max(1e-6),
     };
@@ -698,5 +866,24 @@ mod tests {
         let ev = rt().block_on(rx.recv()).unwrap();
         assert!(matches!(ev, GenEvent::Error { .. }));
         engine.shutdown();
+    }
+
+    #[test]
+    fn common_prefix_basics() {
+        let t = |v: &[i32]| v.iter().map(|&x| LlamaToken(x)).collect::<Vec<_>>();
+        assert_eq!(common_prefix_len(&t(&[1, 2, 3]), &t(&[1, 2, 3, 4])), 3);
+        assert_eq!(common_prefix_len(&t(&[1, 2, 3]), &t(&[1, 9, 3])), 1);
+        assert_eq!(common_prefix_len(&t(&[1, 2, 3]), &t(&[9, 2, 3])), 0);
+        assert_eq!(common_prefix_len(&t(&[]), &t(&[1])), 0);
+        assert_eq!(common_prefix_len(&t(&[1, 2]), &t(&[1, 2, 3, 4, 5])), 2);
+        assert_eq!(common_prefix_len(&t(&[7, 7, 7]), &t(&[7, 7, 7])), 3);
+    }
+
+    #[test]
+    fn update_kv_cache_records_prompt_plus_generated() {
+        let t = |v: &[i32]| v.iter().map(|&x| LlamaToken(x)).collect::<Vec<_>>();
+        let mut cached = t(&[9, 9]);
+        update_kv_cache(&mut cached, &t(&[1, 2]), &t(&[3]));
+        assert_eq!(cached, t(&[1, 2, 3]));
     }
 }

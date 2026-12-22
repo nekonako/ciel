@@ -7,6 +7,10 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// Tool result message (OpenAI `role: "tool"`). Rendered verbatim by the
+    /// model's chat template; templates that do not know the role fall back
+    /// to the hand-rolled templates in [`crate::template`].
+    Tool,
 }
 
 impl Role {
@@ -15,6 +19,7 @@ impl Role {
             Role::System => "system",
             Role::User => "user",
             Role::Assistant => "assistant",
+            Role::Tool => "tool",
         }
     }
 
@@ -23,6 +28,7 @@ impl Role {
             "system" => Some(Role::System),
             "user" => Some(Role::User),
             "assistant" => Some(Role::Assistant),
+            "tool" => Some(Role::Tool),
             _ => None,
         }
     }
@@ -41,7 +47,7 @@ mod tests {
 
     #[test]
     fn role_roundtrip() {
-        for role in [Role::System, Role::User, Role::Assistant] {
+        for role in [Role::System, Role::User, Role::Assistant, Role::Tool] {
             // serde roundtrip (note: JSON enum strings are quoted)
             let json = serde_json::to_string(&role).unwrap();
             assert_eq!(json, format!("\"{}\"", role.as_str()));
@@ -49,7 +55,8 @@ mod tests {
             assert_eq!(back, role);
         }
         assert_eq!(Role::parse("USER"), Some(Role::User));
-        assert_eq!(Role::parse("tool"), None);
+        assert_eq!(Role::parse("tool"), Some(Role::Tool));
+        assert_eq!(Role::parse("developer"), None);
     }
 
     #[test]
@@ -66,6 +73,19 @@ mod tests {
         }
         .has_penalties());
     }
+}
+
+/// A constrained-decoding grammar (GBNF) applied during generation.
+///
+/// Built by the server from OpenAI `response_format` fields (see
+/// [`crate::grammar`]); the engine adds it as the first sampler in the chain,
+/// so every sampled token is masked to the grammar.
+#[derive(Debug, Clone)]
+pub struct GrammarSpec {
+    /// The GBNF grammar body.
+    pub gbnf: String,
+    /// Name of the grammar's root rule (usually `"root"`).
+    pub root: String,
 }
 
 /// Sampling / generation parameters (superset of the OpenAI fields).
@@ -92,6 +112,8 @@ pub struct GenerationParams {
     /// When false, the prompt is fed to the model verbatim (no chat template).
     /// Used by the legacy `/v1/completions` endpoint.
     pub use_template: bool,
+    /// Constrained-decoding grammar (`None` = free generation).
+    pub grammar: Option<GrammarSpec>,
 }
 
 impl Default for GenerationParams {
@@ -107,6 +129,7 @@ impl Default for GenerationParams {
             presence_penalty: 0.0,
             repeat_penalty: 1.0,
             use_template: true,
+            grammar: None,
         }
     }
 }
@@ -144,6 +167,8 @@ pub enum FinishReason {
 pub struct GenerationStats {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// Prompt tokens served from the reused KV cache (0 = full prefill).
+    pub cached_tokens: usize,
     pub elapsed_ms: u64,
     pub tokens_per_second: f32,
 }

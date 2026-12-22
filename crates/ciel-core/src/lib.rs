@@ -3,8 +3,8 @@
 //! Local model inference engine for Ciel, built on top of llama.cpp.
 //!
 //! The engine runs llama.cpp on a **dedicated OS thread** that owns the
-//! `LlamaModel` (and creates `LlamaContext` per request, since a context
-//! borrows the model). All interaction happens over channels:
+//! `LlamaModel` and a persistent `LlamaContext` (its KV cache is reused
+//! across turns). All interaction happens over channels:
 //!
 //! * commands go in via `std::sync::mpsc` (Load / Unload / Generate / Status)
 //! * generation events come out via `tokio::sync::mpsc` (`GenEvent` stream)
@@ -33,6 +33,7 @@
 //!```
 pub mod engine;
 pub mod error;
+pub mod grammar;
 pub mod template;
 pub mod types;
 

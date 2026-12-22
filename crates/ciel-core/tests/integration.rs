@@ -161,3 +161,146 @@ async fn embeddings_without_model_errors() {
     assert!(matches!(err, ciel_core::error::CielError::ModelNotLoaded));
     engine.shutdown();
 }
+
+// ---------- KV cache reuse ----------
+
+/// Collect a generation over a full message list, returning the final stats.
+async fn generate_messages(
+    engine: &Engine,
+    messages: Vec<ChatMessage>,
+    params: GenerationParams,
+) -> (String, FinishReason, ciel_core::types::GenerationStats) {
+    let mut rx = engine.generate(messages, params).expect("generate");
+    let mut text = String::new();
+    let mut finish = FinishReason::Length;
+    let mut stats = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            GenEvent::Token { piece } => text.push_str(&piece),
+            GenEvent::Done {
+                stats: s,
+                finish_reason,
+            } => {
+                finish = finish_reason;
+                stats = Some(s);
+            }
+            GenEvent::Error { message } => panic!("generation error: {message}"),
+        }
+    }
+    (text, finish, stats.expect("generation must end with Done"))
+}
+
+fn user(content: &str) -> ChatMessage {
+    ChatMessage {
+        role: Role::User,
+        content: content.into(),
+    }
+}
+
+fn assistant(content: String) -> ChatMessage {
+    ChatMessage {
+        role: Role::Assistant,
+        content,
+    }
+}
+
+#[tokio::test]
+async fn kv_cache_is_reused_across_turns() {
+    let Some(mut engine) = loaded_engine().await else {
+        eprintln!("SKIPPED (set CIEL_TEST_MODEL)");
+        return;
+    };
+    // Turn 1: cold start, nothing cached yet.
+    let (text1, _, stats1) =
+        generate_messages(&engine, vec![user("My name is James Bond.")], greedy()).await;
+    assert_eq!(
+        stats1.cached_tokens, 0,
+        "first request must be a cold prefill"
+    );
+
+    // Turn 2: the conversation history repeats turn 1's prefix, so the KV
+    // cache should serve most of the prompt (the echoed assistant reply may
+    // re-tokenize slightly differently at the boundary, hence `> 0`).
+    let turn2 = vec![
+        user("My name is James Bond."),
+        assistant(text1),
+        user("What is my name? Reply with the name only."),
+    ];
+    let (_, _, stats2) = generate_messages(&engine, turn2, greedy()).await;
+    assert!(
+        stats2.cached_tokens > 0,
+        "expected KV cache reuse on turn 2, got {:?}",
+        stats2
+    );
+    println!("turn2 reused {} cached prompt tokens", stats2.cached_tokens);
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn kv_cache_warm_matches_cold() {
+    let Some(mut engine) = loaded_engine().await else {
+        eprintln!("SKIPPED (set CIEL_TEST_MODEL)");
+        return;
+    };
+    // Greedy decoding, fixed seed: the resumed generation (suffix decode into
+    // a warm KV cache) must produce exactly the same text as a cold full
+    // prefill. On CPU the per-token math is batch-shape independent, so the
+    // results are bit-identical.
+    let (text1, _, _) = generate_messages(&engine, vec![user("Count: 1")], greedy()).await;
+    let turn2 = vec![user("Count: 1"), assistant(text1), user("Count: 2")];
+    let (warm, _, stats_warm) = generate_messages(&engine, turn2.clone(), greedy()).await;
+    assert!(stats_warm.cached_tokens > 0, "expected cache reuse");
+
+    engine.reset_kv_cache().await.expect("reset");
+    let (cold, _, stats_cold) = generate_messages(&engine, turn2, greedy()).await;
+    assert_eq!(
+        stats_cold.cached_tokens, 0,
+        "after reset the prefill is cold"
+    );
+    assert_eq!(warm, cold, "warm KV cache must not change greedy output");
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn chunked_prefill_handles_long_prompts() {
+    let Some(mut engine) = loaded_engine().await else {
+        eprintln!("SKIPPED (set CIEL_TEST_MODEL)");
+        return;
+    };
+    // ~600 words is comfortably more than one 512-token batch; before the
+    // chunked-prefill fix this failed with "batch add failed".
+    let long_prompt = "word ".repeat(600) + "End.";
+    let (text, _, stats) = generate_messages(&engine, vec![user(&long_prompt)], greedy()).await;
+    assert!(
+        stats.prompt_tokens > 512,
+        "prompt must span >1 batch, got {}",
+        stats.prompt_tokens
+    );
+    assert!(!text.trim().is_empty());
+    engine.shutdown();
+}
+
+// ---------- constrained decoding (grammar) ----------
+
+#[tokio::test]
+async fn json_object_mode_produces_valid_json() {
+    let Some(mut engine) = loaded_engine().await else {
+        eprintln!("SKIPPED (set CIEL_TEST_MODEL)");
+        return;
+    };
+    let mut params = greedy();
+    params.max_tokens = 64;
+    params.grammar = Some(ciel_core::grammar::json_object_grammar());
+    let (text, _, _) = generate_messages(
+        &engine,
+        vec![user(
+            "Return a JSON object with the key \"ok\" set to true.",
+        )],
+        params,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("output must be valid JSON ({e}): {text:?}"));
+    assert!(value.is_object(), "expected a JSON object, got {value:?}");
+    engine.shutdown();
+}
