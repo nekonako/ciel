@@ -1,0 +1,29 @@
+# Ciel — common tasks
+#
+#   make test     unit + integration tests (model-gated tests skip)
+#   make e2e      full test suite against a real GGUF model
+#   make release  build optimized binaries
+#   make serve    run the server (MODEL=... to override)
+#   make get      download a model from Hugging Face (REPO=... FILE=...)
+
+MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+
+.PHONY: test check e2e release serve get
+
+test:
+	cargo test --workspace
+
+check:
+	cargo check --workspace --all-targets
+
+e2e:
+	CIEL_TEST_MODEL=$(MODEL) cargo test --workspace -- --test-threads=1
+
+release:
+	cargo build --release -p ciel-server
+
+serve: release
+	./target/release/ciel-server --model $(MODEL)
+
+get:
+	./target/release/ciel-get $(REPO) $(FILE)

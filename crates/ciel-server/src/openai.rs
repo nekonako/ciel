@@ -16,15 +16,32 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<i32>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    /// Newer OpenAI alias for `max_tokens` (takes precedence when both set).
+    #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
     #[serde(default)]
     pub seed: Option<u32>,
-    /// String or array of strings.
+    /// String or array of strings. The matched sequence is trimmed from output.
     #[serde(default)]
     pub stop: Option<StopField>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    /// Ciel/Ollama extension.
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
+}
+
+impl ChatCompletionRequest {
+    /// Effective max_tokens (newer field wins), `None` = server default.
+    pub fn effective_max_tokens(&self) -> Option<usize> {
+        self.max_completion_tokens.or(self.max_tokens)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,4 +181,50 @@ pub struct ErrorBody {
     #[serde(rename = "type")]
     pub kind: &'static str,
     pub code: Option<&'static str>,
+}
+
+// ---------- embeddings ----------
+
+/// `POST /v1/embeddings` request body.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingsRequest {
+    pub model: Option<String>,
+    pub input: EmbeddingsInput,
+    /// Only `float` (default) is supported.
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    /// Not supported yet; rejected explicitly if present.
+    #[serde(default)]
+    pub dimensions: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingsInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl EmbeddingsInput {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            EmbeddingsInput::One(s) => vec![s],
+            EmbeddingsInput::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingsResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingData>,
+    pub model: String,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingData {
+    pub object: &'static str,
+    pub index: u32,
+    pub embedding: Vec<f32>,
 }

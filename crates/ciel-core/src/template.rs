@@ -40,8 +40,15 @@ pub fn fallback_llama3(messages: &[ChatMessage]) -> String {
 pub fn fallback_gemma(messages: &[ChatMessage]) -> String {
     let mut out = String::new();
     for m in messages {
-        let role = if m.role == Role::Assistant { "model" } else { "user" };
-        out.push_str(&format!("<start_of_turn>{}\n{}<end_of_turn>\n", role, m.content));
+        let role = if m.role == Role::Assistant {
+            "model"
+        } else {
+            "user"
+        };
+        out.push_str(&format!(
+            "<start_of_turn>{}\n{}<end_of_turn>\n",
+            role, m.content
+        ));
     }
     out.push_str("<start_of_turn>model\n");
     out
@@ -63,8 +70,14 @@ mod tests {
     #[test]
     fn chatml_renders_and_ends_with_assistant_tag() {
         let msgs = vec![
-            ChatMessage { role: Role::System, content: "be nice".into() },
-            ChatMessage { role: Role::User, content: "hi".into() },
+            ChatMessage {
+                role: Role::System,
+                content: "be nice".into(),
+            },
+            ChatMessage {
+                role: Role::User,
+                content: "hi".into(),
+            },
         ];
         let out = fallback_chatml(&msgs);
         assert!(out.contains("<|im_start|>system\nbe nice<|im_end|>"));

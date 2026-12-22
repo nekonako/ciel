@@ -12,7 +12,10 @@ use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 
 #[derive(Parser, Debug)]
-#[command(name = "ciel-get", about = "Download a GGUF model file from Hugging Face")]
+#[command(
+    name = "ciel-get",
+    about = "Download a GGUF model file from Hugging Face"
+)]
 struct Args {
     /// Repo id, e.g. bartowski/Qwen2.5-1.5B-Instruct-GGUF
     repo: String,
@@ -52,7 +55,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         downloaded += chunk.len() as u64;
 
         if total > 0 {
-            let pct = downloaded * 100 / total;
+            let pct = downloaded
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0);
             if pct >= last_pct + 2 || pct == 100 {
                 last_pct = pct;
                 print!(

@@ -17,17 +17,20 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{CielError, Result};
 use crate::template;
-use crate::types::{ChatMessage, FinishReason, GenEvent, GenerationParams, GenerationStats};
+use crate::types::{
+    ChatMessage, EmbeddingResult, FinishReason, GenEvent, GenerationParams, GenerationStats,
+};
 
 /// Configuration for loading a model into the engine.
 #[derive(Debug, Clone, Default)]
@@ -46,7 +49,16 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), ..Default::default() }
+        Self {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Apply sensible defaults on top of [`ModelConfig::new`] (n_ctx = 2048).
+    pub fn with_defaults(mut self) -> Self {
+        self.n_ctx = 2048;
+        self
     }
 }
 
@@ -74,6 +86,10 @@ enum Command {
         params: GenerationParams,
         tx: mpsc::Sender<GenEvent>,
     },
+    Embeddings {
+        texts: Vec<String>,
+        reply: oneshot::Sender<Result<Vec<EmbeddingResult>>>,
+    },
     Shutdown,
 }
 
@@ -92,13 +108,19 @@ impl Engine {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || engine_main(rx))
             .map_err(CielError::Io)?;
-        Ok(Self { cmd_tx: tx, join: Some(join) })
+        Ok(Self {
+            cmd_tx: tx,
+            join: Some(join),
+        })
     }
 
     /// Load (or reload) a model. Blocks the caller until the model is ready.
     pub async fn load(&self, cfg: ModelConfig) -> Result<EngineStatus> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(Command::Load { cfg, reply: reply_tx })?;
+        self.send(Command::Load {
+            cfg,
+            reply: reply_tx,
+        })?;
         reply_rx.await.map_err(|_| CielError::EngineGone)?
     }
 
@@ -127,8 +149,24 @@ impl Engine {
         params: GenerationParams,
     ) -> Result<mpsc::Receiver<GenEvent>> {
         let (tx, rx) = mpsc::channel(64);
-        self.send(Command::Generate { messages, params, tx })?;
+        self.send(Command::Generate {
+            messages,
+            params,
+            tx,
+        })?;
         Ok(rx)
+    }
+
+    /// Embed a batch of texts. Requires a loaded model.
+    ///
+    /// Each input is truncated to fit the context window (logged as a warning).
+    pub async fn embeddings(&self, texts: Vec<String>) -> Result<Vec<EmbeddingResult>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send(Command::Embeddings {
+            texts,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| CielError::EngineGone)?
     }
 
     /// Ask the engine to stop and wait for the thread to exit.
@@ -172,7 +210,10 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                 let _ = reply.send(());
             }
 
-            Command::Load { cfg: new_cfg, reply } => {
+            Command::Load {
+                cfg: new_cfg,
+                reply,
+            } => {
                 // Drop the previous model before loading a new one.
                 model = None;
                 status = EngineStatus::default();
@@ -207,12 +248,30 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                 let _ = reply.send(result);
             }
 
-            Command::Generate { messages, params, tx } => {
+            Command::Generate {
+                messages,
+                params,
+                tx,
+            } => {
                 let tx_for_error = tx.clone();
-                if let Err(e) = run_generation(backend.as_mut(), model.as_ref(), cfg.as_ref(), messages, params, tx) {
+                if let Err(e) = run_generation(
+                    backend.as_mut(),
+                    model.as_ref(),
+                    cfg.as_ref(),
+                    messages,
+                    params,
+                    tx,
+                ) {
                     tracing::error!(%e, "generation failed");
-                    let _ = tx_for_error.blocking_send(GenEvent::Error { message: e.to_string() });
+                    let _ = tx_for_error.blocking_send(GenEvent::Error {
+                        message: e.to_string(),
+                    });
                 }
+            }
+
+            Command::Embeddings { texts, reply } => {
+                let result = run_embeddings(backend.as_mut(), model.as_ref(), cfg.as_ref(), texts);
+                let _ = reply.send(result);
             }
         }
     }
@@ -249,7 +308,10 @@ fn run_generation(
     let max_prompt = (n_ctx - 1).max(1) as usize;
     if tokens.len() > max_prompt {
         let excess = tokens.len() - max_prompt;
-        tracing::warn!(excess, "prompt too long for context window, truncating from the left");
+        tracing::warn!(
+            excess,
+            "prompt too long for context window, truncating from the left"
+        );
         tokens = tokens.split_off(excess);
     }
 
@@ -269,7 +331,18 @@ fn run_generation(
     let mut sampler = if params.temperature <= 0.0 {
         LlamaSampler::greedy()
     } else {
-        let mut chain = vec![LlamaSampler::temp(params.temperature)];
+        let mut chain: Vec<LlamaSampler> = Vec::new();
+        if params.has_penalties() {
+            // Penalty window = the whole context; freq/presence/repeat as given.
+            chain.push(LlamaSampler::penalties(
+                model.n_vocab(),
+                n_ctx,
+                params.repeat_penalty,
+                params.frequency_penalty,
+                params.presence_penalty,
+            ));
+        }
+        chain.push(LlamaSampler::temp(params.temperature));
         if params.top_k > 0 {
             chain.push(LlamaSampler::top_k(params.top_k));
         }
@@ -292,17 +365,34 @@ fn run_generation(
         .map_err(|e| CielError::Llama(format!("prefill decode failed: {e}")))?;
 
     let start = Instant::now();
-    let mut n_cur = batch.n_tokens() as i32;
+    let mut n_cur = batch.n_tokens();
     let mut generated = 0usize;
-    let mut text = String::new();
     let mut finish = FinishReason::Length;
+
+    // Byte buffer + hold-back for OpenAI-compatible stop handling:
+    // * never emit bytes that could still be the start of a stop sequence
+    //   (hold back `max_stop_len - 1` bytes), nor an incomplete UTF-8 char.
+    let stops: Vec<Vec<u8>> = params
+        .stop
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let reserve = stops
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    let mut raw: Vec<u8> = Vec::new();
+    let mut emitted = 0usize;
 
     // ---- decode loop ------------------------------------------------------
     while generated < params.max_tokens && n_cur < n_ctx {
         // `sample` expects the token index *within the last decoded batch*
         // (not the context position): prompt_len-1 after prefill, and 0 for
         // every subsequent single-token batch below.
-        let sample_idx = batch.n_tokens() as i32 - 1;
+        let sample_idx = batch.n_tokens() - 1;
         let token = sampler.sample(&ctx, sample_idx);
         sampler.accept(token);
 
@@ -311,19 +401,39 @@ fn run_generation(
             break;
         }
 
-        let piece_bytes = model.vocab().token_to_piece(token, true, None);
-        let piece = String::from_utf8_lossy(&piece_bytes).into_owned();
-        text.push_str(&piece);
-
-        // Dropped receiver (client disconnected) => abort early.
-        if tx.blocking_send(GenEvent::Token { piece }).is_err() {
-            tracing::debug!("generation receiver dropped, aborting");
-            return Ok(());
-        }
+        raw.extend_from_slice(&model.vocab().token_to_piece(token, true, None));
         generated += 1;
 
-        if !params.stop.is_empty() && params.stop.iter().any(|s| !s.is_empty() && text.ends_with(s.as_str())) {
+        // A completed stop sequence is trimmed out of the output
+        // (OpenAI semantics) and reported as the finish reason.
+        let stop_hit = if let Some(pos) = find_stop(&raw, &stops) {
             finish = FinishReason::Stop;
+            raw.truncate(pos);
+            true
+        } else {
+            false
+        };
+
+        // Emit a safe prefix: complete UTF-8 only, holding back the tail that
+        // could still turn out to be part of a stop sequence.
+        let target = if stop_hit {
+            raw.len()
+        } else {
+            raw.len().saturating_sub(reserve).max(emitted)
+        };
+        let avail = longest_valid_utf8_prefix(&raw[emitted..]);
+        let safe = emitted + avail.min(target - emitted);
+        if safe > emitted {
+            let piece = String::from_utf8(raw[emitted..safe].to_vec()).unwrap_or_default();
+            // Dropped receiver (client disconnected) => abort early.
+            if tx.blocking_send(GenEvent::Token { piece }).is_err() {
+                tracing::debug!("generation receiver dropped, aborting");
+                return Ok(());
+            }
+            emitted = safe;
+        }
+
+        if stop_hit {
             break;
         }
 
@@ -336,6 +446,14 @@ fn run_generation(
             .map_err(|e| CielError::Llama(format!("decode failed: {e}")))?;
     }
 
+    // Flush held-back bytes (end of stream: no stop sequence can complete anymore).
+    if emitted < raw.len() {
+        let rest = String::from_utf8_lossy(&raw[emitted..]).into_owned();
+        if tx.blocking_send(GenEvent::Token { piece: rest }).is_err() {
+            return Ok(());
+        }
+    }
+
     let elapsed = start.elapsed();
     let stats = GenerationStats {
         prompt_tokens: prompt_token_count,
@@ -344,7 +462,10 @@ fn run_generation(
         tokens_per_second: generated as f32 / elapsed.as_secs_f32().max(1e-6),
     };
     tracing::debug!(?stats, ?finish, "generation done");
-    let _ = tx.blocking_send(GenEvent::Done { stats, finish_reason: finish });
+    let _ = tx.blocking_send(GenEvent::Done {
+        stats,
+        finish_reason: finish,
+    });
     Ok(())
 }
 
@@ -362,7 +483,9 @@ fn build_prompt(model: &LlamaModel, messages: &[ChatMessage], use_template: bool
     if let Ok(tmpl) = model.chat_template(None) {
         let chat: Vec<LlamaChatMessage> = messages
             .iter()
-            .filter_map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content.clone()).ok())
+            .filter_map(|m| {
+                LlamaChatMessage::new(m.role.as_str().to_string(), m.content.clone()).ok()
+            })
             .collect();
         if let Ok(prompt) = model.apply_chat_template(&tmpl, &chat, true) {
             return prompt;
@@ -373,13 +496,183 @@ fn build_prompt(model: &LlamaModel, messages: &[ChatMessage], use_template: bool
     template::fallback_chatml(messages)
 }
 
+/// Embed a batch of texts, one fresh (embeddings-enabled) context per text.
+fn run_embeddings(
+    backend: Option<&mut LlamaBackend>,
+    model: Option<&LlamaModel>,
+    cfg: Option<&ModelConfig>,
+    texts: Vec<String>,
+) -> Result<Vec<EmbeddingResult>> {
+    let backend = backend.ok_or(CielError::Backend)?;
+    let model = model.ok_or(CielError::ModelNotLoaded)?;
+    let n_ctx = cfg.map(|c| c.n_ctx).filter(|&n| n > 0).unwrap_or(2048) as i32;
+    let n_batch = 512u32;
+    // Embedding inputs must fit a single decode pass (no incremental decoding).
+    let max_input = (n_ctx - 1).min(n_batch as i32 - 1).max(1) as usize;
+
+    let mut results = Vec::with_capacity(texts.len());
+    for text in &texts {
+        let mut tokens = model.vocab().tokenize(text.as_bytes(), true, true);
+        if tokens.is_empty() {
+            return Err(CielError::Llama("input tokenized to zero tokens".into()));
+        }
+        if tokens.len() > max_input {
+            tracing::warn!(
+                max = max_input,
+                "embedding input truncated to fit the context"
+            );
+            tokens.truncate(max_input);
+        }
+
+        // Dedicated embedding models carry pooling metadata; plain causal LMs
+        // don't and need an explicit pooling type. Try the model default first.
+        let embedding = match embed_with(model, backend, n_ctx, n_batch, None, &tokens) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::debug!(%e, "embedding failed with model default pooling; retrying with pooling=Last");
+                embed_with(
+                    model,
+                    backend,
+                    n_ctx,
+                    n_batch,
+                    Some(LlamaPoolingType::Last),
+                    &tokens,
+                )?
+            }
+        };
+        results.push(EmbeddingResult {
+            embedding,
+            tokens: tokens.len(),
+        });
+    }
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn embed_with(
+    model: &LlamaModel,
+    backend: &mut LlamaBackend,
+    n_ctx: i32,
+    n_batch: u32,
+    pooling: Option<LlamaPoolingType>,
+    tokens: &[LlamaToken],
+) -> Result<Vec<f32>> {
+    let mut params = LlamaContextParams::default()
+        .with_n_ctx(std::num::NonZeroU32::new(n_ctx as u32))
+        .with_n_batch(n_batch)
+        .with_embeddings(true);
+    if let Some(p) = pooling {
+        params = params.with_pooling_type(p);
+    }
+    let mut ctx = model
+        .new_context(backend, params)
+        .map_err(|e| CielError::Llama(format!("embedding context failed: {e}")))?;
+
+    let mut batch = LlamaBatch::new(n_batch as usize, 1);
+    let last = tokens.len() as i32 - 1;
+    for (i, t) in tokens.iter().enumerate() {
+        batch
+            .add(*t, i as i32, &[0], i as i32 == last)
+            .map_err(|e| CielError::Llama(format!("batch add failed: {e}")))?;
+    }
+    ctx.decode(&mut batch)
+        .map_err(|e| CielError::Llama(format!("embedding decode failed: {e}")))?;
+
+    ctx.embeddings_ith(last)
+        .map(|e| e.to_vec())
+        .map_err(|e| CielError::Llama(format!("embeddings unavailable: {e}")))
+}
+
+/// Length of the longest valid UTF-8 prefix of `bytes`.
+///
+/// A token piece can split a multi-byte character in half; the incomplete
+/// tail must stay buffered until the remaining bytes arrive.
+fn longest_valid_utf8_prefix(bytes: &[u8]) -> usize {
+    for extra in 0..4usize {
+        let end = bytes.len().saturating_sub(extra);
+        if std::str::from_utf8(&bytes[..end]).is_ok() {
+            return end;
+        }
+    }
+    0
+}
+
+/// Position of the earliest stop-sequence match in `bytes`, if any.
+fn find_stop(bytes: &[u8], stops: &[Vec<u8>]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for s in stops {
+        if s.is_empty() || bytes.len() < s.len() {
+            continue;
+        }
+        if let Some(rel) = bytes.windows(s.len()).position(|w| w == s.as_slice()) {
+            if best.is_none_or(|b| rel < b) {
+                best = Some(rel);
+            }
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::Role;
 
+    #[test]
+    fn utf8_prefix_stops_at_incomplete_char() {
+        // "é" is 0xC3 0xA9 — a lone lead byte is not valid yet.
+        assert_eq!(longest_valid_utf8_prefix(b"abc\xc3\xa9"), 5);
+        assert_eq!(longest_valid_utf8_prefix(b"abc\xc3"), 3);
+        assert_eq!(longest_valid_utf8_prefix(b"\xc3"), 0);
+        assert_eq!(longest_valid_utf8_prefix(b""), 0);
+        // 4-byte emoji split across two pieces
+        let full = "\u{1F600}".as_bytes();
+        assert_eq!(longest_valid_utf8_prefix(&full[..2]), 0);
+        assert_eq!(longest_valid_utf8_prefix(full), 4);
+    }
+
+    #[test]
+    fn find_stop_earliest_match() {
+        let stops = vec![b"END".to_vec(), b"ZZ".to_vec()];
+        assert_eq!(find_stop(b"hello END world", &stops), Some(6));
+        assert_eq!(find_stop(b"ZZ first", &stops), Some(0));
+        assert_eq!(find_stop(b"no match here", &stops), None);
+        // stop longer than input
+        assert_eq!(find_stop(b"E", &stops), None);
+        // empty stop lists never match
+        assert_eq!(find_stop(b"abc", &[]), None);
+        // empty stop sequences are ignored
+        assert_eq!(find_stop(b"abc", &[Vec::new()]), None);
+    }
+
+    #[test]
+    fn utf8_boundaries_never_split_chars_in_stream() {
+        // Simulate the engine's emit math: pieces that split a char must not
+        // be emitted until the rest arrives, and stop-holdback must not eat
+        // complete output when no stops are configured.
+        // pieces: "a", then "é" split in half, then "b"
+        let pieces: Vec<Vec<u8>> = vec![b"a".to_vec(), vec![0xC3], vec![0xA9, b'b']];
+        let mut raw = Vec::new();
+        let mut emitted = 0usize;
+        let mut out = String::new();
+        let reserve = 0usize;
+        for p in pieces {
+            raw.extend_from_slice(&p);
+            let target = raw.len().saturating_sub(reserve).max(emitted);
+            let avail = longest_valid_utf8_prefix(&raw[emitted..]);
+            let safe = emitted + avail.min(target - emitted);
+            out.push_str(core::str::from_utf8(&raw[emitted..safe]).unwrap());
+            emitted = safe;
+        }
+        assert_eq!(out, "a\u{e9}b");
+        assert_eq!(emitted, raw.len());
+    }
+
     fn rt() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
     }
 
     #[test]
@@ -395,7 +688,10 @@ mod tests {
         let mut engine = Engine::spawn().unwrap();
         let mut rx = engine
             .generate(
-                vec![ChatMessage { role: Role::User, content: "hi".into() }],
+                vec![ChatMessage {
+                    role: Role::User,
+                    content: "hi".into(),
+                }],
                 Default::default(),
             )
             .unwrap();

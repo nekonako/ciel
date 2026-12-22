@@ -3,17 +3,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::routing::{get, post};
 use ciel_core::engine::{Engine, ModelConfig};
+use ciel_server::api::{self, ApiState, SharedState};
 use clap::Parser;
 
-mod api;
-mod openai;
-
-use api::{ApiState, SharedState};
-
 #[derive(Parser, Debug)]
-#[command(name = "ciel-server", version, about = "Ciel — OpenAI-compatible local model server (llama.cpp)")]
+#[command(
+    name = "ciel-server",
+    version,
+    about = "Ciel — OpenAI-compatible local model server (llama.cpp)"
+)]
 struct Args {
     /// Path to a GGUF model file
     #[arg(long)]
@@ -73,20 +72,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let state: SharedState = Arc::new(ApiState { engine });
-
-    let app = axum::Router::new()
-        .route("/health", get(api::health))
-        .route("/v1/models", get(api::list_models))
-        .route("/v1/chat/completions", post(api::chat_completions))
-        .route("/v1/completions", post(api::legacy_completions))
-        .layer(tower_http::cors::CorsLayer::permissive())
-        .with_state(state);
+    let app = api::router(state);
 
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("[ciel] OpenAI-compatible API ready at http://{addr}/v1");
-    println!("[ciel] try: curl http://{addr}/v1/chat/completions -H 'Content-Type: application/json' -d '{{\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'");
+    println!("[ciel] see README.md for curl examples");
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            tokio::signal::ctrl_c().await.ok();
+            println!("[ciel] shutdown signal received");
+        })
+        .await?;
+
     Ok(())
 }

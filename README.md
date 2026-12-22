@@ -1,87 +1,103 @@
 # ciel
 
-Local AI, your way: load GGUF models on-device and serve an **OpenAI-compatible API** — or point any OpenAI client at a model running on another machine.
+Local-first AI server in Rust: load a GGUF model and serve an **OpenAI-compatible API** from it, or point any OpenAI client at a model running elsewhere.
 
-One Rust workspace, one engine (llama.cpp), planned UI for **Android / iOS / Windows / macOS / Linux**.
+The engine (`ciel-core`) is a pure-Rust wrapper around [llama.cpp](https://github.com/ggml-org/llama.cpp) — no Python, no Electron, no webview. The same core is designed to be embedded later by native UIs (Dioxus, Kotlin/Swift via FFI).
 
-```
-crates/
-  ciel-core    # inference engine: actor thread owning the GGUF model, streaming GenEvents
-  ciel-server  # OpenAI-compatible HTTP server (axum) + `ciel-get` model downloader
-```
+## Crates
 
-## Quick start (desktop)
+| Crate          | Role                                                                 |
+| -------------- | -------------------------------------------------------------------- |
+| `ciel-core`    | Inference engine: model loading, streaming chat, embeddings, GGUF chat templates. Actor-thread design: safe to drive from any UI/thread. |
+| `ciel-server`  | OpenAI-compatible HTTP server (axum) + `ciel-get` model downloader.  |
+| `ciel-voice`   | Local voice daemon: mic -> VAD -> wake word -> STT -> LLM -> TTS -> speaker (sherpa-onnx + `ciel-core`), with WebSocket control. |
 
-Build needs: Rust (stable), `cmake`, a C/C++ compiler (clang/gcc), and `git`.
-The first build compiles llama.cpp from source and can take a while.
-
-```bash
-# 1. Download a small model (~1 GB, Q4_K_M quant)
-cargo run -p ciel-server --bin ciel-get -- \
-  bartowski/Qwen2.5-1.5B-Instruct-GGUF Qwen2.5-1.5B-Instruct-Q4_K_M.gguf
-
-# 2. Serve an OpenAI-compatible API on http://127.0.0.1:8080
-cargo run -p ciel-server --release -- \
-  --model models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf \
-  --ctx-size 4096
-```
-
-### Try it
+## Quick start
 
 ```bash
+# 1. download a small model (< 1 GB) — any GGUF works
+./target/debug/ciel-get bartowski/Qwen2.5-0.5B-Instruct-GGUF Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+
+# 2. serve it
+./target/debug/ciel-server --model models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --ctx-size 2048
+
+# 3. talk to it like OpenAI
 curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"Halo! Siapa kamu?"}]}'
-
-# streaming
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"Write a haiku about rust"}],"stream":true}'
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Halo!"}],"stream":true}'
 ```
 
-Any OpenAI SDK works — just override the base URL:
+Or with any OpenAI SDK:
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="ciel")
-resp = client.chat.completions.create(model="ciel", messages=[{"role":"user","content":"Hi"}])
-print(resp.choices[0].message.content)
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="not-needed")
+r = client.chat.completions.create(model="local", messages=[{"role": "user", "content": "Hi"}])
+print(r.choices[0].message.content)
 ```
 
 ## Server options
 
-| Flag | Default | Description |
-|---|---|---|
-| `--model` | — | Path to a GGUF file (required) |
-| `--host` | `127.0.0.1` | Bind address (`0.0.0.0` to expose on LAN) |
-| `--port` | `8080` | Bind port |
-| `--ctx-size` | `2048` | Context window (tokens) |
-| `--n-gpu-layers` | `0` | Layers to offload to GPU |
-| `--threads` | auto | CPU threads |
-| `--mlock` | off | Lock model in RAM |
+```
+--model <PATH>          GGUF model file (required)
+--host <ADDR>           bind address (default 127.0.0.1)
+--port <N>              bind port (default 8080)
+--ctx-size <N>          context window (default 2048)
+--n-gpu-layers <N>      layers to offload to GPU (default 0 = CPU; use -1/all for full offload)
+--threads <N>           CPU threads (default: auto)
+--mlock                 lock model in RAM (avoid swap)
+```
 
-## Endpoints
+## API
 
-- `GET /health`
-- `GET /v1/models`
-- `POST /v1/chat/completions` (streaming SSE supported, `stream_options.include_usage`)
-- `POST /v1/completions` (legacy raw completion)
+- `GET /health` — liveness probe
+- `GET /v1/models` — list the loaded model
+- `POST /v1/chat/completions` — chat, streaming (SSE) and non-streaming
+- `POST /v1/completions` — legacy raw-text completions (no chat template)
+- `POST /v1/embeddings` — embedding vectors for one or many strings
 
-Chat templates come from the GGUF metadata when present (Qwen/Llama-3/Mistral/Gemma...), with a ChatML fallback otherwise.
+Supported request fields: `model`, `messages`, `temperature`, `top_p`, `top_k`, `seed`,
+`stop` (string or array; matched sequences are trimmed from the output — OpenAI semantics),
+`max_tokens` / `max_completion_tokens`, `frequency_penalty`, `presence_penalty`,
+`repeat_penalty` (Ciel/Ollama extension), `stream`, `stream_options.include_usage`,
+`n`, `response_format`, `tools`/`tool_choice` (accepted, not yet applied).
 
-## Design notes
+Error responses always use the OpenAI envelope: `{"error": {"message", "type", "code"}}`.
 
-- `ciel-core` runs llama.cpp on a **dedicated actor thread** (`LlamaContext` borrows
-  `LlamaModel`, so an actor + channels design is both correct and simple).
-- Each request builds a fresh context → stateless, OpenAI-style; KV-cache reuse
-  across turns is a planned optimization.
-- The same `Engine` API will be consumed by the future Dioxus UI (mobile + desktop),
-  so the core stays UI-agnostic.
+## Development
 
-## Roadmap
+```bash
+make test    # unit + integration tests (model-gated tests skip without a model)
+make e2e     # full suite against a real model (needs the GGUF in models/)
+make check   # fast type check
+make release # optimized build
+make serve   # release build + serve default model
+```
 
-- [ ] Dioxus UI (chat playground, model manager, server toggle)
-- [ ] Model library browser (Hugging Face search + quant picker)
-- [ ] Android foreground-service server mode / iOS in-app server
-- [ ] Multi-model hot-swap and KV-cache reuse
-- [ ] Function/tool calling
+Model-gated tests read `CIEL_TEST_MODEL=/path/to/model.gguf`. Streaming tests verify
+UTF-8-safe token emission (multi-byte characters split across tokens are never mangled)
+and stop-sequence trimming.
+
+## Architecture notes
+
+- **Engine as actor**: `ciel-core` runs inference on a dedicated thread; all commands
+  (load/unload/generate/embed) cross via channels. No `unsafe`, no shared-mutex juggling,
+  trivially embeddable from other languages/UIs later.
+- **Chat templates**: uses the GGUF's built-in template via llama.cpp when available;
+  falls back to ChatML otherwise.
+- **Streaming**: tokens are emitted as bytes with UTF-8 boundary protection and stop-sequence
+  holdback, so output matches OpenAI semantics even for multi-token stop strings.
+- **Voice**: `ciel-voice` links `sherpa-onnx` with the `shared` feature (mode `shared`).
+  Prebuilt sherpa/ORT static libs are built with GCC 11 + old COW `std::string` ABI, which
+  mixes catastrophically with system-GCC-compiled llama.cpp (new SSO ABI) through weak
+  template symbols (e.g. `std::regex` internals) and aborts in static init with `bad_alloc`.
+  The shared `.so`s stay self-consistent; the build script copies them next to the binary and
+  `.cargo/config.toml` adds `$ORIGIN` RUNPATH (ELF targets only) so no `LD_LIBRARY_PATH` is
+  needed. Bundle the 3 `.so` files alongside the executable when distributing.
+- **Roadmap**: KV-cache reuse across turns, grammar-constrained output (JSON mode),
+  function/tool calling, vision models, multi-model hot-swap. Frontend undecided: Dioxus
+  desktop-first vs native mobile bindings — core is renderer-agnostic either way.
+
+## License
+
+MIT

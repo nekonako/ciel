@@ -35,6 +35,39 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_roundtrip() {
+        for role in [Role::System, Role::User, Role::Assistant] {
+            // serde roundtrip (note: JSON enum strings are quoted)
+            let json = serde_json::to_string(&role).unwrap();
+            assert_eq!(json, format!("\"{}\"", role.as_str()));
+            let back: Role = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, role);
+        }
+        assert_eq!(Role::parse("USER"), Some(Role::User));
+        assert_eq!(Role::parse("tool"), None);
+    }
+
+    #[test]
+    fn penalties_detection() {
+        assert!(!GenerationParams::default().has_penalties());
+        assert!(GenerationParams {
+            frequency_penalty: 0.5,
+            ..Default::default()
+        }
+        .has_penalties());
+        assert!(GenerationParams {
+            repeat_penalty: 1.2,
+            ..Default::default()
+        }
+        .has_penalties());
+    }
+}
+
 /// Sampling / generation parameters (superset of the OpenAI fields).
 #[derive(Debug, Clone)]
 pub struct GenerationParams {
@@ -47,8 +80,15 @@ pub struct GenerationParams {
     /// RNG seed for `dist` sampling.
     pub seed: u32,
     pub max_tokens: usize,
-    /// Generation stops when the accumulated text ends with any of these.
+    /// Generation stops when the accumulated text contains any of these.
+    /// The stop sequence itself is trimmed from the output (OpenAI semantics).
     pub stop: Vec<String>,
+    /// OpenAI `frequency_penalty` (llama.cpp repeat-frequency).
+    pub frequency_penalty: f32,
+    /// OpenAI `presence_penalty` (llama.cpp presence penalty).
+    pub presence_penalty: f32,
+    /// Ollama-style `repeat_penalty` (1.0 = disabled).
+    pub repeat_penalty: f32,
     /// When false, the prompt is fed to the model verbatim (no chat template).
     /// Used by the legacy `/v1/completions` endpoint.
     pub use_template: bool,
@@ -63,9 +103,28 @@ impl Default for GenerationParams {
             seed: 0,
             max_tokens: 512,
             stop: Vec::new(),
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            repeat_penalty: 1.0,
             use_template: true,
         }
     }
+}
+
+impl GenerationParams {
+    /// True when any sampling penalty is active.
+    pub fn has_penalties(&self) -> bool {
+        self.frequency_penalty != 0.0
+            || self.presence_penalty != 0.0
+            || (self.repeat_penalty - 1.0).abs() > f32::EPSILON
+    }
+}
+
+/// One embedded text: vector + token count (for usage reporting).
+#[derive(Debug, Clone)]
+pub struct EmbeddingResult {
+    pub embedding: Vec<f32>,
+    pub tokens: usize,
 }
 
 /// Why generation stopped.
