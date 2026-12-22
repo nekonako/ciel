@@ -75,7 +75,8 @@ body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; ba
 .foot .avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--surface2); color: var(--strong); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; }
 .foot .meta { display: flex; flex-direction: column; min-width: 0; }
 .foot .meta .user { font-size: 12.5px; color: var(--text); }
-.foot .meta .addr { font-size: 10.5px; color: var(--faint); font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.foot .meta input.addr { font-size: 10.5px; color: var(--faint); font-family: ui-monospace, monospace; background: none; border: none; padding: 0; width: 100%; }
+.foot .meta input.addr:focus { outline: none; color: var(--gold); }
 
 /* ---- main ---- */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -128,33 +129,46 @@ body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; ba
 ::-webkit-scrollbar-track { background: none; }
 "#;
 
+/// Fetch the model list for `url` and update the picker.
+async fn fetch_models(
+    client: reqwest::Client,
+    url: String,
+    mut models: Signal<Vec<String>>,
+    mut model: Signal<String>,
+    mut error: Signal<Option<String>>,
+) {
+    match api::list_models(&client, &url).await {
+        Ok(list) => {
+            models.set(list);
+            if model().is_empty() && !models().is_empty() {
+                model.set(models()[0].clone());
+            }
+        }
+        Err(e) => error.set(Some(format!("could not reach the local server: {e}"))),
+    }
+}
+
 pub fn App() -> Element {
     let mut chats = use_signal(Vec::<Chat>::new);
     let mut active = use_signal(|| Option::<usize>::None);
     let mut input = use_signal(String::new);
-    let mut models = use_signal(Vec::<String>::new);
+    let models = use_signal(Vec::<String>::new);
     let mut model = use_signal(String::new);
     let mut show_models = use_signal(|| false);
     let mut show_sidebar = use_signal(|| true);
     let mut streaming = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
-    let server_url = "http://127.0.0.1:8080";
+    let mut server_url = use_signal(|| "http://127.0.0.1:8080".to_string());
     let client = use_hook(reqwest::Client::new);
 
     // Fetch the model list once on mount.
     let init_client = client.clone();
+    let init_url = server_url();
     use_future(move || {
-        let init_client = init_client.clone();
+        let c = init_client.clone();
+        let u = init_url.clone();
         async move {
-            match api::list_models(&init_client, server_url).await {
-                Ok(list) => {
-                    models.set(list);
-                    if model().is_empty() && !models().is_empty() {
-                        model.set(models()[0].clone());
-                    }
-                }
-                Err(e) => error.set(Some(format!("could not reach the local server: {e}"))),
-            }
+            fetch_models(c, u, models, model, error).await;
         }
     });
 
@@ -196,10 +210,11 @@ pub fn App() -> Element {
             .collect();
 
         let c = send_client.clone();
+        let u = server_url();
         let m = model();
         streaming.set(true);
         spawn(async move {
-            let result = api::stream_chat(&c, server_url, &m, &history, |delta| {
+            let result = api::stream_chat(&c, &u, &m, &history, |delta| {
                 let mut w = chats.write();
                 if let Some(chat) = w.get_mut(idx) {
                     if chat.messages.last().map(|x| x.role == "assistant").unwrap_or(false) {
@@ -349,7 +364,24 @@ pub fn App() -> Element {
                     div { class: "avatar", "N" }
                     div { class: "meta",
                         span { class: "user", "nekonako" }
-                        span { class: "addr", "{server_url}" }
+                        input {
+                            class: "addr",
+                            title: "ciel-server URL — edit and press Enter to reconnect",
+                            value: "{server_url}",
+                            spellcheck: false,
+                            oninput: move |e| server_url.set(e.value()),
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Named(NamedKey::Enter) {
+                                    spawn(fetch_models(
+                                        client.clone(),
+                                        server_url(),
+                                        models,
+                                        model,
+                                        error,
+                                    ));
+                                }
+                            },
+                        }
                     }
                 }
             }
