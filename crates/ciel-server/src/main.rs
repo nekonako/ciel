@@ -14,9 +14,12 @@ use clap::Parser;
     about = "Ciel — OpenAI-compatible local model server (llama.cpp)"
 )]
 struct Args {
-    /// Path to a GGUF model file
+    /// Path to a GGUF model file to load at startup.
+    ///
+    /// Optional: the server also starts empty and models can be loaded
+    /// later at runtime via `POST /api/load` (or the app's Model hub).
     #[arg(long)]
-    model: PathBuf,
+    model: Option<PathBuf>,
 
     /// Bind address (0.0.0.0 listens on all interfaces, e.g. for LAN/Tailscale access)
     #[arg(long, default_value = "0.0.0.0")]
@@ -59,23 +62,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let engine = Engine::spawn()?;
-    let cfg = ModelConfig {
-        path: args.model.clone(),
-        n_ctx: args.ctx_size,
-        n_gpu_layers: args.n_gpu_layers,
-        n_threads: args.threads,
-        use_mlock: args.mlock,
-    };
 
-    println!("[ciel] loading model {} ...", args.model.display());
-    let status = engine.load(cfg).await?;
-    println!(
-        "[ciel] model '{}' loaded (ctx={})",
-        status.model_name.as_deref().unwrap_or("?"),
-        status.n_ctx
-    );
+    // Startup model is optional — an empty server can still serve /health,
+    // list downloads and load models later through POST /api/load.
+    if let Some(path) = args.model.clone() {
+        let cfg = ModelConfig {
+            path,
+            n_ctx: args.ctx_size,
+            n_gpu_layers: args.n_gpu_layers,
+            n_threads: args.threads,
+            use_mlock: args.mlock,
+        };
+        println!("[ciel] loading model {} ...", cfg.path.display());
+        let status = engine.load(cfg).await?;
+        println!(
+            "[ciel] model '{}' loaded (ctx={})",
+            status.model_name.as_deref().unwrap_or("?"),
+            status.n_ctx
+        );
+    } else {
+        println!("[ciel] no startup model — load one with POST /api/load or the app's Model hub");
+    }
 
-    let state: SharedState = Arc::new(ApiState::new(engine, args.models_dir));
+    let mut state = ApiState::new(engine, args.models_dir);
+    // Runtime settings reused by POST /api/load for models fetched later.
+    state.n_ctx = args.ctx_size;
+    state.n_gpu_layers = args.n_gpu_layers;
+    state.n_threads = args.threads;
+    state.use_mlock = args.mlock;
+    let state: SharedState = Arc::new(state);
     let app = api::router(state);
 
     let addr = format!("{}:{}", args.host, args.port);

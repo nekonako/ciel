@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json, Router,
 };
-use ciel_core::engine::Engine;
+use ciel_core::engine::{Engine, ModelConfig};
 use ciel_core::grammar;
 use ciel_core::types::{
     ChatMessage, FinishReason, GenEvent, GenerationParams, GenerationStats, Role,
@@ -30,6 +30,12 @@ pub struct ApiState {
     pub models_dir: std::path::PathBuf,
     /// Serializes downloads — one file at a time (compare-and-swap flag).
     pub download_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Runtime model settings applied by `POST /api/load` for models that
+    /// were not given at startup (defaults match the server's CLI flags).
+    pub n_ctx: u32,
+    pub n_gpu_layers: u32,
+    pub n_threads: Option<i32>,
+    pub use_mlock: bool,
 }
 
 impl ApiState {
@@ -38,6 +44,10 @@ impl ApiState {
             engine,
             models_dir: models_dir.into(),
             download_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            n_ctx: 2048,
+            n_gpu_layers: 0,
+            n_threads: None,
+            use_mlock: false,
         }
     }
 }
@@ -1025,6 +1035,76 @@ pub async fn embeddings(State(state): State<SharedState>, bytes: axum::body::Byt
     Json(resp).into_response()
 }
 
+// ---------- model load / unload ----------
+
+/// Body of `POST /api/load`.
+#[derive(Deserialize)]
+pub struct LoadRequest {
+    /// File name (not a path) inside the models directory.
+    pub file: String,
+}
+
+/// POST /api/load — load a model from the models directory into the engine.
+///
+/// Replaces whatever model is currently loaded (the engine drops the old
+/// context first). Returns the same JSON shape as a startup load.
+pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Bytes) -> Response {
+    let req: LoadRequest = match parse_json(bytes) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if !valid_model_file(&req.file) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "`file` must be a plain .gguf name inside the models directory",
+            "invalid_request_error",
+        );
+    }
+    let path = state.models_dir.join(&req.file);
+    if !path.is_file() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "{} is not in the models directory — download it from the Model hub first",
+                req.file
+            ),
+            "invalid_request_error",
+        );
+    }
+    let cfg = ModelConfig {
+        path,
+        n_ctx: state.n_ctx,
+        n_gpu_layers: state.n_gpu_layers,
+        n_threads: state.n_threads,
+        use_mlock: state.use_mlock,
+    };
+    match state.engine.load(cfg).await {
+        Ok(status) => Json(serde_json::json!({
+            "status": "ok",
+            "model": status.model_name,
+            "n_ctx": status.n_ctx,
+        }))
+        .into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+            "server_error",
+        ),
+    }
+}
+
+/// POST /api/unload — free the currently loaded model.
+pub async fn unload_model(State(state): State<SharedState>) -> Response {
+    match state.engine.unload().await {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+            "server_error",
+        ),
+    }
+}
+
 // ---------- model download ----------
 
 /// Body of `POST /api/download`.
@@ -1171,6 +1251,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/v1/completions", post(legacy_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/api/download", post(download_model))
+        .route("/api/load", post(load_model))
+        .route("/api/unload", post(unload_model))
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)

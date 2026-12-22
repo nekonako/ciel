@@ -47,6 +47,41 @@ async fn models_empty_without_model() {
 }
 
 #[tokio::test]
+async fn load_rejects_non_gguf_names() {
+    let base = spawn_unloaded().await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/load"))
+        .json(&serde_json::json!({ "file": "evil.sh" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn load_unknown_file_returns_404() {
+    let base = spawn_unloaded().await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/load"))
+        .json(&serde_json::json!({ "file": "missing.gguf" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn unload_without_model_is_ok() {
+    let base = spawn_unloaded().await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/unload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn chat_without_model_returns_503_envelope() {
     let base = spawn_unloaded().await;
     let resp = reqwest::Client::new()

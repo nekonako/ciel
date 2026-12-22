@@ -19,8 +19,13 @@ covering web, desktop, and mobile as a client over the OpenAI-compatible API; th
 # 1. download a small model (< 1 GB) — any GGUF works
 ./target/debug/ciel-get bartowski/Qwen2.5-0.5B-Instruct-GGUF Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 
-# 2. serve it
+# 2. serve it (either pass the model up front...
 ./target/debug/ciel-server --model models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --ctx-size 2048
+
+# ...or start empty and load models at runtime (the web app's Model hub
+# does exactly this: download via /api/download, run via /api/load):
+./target/debug/ciel-server --ctx-size 2048
+curl -X POST http://127.0.0.1:8080/api/load -d '{"file":"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"}'
 
 # 3. talk to it like OpenAI
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -40,7 +45,7 @@ print(r.choices[0].message.content)
 ## Server options
 
 ```
---model <PATH>          GGUF model file (required)
+--model <PATH>          GGUF model file to load at startup (optional; also loadable later via POST /api/load)
 --host <ADDR>           bind address (default 0.0.0.0 — all interfaces, reachable via LAN/Tailscale)
 --port <N>              bind port (default 8080)
 --ctx-size <N>          context window (default 2048)
