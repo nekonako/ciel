@@ -41,7 +41,7 @@ print(r.choices[0].message.content)
 
 ```
 --model <PATH>          GGUF model file (required)
---host <ADDR>           bind address (default 127.0.0.1)
+--host <ADDR>           bind address (default 0.0.0.0 — all interfaces, reachable via LAN/Tailscale)
 --port <N>              bind port (default 8080)
 --ctx-size <N>          context window (default 2048)
 --n-gpu-layers <N>      layers to offload to GPU (default 0 = CPU; use -1/all for full offload)

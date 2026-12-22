@@ -18,8 +18,8 @@ struct Args {
     #[arg(long)]
     model: PathBuf,
 
-    /// Bind address
-    #[arg(long, default_value = "127.0.0.1")]
+    /// Bind address (0.0.0.0 listens on all interfaces, e.g. for LAN/Tailscale access)
+    #[arg(long, default_value = "0.0.0.0")]
     host: String,
 
     /// Bind port
