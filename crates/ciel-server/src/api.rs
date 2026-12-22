@@ -16,7 +16,7 @@ use ciel_core::types::{
     ChatMessage, FinishReason, GenEvent, GenerationParams, GenerationStats, Role,
 };
 use futures_util::{stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -1040,7 +1040,7 @@ pub async fn embeddings(State(state): State<SharedState>, bytes: axum::body::Byt
 /// Body of `POST /api/load`.
 #[derive(Deserialize)]
 pub struct LoadRequest {
-    /// File name (not a path) inside the models directory.
+    /// Path relative to the models directory, e.g. `org/repo/file.gguf`.
     pub file: String,
 }
 
@@ -1056,7 +1056,7 @@ pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Byt
     if !valid_model_file(&req.file) {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "`file` must be a plain .gguf name inside the models directory",
+            "`file` must be a relative .gguf path inside the models directory",
             "invalid_request_error",
         );
     }
@@ -1105,6 +1105,60 @@ pub async fn unload_model(State(state): State<SharedState>) -> Response {
     }
 }
 
+/// One GGUF file present in the models directory.
+#[derive(Serialize)]
+struct LocalFileCard {
+    /// Path relative to the models directory, '/'-separated.
+    path: String,
+    size: u64,
+    /// Last-modified time as epoch seconds.
+    modified: i64,
+}
+
+/// Recursively collect `.gguf` files under `root`, skipping hidden entries.
+fn walk_gguf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<LocalFileCard>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if path.is_dir() {
+            walk_gguf(root, &path, out);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push(LocalFileCard {
+                path: rel,
+                size: meta.len(),
+                modified: meta
+                    .modified()
+                    .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+                    .unwrap_or(0),
+            });
+        }
+    }
+}
+
+/// GET /api/files — every GGUF file downloaded into the models directory.
+pub async fn list_files(State(state): State<SharedState>) -> Response {
+    let mut out: Vec<LocalFileCard> = Vec::new();
+    if state.models_dir.is_dir() {
+        walk_gguf(&state.models_dir, &state.models_dir, &mut out);
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    Json(serde_json::json!({ "files": out })).into_response()
+}
+
 // ---------- model download ----------
 
 /// Body of `POST /api/download`.
@@ -1118,13 +1172,14 @@ pub struct DownloadRequest {
 
 /// True when a file name is safe to join onto the models directory.
 fn valid_model_file(file: &str) -> bool {
-    file.to_ascii_lowercase().ends_with(".gguf")
-        && !file.is_empty()
-        && file != "."
-        && file != ".."
-        && !file.contains('/')
+    !file.is_empty()
+        && file.to_ascii_lowercase().ends_with(".gguf")
+        && !file.starts_with('/')
         && !file.contains('\\')
         && !file.contains('\0')
+        && !file
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 /// Releases the single-download flag when dropped (even on panic).
@@ -1148,13 +1203,13 @@ async fn run_download(
 ) {
     let _guard = guard;
     let result: Result<(), String> = async {
-        let url = format!(
-            "https://huggingface.co/{}/resolve/main/{}",
-            repo.trim_start_matches("https://huggingface.co/"),
-            file
-        );
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let out = dir.join(&file);
+        let repo = repo.trim_start_matches("https://huggingface.co/").trim_matches('/');
+        let url = format!("https://huggingface.co/{}/resolve/main/{}", repo, file);
+        // One subdirectory per repo so identical file names from different
+        // repos never overwrite each other.
+        let out_dir = dir.join(repo);
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let out = out_dir.join(&file);
         let resp = reqwest::get(&url)
             .await
             .map_err(|e| e.to_string())?
@@ -1204,7 +1259,11 @@ pub async fn download_model(
 ) -> Response {
     let repo = req.repo.trim().to_string();
     let file = req.file.trim().to_string();
-    if repo.is_empty() || !valid_model_file(&file) {
+    if repo.is_empty()
+        || repo.starts_with('/')
+        || repo.contains("..")
+        || !valid_model_file(&file)
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "repo required; file must be a .gguf file name" })),
@@ -1250,6 +1309,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(legacy_completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/api/files", get(list_files))
         .route("/api/download", post(download_model))
         .route("/api/load", post(load_model))
         .route("/api/unload", post(unload_model))

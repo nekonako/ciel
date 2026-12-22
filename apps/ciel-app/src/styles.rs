@@ -208,6 +208,16 @@ pub const CSS: &str = r#"
     background: none; border: none; font-family: inherit; text-align: left; width: 100%; display: block;
   }
   .hub-row:hover { background: var(--surface2); }
+  .hub-row-btn {
+    background: none; border: none; font-family: inherit; text-align: left;
+    width: 100%; cursor: pointer; display: block; padding: 0;
+  }
+  .hub-unload {
+    position: absolute; right: 10px; bottom: 6px;
+    background: none; border: none; padding: 0; cursor: pointer;
+    font-family: var(--mono); font-size: 10.5px; color: var(--danger);
+  }
+  .hub-unload:hover { text-decoration: underline; }
   .hub-row .id {
     font-size: 12.5px; color: var(--text); font-family: var(--mono);
     display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 110px;

@@ -12,7 +12,7 @@
 
 use dioxus::prelude::*;
 
-use crate::api::{self, ChatMessage, GenParams, HubModel, UsageInfo};
+use crate::api::{self, ChatMessage, GenParams, HubModel, LocalFile, UsageInfo};
 use crate::store;
 use std::collections::HashMap;
 
@@ -157,6 +157,8 @@ pub struct AppState {
     pub loaded_file: Signal<Option<String>>,
     /// Error from the most recent load attempt, shown in the hub.
     pub load_err: Signal<Option<String>>,
+    /// GGUF files present in the server's models directory (GET /api/files).
+    pub local_files: Signal<Vec<LocalFile>>,
 }
 
 impl AppState {
@@ -224,15 +226,16 @@ impl AppState {
     pub fn reconnect(&self) {
         let c = self.client.clone();
         let u = self.server_url.read().clone();
-        let (models, model, error, ctx, loaded) = (
-        self.models,
-        self.model,
-        self.error,
-        self.ctx,
-        self.loaded_file,
-    );
+        let (models, model, error, ctx, loaded, local_files) = (
+            self.models,
+            self.model,
+            self.error,
+            self.ctx,
+            self.loaded_file,
+            self.local_files,
+        );
         spawn(async move {
-            refresh(c, u, models, model, error, ctx, loaded).await;
+            refresh(c, u, models, model, error, ctx, loaded, local_files).await;
         });
     }
 
@@ -294,6 +297,7 @@ impl AppState {
             .write()
             .insert(key.clone(), DownloadState::Running(0));
         let client = self.client.clone();
+        let st = self.clone();
         let url = format!("{}/api/download", self.server_url.read().trim_end_matches('/'));
         let payload = serde_json::json!({ "repo": repo, "file": file });
         spawn(async move {
@@ -343,7 +347,23 @@ impl AppState {
                 if !matches!(d.get(&key), Some(DownloadState::Done)) {
                     d.insert(key, DownloadState::Error(e));
                 }
+            } else {
+                // The file just landed in the models directory: refresh the
+                // local-file listing so the Library / dropdown see it.
+                st.reconnect();
             }
+        });
+    }
+
+    /// Free the engine on the server (POST /api/unload) and refetch state.
+    pub fn unload_model(&self) {
+        let st = self.clone();
+        spawn(async move {
+            if let Err(e) = api::unload(&st.client, &st.server_url.read()).await {
+                let mut err = st.load_err;
+                err.set(Some(e));
+            }
+            st.reconnect();
         });
     }
 }
@@ -808,11 +828,14 @@ fn ico_sun() -> Element {
 
 /// Whether a quantization row counts as downloaded: the seed list ships its
 /// own status; live rows are matched against the locally loaded model id.
-fn quant_downloaded(seed: bool, q: &Quant, model_up: &str) -> bool {
+fn quant_downloaded(seed: bool, q: &Quant, model_up: &str, local_up: &str) -> bool {
     if seed {
         q.downloaded
     } else {
+        // Either the loaded model's name or any file already on disk in the
+        // models directory carries this quant.
         model_up.contains(&q.name.to_uppercase())
+            || local_up.contains(&q.name.to_uppercase())
     }
 }
 
@@ -885,6 +908,7 @@ pub fn App() -> Element {
     let running_load = use_signal(|| Option::<String>::None);
     let loaded_file = use_signal(|| Option::<String>::None);
     let load_err = use_signal(|| Option::<String>::None);
+    let local_files = use_signal(Vec::<LocalFile>::new);
 
     // -- shared state for the hub / library / settings pages --
     let app_state = AppState {
@@ -902,6 +926,7 @@ pub fn App() -> Element {
         running_load,
         loaded_file,
         load_err,
+        local_files,
     };
     // Own clone handed to context; `app_state` itself stays alive for the rsx.
     let provided_state = app_state.clone();
@@ -914,7 +939,7 @@ pub fn App() -> Element {
         let c = init_client.clone();
         let u = init_url.clone();
         async move {
-            refresh(c, u, models, model, error, ctx, loaded_file).await;
+            refresh(c, u, models, model, error, ctx, loaded_file, local_files).await;
         }
     });
 
@@ -1148,9 +1173,17 @@ pub fn App() -> Element {
     );
     let (mname, mquant) = split_model(&model());
     let model_up = model().to_uppercase();
+    let local_up = local_files()
+        .iter()
+        .map(|f| f.path.to_uppercase())
+        .collect::<Vec<String>>()
+        .join(" ");
 
     // Model chip label shared by both composers.
     let model_label = if mname.is_empty() { "no model".to_string() } else { mname.clone() };
+
+    // AppState clone for actions the dropdown triggers (load / unload).
+    let st = app_state.clone();
 
     // The model hub dropdown — rendered inside whichever composer is active.
     let make_dropdown = move || rsx! {
@@ -1227,11 +1260,11 @@ pub fn App() -> Element {
                         for q in hub_quants().clone() {
                             div { class: "quant",
                                 span { "{q.name}" }
-                                if quant_downloaded(hub_seed(), &q, &model_up) {
+                                if quant_downloaded(hub_seed(), &q, &model_up, &local_up) {
                                     span { class: "dl", "downloaded" }
                                 }
                                 span { class: "sz", "{fmt_size(q.size)}" }
-                                if quant_downloaded(hub_seed(), &q, &model_up) {
+                                if quant_downloaded(hub_seed(), &q, &model_up, &local_up) {
                                     span { class: "trash", {ico_trash("12", true)} }
                                 }
                             }
@@ -1240,20 +1273,56 @@ pub fn App() -> Element {
                 }
             } else {
                 div { class: "hub-list",
-                    if models().is_empty() {
-                        div { class: "quant-head", "No models — start ciel-server first" }
+                    if local_files().is_empty() {
+                        div { class: "quant-head", "Nothing downloaded yet — fetch a model from the hub" }
                     } else {
-                        for m in models().clone() {
-                            button {
-                                class: if *m == model() { "hub-row sel" } else { "hub-row" },
-                                onclick: move |_| {
-                                    model.set(m.clone());
-                                    show_models.set(false);
+                        for f in local_files() {
+                            div {
+                                class: if f.path == loaded_file().unwrap_or_default() {
+                                    "hub-row sel"
+                                } else {
+                                    "hub-row"
                                 },
-                                span { class: "sz", if *m == model() { "loaded" } else { "" } }
-                                span { class: "id", "{m}" }
+                                button {
+                                    class: "hub-row-btn",
+                                    onclick: {
+                                        let path = f.path.clone();
+                                        let st = st.clone();
+                                        move |_| {
+                                            if path != loaded_file().unwrap_or_default() {
+                                                st.load_model(&path);
+                                            }
+                                            show_models.set(false);
+                                        }
+                                    },
+                                    span {
+                                        class: "sz",
+                                        if f.path == loaded_file().unwrap_or_default() {
+                                            "loaded"
+                                        } else {
+                                            ""
+                                        }
+                                    }
+                                    span { class: "id", "{f.path}" }
+                                }
+                                if f.path == loaded_file().unwrap_or_default() {
+                                    button {
+                                        class: "hub-unload",
+                                        onclick: {
+                                            let st = st.clone();
+                                            move |_| {
+                                                st.unload_model();
+                                                show_models.set(false);
+                                            }
+                                        },
+                                        "Unload"
+                                    }
+                                }
                             }
                         }
+                    }
+                    if let Some(e) = load_err() {
+                        div { class: "errorbar inline", "{e}" }
                     }
                 }
             }
@@ -1677,16 +1746,40 @@ async fn refresh(
     mut error: Signal<Option<String>>,
     mut ctx: Signal<usize>,
     mut loaded: Signal<Option<String>>,
+    mut local_files: Signal<Vec<LocalFile>>,
 ) {
     match api::list_models(&client, &url).await {
         Ok(list) => {
             models.set(list);
+            // Keep the on-disk listing in sync and mirror the served model
+            // back onto its source file so the chip, the hub Run button and
+            // the dropdown all agree on what is loaded.
+            if let Ok(files) = api::list_local_files(&client, &url).await {
+                if let Some(id) = models().first().cloned() {
+                    let stem = |p: &str| {
+                        let base = p.rsplit('/').next().unwrap_or(p);
+                        match base.rfind('.') {
+                            Some(i) if i > 0 => base[..i].to_string(),
+                            _ => base.to_string(),
+                        }
+                    };
+                    if let Some(f) = files
+                        .iter()
+                        .find(|f| f.path == id || stem(&f.path) == stem(&id))
+                    {
+                        loaded.set(Some(f.path.clone()));
+                    }
+                }
+                local_files.set(files);
+            }
             if models().is_empty() {
                 // Nothing served: drop the stale selection so the UI shows
                 // the "no model" state instead of a ghost model chip.
                 model.set(String::new());
                 loaded.set(None);
-            } else if model().is_empty() {
+            } else if !models().contains(&model()) {
+                // The selection went stale (model unloaded or replaced on the
+                // server): fall back to whatever is served now.
                 model.set(models()[0].clone());
             }
             if let Ok((_, n)) = api::health(&client, &url).await {
@@ -1697,6 +1790,7 @@ async fn refresh(
         }
         Err(e) => {
             models.set(Vec::new());
+            local_files.set(Vec::new());
             error.set(Some(format!("could not reach the local server: {e}")));
         }
     }

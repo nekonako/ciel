@@ -169,6 +169,55 @@ pub async fn health(
     Ok((parsed.model, parsed.n_ctx as usize))
 }
 
+/// One GGUF file downloaded into the server's models directory.
+#[derive(Clone, Debug, Deserialize)]
+pub struct LocalFile {
+    /// Path relative to the models directory, '/'-separated.
+    pub path: String,
+    pub size: u64,
+    pub modified: i64,
+}
+
+/// Fetch the GGUF files present in the server's models directory.
+pub async fn list_local_files(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<Vec<LocalFile>, String> {
+    let url = format!("{}/api/files", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GET {url} -> HTTP {}", resp.status()));
+    }
+    #[derive(Deserialize)]
+    struct Resp {
+        files: Vec<LocalFile>,
+    }
+    let parsed: Resp = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad /api/files payload: {e}"))?;
+    Ok(parsed.files)
+}
+
+/// POST /api/unload — free the model the server currently serves.
+pub async fn unload(client: &reqwest::Client, base_url: &str) -> Result<(), String> {
+    let url = format!("{}/api/unload", base_url.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .send()
+        .await
+        .map_err(|e| format!("{url}: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("POST {url} -> HTTP {}", resp.status()))
+    }
+}
+
 /// Stream a chat completion, invoking `on_delta` for every content chunk and
 /// `on_usage` once the server reports token usage. Returns the full assistant
 /// text once the stream ends.

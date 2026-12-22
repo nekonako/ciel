@@ -46,16 +46,40 @@ fn download_action(st: AppState, repo: String, filename: String) -> Element {
     let st_dl = st.clone();
     let repo_dl = repo.clone();
     let file_dl = filename.clone();
-    match st.downloads.read().get(&key).cloned() {
-        Some(DownloadState::Running(pct)) => rsx! {
+    // The GGUF may already sit in the models directory from an earlier
+    // download (or a seeded directory): show it as Ready without a new fetch.
+    let rel = format!("{repo}/{filename}");
+    let already_local = st
+        .local_files
+        .read()
+        .iter()
+        .any(|f| f.path == rel || f.path == filename);
+    let rel_dl = rel.clone();
+    let session = st.downloads.read().get(&key).cloned();
+    match (session, already_local) {
+        (Some(DownloadState::Running(pct)), _) => rsx! {
             div { class: "dl-prog",
                 div { class: "dl-bar", style: "width: {pct}%" }
                 span { class: "dl-pct", "{pct}%" }
             }
         },
-        Some(DownloadState::Done) => {
-            let running = st.running_load.read().as_deref() == Some(file_dl.as_str());
-            let loaded = st.loaded_file.read().as_deref() == Some(file_dl.as_str());
+        (Some(DownloadState::Error(e)), _) => rsx! {
+            div { class: "dl-err",
+                span { class: "dl-err-msg", "{e}" }
+                button {
+                    class: "pill-btn sm",
+                    onclick: move |_| { st_dl.start_download(&repo_dl, &file_dl); },
+                    "Retry"
+                }
+            }
+        },
+        (Some(DownloadState::Done), _) | (None, true) => {
+            let running_file = st.running_load.read().clone();
+            let running = running_file.as_deref() == Some(file_dl.as_str())
+                || running_file.as_deref() == Some(rel_dl.as_str());
+            let loaded_file = st.loaded_file.read().clone();
+            let loaded = loaded_file.as_deref() == Some(file_dl.as_str())
+                || loaded_file.as_deref() == Some(rel_dl.as_str());
             let load_err = st.load_err.read().clone();
             rsx! {
                 div { class: "dl-done",
@@ -67,7 +91,7 @@ fn download_action(st: AppState, repo: String, filename: String) -> Element {
                     } else {
                         button {
                             class: "pill-btn sm primary",
-                            onclick: move |_| { st_dl.load_model(&file_dl); },
+                            onclick: move |_| { st_dl.load_model(&rel_dl); },
                             "Run"
                         }
                     }
@@ -77,17 +101,7 @@ fn download_action(st: AppState, repo: String, filename: String) -> Element {
                 }
             }
         },
-        Some(DownloadState::Error(e)) => rsx! {
-            div { class: "dl-err",
-                span { class: "dl-err-msg", "{e}" }
-                button {
-                    class: "pill-btn sm",
-                    onclick: move |_| { st_dl.start_download(&repo_dl, &file_dl); },
-                    "Retry"
-                }
-            }
-        },
-        None => rsx! {
+        (None, false) => rsx! {
             button {
                 class: "pill-btn sm",
                 onclick: move |_| { st_dl.start_download(&repo_dl, &file_dl); },
