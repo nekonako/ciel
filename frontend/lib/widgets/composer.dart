@@ -5,7 +5,7 @@ import 'package:provider/provider.dart';
 import '../palette.dart';
 import '../state.dart';
 
-/// The "Ask anything" composer card: input, tool chips, model chip, send.
+/// The "Ask anything" composer card: input, model chip and send.
 class Composer extends StatefulWidget {
   const Composer({super.key, this.controller, this.autofocus = true});
 
@@ -19,7 +19,6 @@ class Composer extends StatefulWidget {
 class _ComposerState extends State<Composer> {
   late final TextEditingController _ctrl =
       widget.controller ?? TextEditingController();
-  bool _think = true;
 
   @override
   void dispose() {
@@ -64,27 +63,8 @@ class _ComposerState extends State<Composer> {
           const SizedBox(height: 8),
           Row(
             children: [
-              // Tool chips scroll horizontally on narrow viewports; the
-              // model chip, mic and send button stay pinned to the right.
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _chip(context, icon: Icons.attach_file, label: ''),
-                      _chip(
-                        context,
-                        icon: Icons.lightbulb_outline,
-                        label: 'Think',
-                        active: _think,
-                        onTap: () => setState(() => _think = !_think),
-                      ),
-                      _chip(context, icon: Icons.public, label: 'Search'),
-                      _chip(context, icon: Icons.terminal, label: 'Code'),
-                    ],
-                  ),
-                ),
-              ),
+              // Model chip, mic and send button, pinned to the right.
+              const Spacer(),
               const _ModelChip(),
               IconButton(
                 tooltip: 'Voice input (ciel-voice)',
@@ -109,34 +89,7 @@ class _ComposerState extends State<Composer> {
     );
   }
 
-  Widget _chip(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    bool active = false,
-    VoidCallback? onTap,
-  }) {
-    return InkWell(
-      onTap: onTap ?? () {},
-      borderRadius: BorderRadius.circular(8),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 14, color: active ? Pal.gold : Pal.muted),
-            if (label.isNotEmpty) ...[
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(fontSize: 12, color: active ? Pal.gold : Pal.muted),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
+
 
   static void _snack(BuildContext context, String msg) {
     ScaffoldMessenger.of(context).showSnackBar(
