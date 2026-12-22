@@ -1277,11 +1277,13 @@ pub fn App() -> Element {
                         div { class: "quant-head", "Nothing downloaded yet — fetch a model from the hub" }
                     } else {
                         for f in local_files() {
+                            // Flow layout (not absolute overlays) so the loaded
+                            // tag and Unload stay readable on phone widths.
                             div {
                                 class: if f.path == loaded_file().unwrap_or_default() {
-                                    "hub-row sel"
+                                    "hub-row hub-row-local sel"
                                 } else {
-                                    "hub-row"
+                                    "hub-row hub-row-local"
                                 },
                                 button {
                                     class: "hub-row-btn",
@@ -1295,19 +1297,12 @@ pub fn App() -> Element {
                                             show_models.set(false);
                                         }
                                     },
-                                    span {
-                                        class: "sz",
-                                        if f.path == loaded_file().unwrap_or_default() {
-                                            "loaded"
-                                        } else {
-                                            ""
-                                        }
-                                    }
                                     span { class: "id", "{f.path}" }
                                 }
                                 if f.path == loaded_file().unwrap_or_default() {
+                                    span { class: "loaded-tag", "loaded" }
                                     button {
-                                        class: "hub-unload",
+                                        class: "hub-unload-flow",
                                         onclick: {
                                             let st = st.clone();
                                             move |_| {

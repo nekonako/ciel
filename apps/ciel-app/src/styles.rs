@@ -218,10 +218,24 @@ pub const CSS: &str = r#"
     font-family: var(--mono); font-size: 10.5px; color: var(--danger);
   }
   .hub-unload:hover { text-decoration: underline; }
+  /* local-file rows use a flow layout so the loaded tag and Unload never
+     collide with the file name on narrow screens */
+  .hub-row-local { display: flex; align-items: center; gap: 8px; }
+  .hub-row-local .hub-row-btn { flex: 1; min-width: 0; }
+  .loaded-tag {
+    flex: none; font-family: var(--mono); font-size: 10.5px; color: var(--primary);
+  }
+  .hub-unload-flow {
+    flex: none; background: none; border: none; padding: 0; cursor: pointer;
+    font-family: var(--mono); font-size: 10.5px; color: var(--danger);
+  }
+  .hub-unload-flow:hover { text-decoration: underline; }
   .hub-row .id {
     font-size: 12.5px; color: var(--text); font-family: var(--mono);
     display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 110px;
   }
+  /* local rows reserve no right gutter: tag + Unload sit in the flow */
+  .hub-row-local .id { padding-right: 0; }
   .hub-row .sz {
     position: absolute; right: 10px; top: 8px;
     font-size: 11px; color: var(--faint); font-family: var(--mono);
@@ -371,6 +385,8 @@ pub const CSS: &str = r#"
     .model-chip { padding: 5px 8px; gap: 5px; }
     .model-chip .q { display: none; }
     .model-chip .mname { max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* the fixed 420px dropdown would hang off the left edge on phones */
+    .dropdown { left: 8px; right: 8px; width: auto; }
     /* safety net: if the row still cannot fit, wrap instead of clipping */
     .composer-row { flex-wrap: wrap; row-gap: 6px; }
   }
