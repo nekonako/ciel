@@ -21,6 +21,19 @@ pub struct ChatOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub stream: bool,
+    /// Shared conversation session id. When set, the server keeps the
+    /// history for this session (voice daemon + avatar page share it), and
+    /// only the newest user message is sent per turn.
+    pub session: Option<String>,
+}
+
+impl ChatOptions {
+    /// True when a non-empty session id is configured.
+    pub fn session_enabled(&self) -> bool {
+        self.session
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 impl Default for ChatOptions {
@@ -30,6 +43,7 @@ impl Default for ChatOptions {
             temperature: None,
             max_tokens: None,
             stream: true,
+            session: None,
         }
     }
 }
@@ -81,6 +95,9 @@ async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -
         "stream": opts.stream,
         "stream_options": { "include_usage": true },
     });
+    if opts.session_enabled() {
+        body["session"] = json!(opts.session.as_deref().unwrap_or_default().trim());
+    }
     if let Some(t) = opts.temperature {
         body["temperature"] = json!(t);
     }
@@ -185,6 +202,14 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         }
     }
 
+    if opts.session_enabled() {
+        println!(
+            "  {} shared session '{}': the server holds this conversation and it is also visible to the voice daemon and the avatar page",
+            colors::success("note"),
+            opts.session.as_deref().unwrap_or_default().trim()
+        );
+    }
+
     let mut messages: Vec<Value> = Vec::new();
     let mut turn_count = 0usize;
 
@@ -244,7 +269,15 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         messages.push(json!({ "role": "user", "content": line }));
         turn_count += 1;
 
-        match stream_reply(client, opts, &messages).await {
+        // With a shared session the server already holds the history, so only
+        // the newest user message is sent (it takes precedence over the local
+        // copy, which merely drives the local echo).
+        let to_send: &[Value] = if opts.session_enabled() {
+            &messages[messages.len() - 1..]
+        } else {
+            &messages
+        };
+        match stream_reply(client, opts, to_send).await {
             Ok(reply) => {
                 if !reply.trim().is_empty() {
                     messages.push(json!({ "role": "assistant", "content": reply }));

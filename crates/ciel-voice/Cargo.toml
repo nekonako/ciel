@@ -3,7 +3,7 @@ name = "ciel-voice"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Local voice pipeline: mic -> VAD -> wake word -> STT -> ciel-core LLM -> TTS -> speaker"
+description = "Local voice pipeline: mic -> VAD -> wake word -> STT -> ciel-server LLM -> TTS -> speaker"
 
 [lib]
 name = "ciel_voice"
@@ -14,7 +14,10 @@ name = "ciel-voice"
 path = "src/main.rs"
 
 [dependencies]
-ciel-core = { path = "../ciel-core" }
+# LLM brain: an OpenAI-compatible HTTP client towards a running ciel-server.
+# (The in-process ciel-core engine is gone — one shared model instance for
+# voice, CLI and the avatar page.)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 # NOTE: use the `shared` link mode, not `static` (the default).
 # Reason: on Linux the prebuilt static sherpa-onnx/ONNX Runtime libs are
 # compiled with _GLIBCXX_USE_CXX11_ABI=0 (COW strings, GCC 11), while
@@ -39,5 +42,7 @@ tokio = { workspace = true }
 tokio-tungstenite = "0.26"
 base64 = "0.22"
 futures-util = "0.3"
+# Chunk type of reqwest's bytes_stream() (already in the tree via reqwest).
+bytes = "1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

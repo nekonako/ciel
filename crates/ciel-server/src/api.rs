@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json, Router,
@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::openai::*;
+use crate::sessions::{SessionStore, SessionTurn};
 
 pub type SharedState = Arc<ApiState>;
 
@@ -30,6 +31,8 @@ pub struct ApiState {
     pub models_dir: std::path::PathBuf,
     /// Serializes downloads — one file at a time (compare-and-swap flag).
     pub download_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Conversation sessions shared by every client (voice, CLI, avatar page).
+    pub sessions: SessionStore,
     /// Runtime model settings applied by `POST /api/load` for models that
     /// were not given at startup (defaults match the server's CLI flags).
     pub n_ctx: u32,
@@ -44,6 +47,7 @@ impl ApiState {
             engine,
             models_dir: models_dir.into(),
             download_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sessions: SessionStore::default(),
             n_ctx: 2048,
             n_gpu_layers: 0,
             n_threads: None,
@@ -315,9 +319,64 @@ pub async fn chat_completions(
             "invalid_request_error",
         );
     }
-    let messages = match build_messages(&req.messages) {
+    let mut messages = match build_messages(&req.messages) {
         Ok(m) => m,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
+    };
+
+    // ---- shared conversation session (Ciel extension) ----------------
+    // When `session` is set the stored history — not the messages the client
+    // sent — provides the conversation: every channel (voice, CLI, avatar
+    // page) writes to and reads from the same assistant memory. The request
+    // contributes its system prompt (if any, last writer wins) and its last
+    // user message as the new turn.
+    let session = {
+        let id = req
+            .session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match id {
+            None => None,
+            Some(id) => {
+                let system = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "system")
+                    .map(|m| m.content.clone())
+                    .filter(|s| !s.trim().is_empty());
+                state.sessions.set_system(id, system);
+                let Some(user) = req.messages.iter().rev().find(|m| m.role == "user") else {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "a session request must contain a user message",
+                        "invalid_request_error",
+                    );
+                };
+                let user = user.content.clone();
+                let budget = (state.n_ctx / 2).max(512) as usize;
+                let history = state.sessions.history(id, budget);
+                let mut msgs: Vec<ChatMessage> = Vec::new();
+                if let Some(sys) = state.sessions.get(id).and_then(|s| s.system) {
+                    msgs.push(ChatMessage { role: Role::System, content: sys });
+                }
+                for m in history {
+                    msgs.push(ChatMessage {
+                        role: if m.role == "assistant" { Role::Assistant } else { Role::User },
+                        content: m.content,
+                    });
+                }
+                msgs.push(ChatMessage { role: Role::User, content: user.clone() });
+                messages = msgs;
+                Some(SessionTurn {
+                    store: state.sessions.clone(),
+                    id: id.to_string(),
+                    user,
+                    budget,
+                })
+            }
+        }
     };
 
     // ---- tools / response_format ------------------------------------
@@ -476,18 +535,28 @@ pub async fn chat_completions(
     });
 
     if req.stream.unwrap_or(false) {
-        stream_chat(state, name, messages, params, req.stream_options, tool_ctx)
+        stream_chat(
+            state,
+            name,
+            messages,
+            params,
+            req.stream_options,
+            tool_ctx,
+            session,
+        )
     } else {
-        one_shot_chat(state, name, messages, params, tool_ctx).await
+        one_shot_chat(state, name, messages, params, tool_ctx, session).await
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn one_shot_chat(
     state: SharedState,
     name: String,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
     tool_ctx: ToolCtx,
+    session: Option<SessionTurn>,
 ) -> Response {
     let id = request_id();
     let created = now();
@@ -543,6 +612,12 @@ async fn one_shot_chat(
         },
     };
 
+    // Record the exchange in the shared session (plain-text answers only:
+    // a tool-call envelope is not conversation text).
+    if let (Some(sess), Some(text)) = (&session, content.as_deref()) {
+        sess.record(text);
+    }
+
     let resp = ChatCompletionResponse {
         id,
         object: "chat.completion",
@@ -562,6 +637,7 @@ async fn one_shot_chat(
     Json(resp).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_chat(
     state: SharedState,
     name: String,
@@ -569,6 +645,7 @@ fn stream_chat(
     params: GenerationParams,
     stream_options: Option<StreamOptions>,
     tool_ctx: ToolCtx,
+    session: Option<SessionTurn>,
 ) -> Response {
     let id = request_id();
     let created = now();
@@ -592,12 +669,15 @@ fn stream_chat(
     // envelope has arrived). Without tools, tokens stream as usual.
     let buffer_tools = !matches!(tool_ctx.mode, ToolMode::Off);
     let mut buf = String::new();
+    // Full answer text, for recording the exchange in a shared session.
+    let mut full = String::new();
 
     let mut first = true;
     let stream = ReceiverStream::new(rx).flat_map(move |ev| {
         let mut out: Vec<Result<String, axum::BoxError>> = Vec::new();
         match ev {
             GenEvent::Token { piece } => {
+                full.push_str(&piece);
                 if buffer_tools {
                     buf.push_str(&piece);
                     return stream::iter(out);
@@ -626,6 +706,13 @@ fn stream_chat(
                 stats,
                 finish_reason,
             } => {
+                // Record the exchange in the shared session (plain-text
+                // answers only — see one_shot_chat).
+                if let Some(sess) = &session {
+                    if matches!(tool_ctx.mode, ToolMode::Off) {
+                        sess.record(&full);
+                    }
+                }
                 let usage = if include_usage {
                     Some(usage_from(Some(&stats)))
                 } else {
@@ -1402,6 +1489,62 @@ pub async fn download_model(
         .into_response()
 }
 
+// ---------- shared sessions ----------
+
+/// GET /api/sessions — list stored conversations with their turn counts.
+async fn list_sessions(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let sessions: Vec<serde_json::Value> = state
+        .sessions
+        .list()
+        .into_iter()
+        .map(|(id, turns)| serde_json::json!({ "id": id, "turns": turns }))
+        .collect();
+    Json(serde_json::json!({ "sessions": sessions }))
+}
+
+/// GET /api/sessions/{id} — full history of one session.
+async fn get_session(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
+    match state.sessions.get(&id) {
+        Some(s) => Json(serde_json::json!({
+            "id": id,
+            "system": s.system,
+            "messages": s.messages,
+        }))
+        .into_response(),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            &format!("no session '{id}'"),
+            "invalid_request_error",
+        ),
+    }
+}
+
+/// DELETE /api/sessions/{id} — drop a session entirely.
+async fn delete_session(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
+    if state.sessions.delete(&id) {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    } else {
+        error_response(
+            StatusCode::NOT_FOUND,
+            &format!("no session '{id}'"),
+            "invalid_request_error",
+        )
+    }
+}
+
+/// POST /api/sessions/{id}/clear — empty the history, keep the session.
+async fn clear_session(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
+    if state.sessions.clear(&id) {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    } else {
+        error_response(
+            StatusCode::NOT_FOUND,
+            &format!("no session '{id}'"),
+            "invalid_request_error",
+        )
+    }
+}
+
 // ---------- router ----------
 
 /// Build the full API router. Shared by `main` and integration tests.
@@ -1419,6 +1562,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/download", post(download_model))
         .route("/api/load", post(load_model))
         .route("/api/unload", post(unload_model))
+        .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/{id}", get(get_session).delete(delete_session))
+        .route("/api/sessions/{id}/clear", post(clear_session))
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)

@@ -71,6 +71,13 @@ pub struct VoiceConfig {
     /// to this ciel-avatar parameter relay URL (e.g. ws://127.0.0.1:8790/),
     /// so the rendered avatar lip-syncs and emotes while Ciel talks.
     pub avatar_relay: Option<String>,
+    /// URL of the running ciel-server that provides the LLM brain
+    /// (e.g. http://127.0.0.1:8080). The voice pipeline no longer embeds an
+    /// engine — one shared model serves voice, CLI and the avatar page.
+    pub server_url: Option<String>,
+    /// Conversation session id shared with the CLI and the avatar page, so
+    /// every channel sees the same memory (server-side session storage).
+    pub session_id: String,
 }
 
 impl Default for VoiceConfig {
@@ -94,6 +101,8 @@ impl Default for VoiceConfig {
             tts_sid: 0,
             tts_speed: 1.05,
             avatar_relay: None,
+            server_url: None,
+            session_id: "ciel".into(),
         }
     }
 }

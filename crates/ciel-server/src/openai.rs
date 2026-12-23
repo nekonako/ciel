@@ -14,6 +14,12 @@ pub struct ChatCompletionRequest {
     /// Ciel extension (not standard OpenAI).
     #[serde(default)]
     pub top_k: Option<i32>,
+    /// Ciel extension: conversation session id. When set, the server keeps
+    /// (and extends) the conversation history for this session instead of
+    /// relying on the client to resend it: the request contributes its system
+    /// prompt (if any) and its last user message as the new turn.
+    #[serde(default)]
+    pub session: Option<String>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
     /// Newer OpenAI alias for `max_tokens` (takes precedence when both set).
@@ -54,7 +60,7 @@ impl ChatCompletionRequest {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessageReq {
     pub role: String,
     /// String content only for now (multimodal arrays are a TODO).

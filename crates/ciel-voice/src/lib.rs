@@ -9,6 +9,7 @@ pub mod config;
 pub mod daemon;
 pub mod engine;
 pub mod events;
+pub mod server;
 pub mod stt;
 pub mod text;
 pub mod tts;

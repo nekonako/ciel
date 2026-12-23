@@ -3,3 +3,4 @@
 //! The binary in `src/main.rs` is a thin CLI wrapper around [`api::router`].
 pub mod api;
 pub mod openai;
+pub mod sessions;

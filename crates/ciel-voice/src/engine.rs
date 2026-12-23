@@ -1,23 +1,22 @@
 //! The voice pipeline orchestrator: mic -> VAD -> wake word -> STT -> LLM -> TTS -> speaker.
 //!
 //! The pipeline runs on its own OS thread (blocking sherpa work); the LLM
-//! bridge uses a small single-threaded tokio runtime because `ciel-core`
-//! hands back tokio receivers. Events go out via `tokio::sync::broadcast`,
+//! bridge uses a small single-threaded tokio runtime for the HTTP streaming
+//! towards `ciel-server`. Events go out via `tokio::sync::broadcast`,
 //! commands come in via an std mpsc channel.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ciel_core::engine::Engine;
-use ciel_core::types::{ChatMessage, GenEvent, GenerationParams, Role};
 use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use tokio::sync::broadcast;
 
 use crate::audio::{Mic, PlaybackQueue, Speaker};
-use crate::avatar::{self, AvatarJob};
+use crate::avatar::{self, AvatarJob, Outbox};
 use crate::config::VoiceConfig;
 use crate::events::{Command, Phase, VoiceEvent};
+use crate::server::ServerBrain;
 use crate::stt::Asr;
 use crate::text;
 use crate::tts::Tts;
@@ -48,16 +47,16 @@ pub struct VoiceEngine {
 }
 
 impl VoiceEngine {
-    /// Spawn the pipeline thread. `llm` may be `None` (transcripts still work;
+    /// Spawn the pipeline thread. `brain` may be `None` (transcripts still work;
     /// spoken answers become an error event).
-    pub fn spawn(cfg: VoiceConfig, llm: Option<Engine>) -> anyhow::Result<Self> {
+    pub fn spawn(cfg: VoiceConfig, brain: Option<ServerBrain>) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
         let (events_tx, _) = broadcast::channel::<VoiceEvent>(256);
         let handle_events = events_tx.clone();
         let join = std::thread::Builder::new()
             .name("ciel-voice".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || pipeline_main(cfg, llm, cmd_rx, events_tx))
+            .spawn(move || pipeline_main(cfg, brain, cmd_rx, events_tx))
             .map_err(|e| anyhow::anyhow!("spawn voice pipeline: {e}"))?;
         Ok(Self {
             handle: VoiceHandle {
@@ -128,7 +127,7 @@ fn emit(events: &broadcast::Sender<VoiceEvent>, ev: VoiceEvent) {
 #[allow(clippy::too_many_arguments)]
 fn pipeline_main(
     cfg: VoiceConfig,
-    llm: Option<Engine>,
+    brain: Option<ServerBrain>,
     cmd_rx: mpsc::Receiver<Command>,
     events: broadcast::Sender<VoiceEvent>,
 ) {
@@ -206,7 +205,10 @@ fn pipeline_main(
     // is configured; the pipeline never blocks on avatar delivery.
     let avatar_bridge: Option<avatar::Bridge> =
         cfg.avatar_relay.clone().map(|url| avatar::spawn(url));
-    let avatar_tx: Option<Sender<AvatarJob>> = avatar_bridge.as_ref().map(|b| b.sender());
+    let avatar_tx: Option<Sender<Outbox>> = avatar_bridge.as_ref().map(|b| b.sender());
+    // The worker and the main loop both talk to the bridge (speech from the
+    // TTS worker, transcripts/lifecycle from the pipeline itself).
+    let avatar_tx_tts = avatar_tx.clone();
 
     // ---- TTS worker thread --------------------------------------------------
     let (tts_tx, tts_rx) = mpsc::channel::<TtsJob>();
@@ -221,14 +223,14 @@ fn pipeline_main(
                         match tts.synthesize(&text, cfg.tts_sid, cfg.tts_speed) {
                             Ok((samples, rate)) => {
                                 tts_queue.push(&samples);
-                                if let Some(tx) = &avatar_tx {
-                                    let _ = tx.send(AvatarJob {
+                                if let Some(tx) = &avatar_tx_tts {
+                                    let _ = tx.send(Outbox::Speech(AvatarJob {
                                         samples,
                                         rate,
                                         expression,
                                         // The avatar talks while this sentence plays.
                                         activity: Some("speaking".into()),
-                                    });
+                                    }));
                                 }
                             }
                             Err(e) => tracing::error!(%e, "tts failed"),
@@ -242,7 +244,7 @@ fn pipeline_main(
         })
         .expect("spawn tts thread");
 
-    // ---- LLM bridge runtime (ciel-core returns tokio receivers) --------------
+    // ---- Server-bridge runtime (HTTP streaming to ciel-server) --------------
     let rt = match tokio::runtime::Builder::new_current_thread().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -279,6 +281,9 @@ fn pipeline_main(
                 }
                 Command::Say { text } => {
                     emit(&events, VoiceEvent::Assistant { text: text.clone() });
+                    if let Some(tx) = &avatar_tx {
+                        let _ = tx.send(Outbox::transcript("voice", "assistant", &text));
+                    }
                     let _ = tts_tx.send(TtsJob::Sentence {
                         text,
                         expression: None,
@@ -319,7 +324,8 @@ fn pipeline_main(
                                 let utterance = seg.samples().to_vec();
                                 vad.pop();
                                 handle_utterance(
-                                    &utterance, &cfg, &asr, &mut state, &tts_tx, &rt, &llm, &events,
+                                    &utterance, &cfg, &asr, &mut state, &tts_tx, &rt,
+                                    &brain, &events, avatar_tx.as_ref(),
                                 );
                             }
                         }
@@ -350,8 +356,9 @@ fn handle_utterance(
     state: &mut State,
     tts_tx: &Sender<TtsJob>,
     rt: &tokio::runtime::Runtime,
-    llm: &Option<Engine>,
+    brain: &Option<ServerBrain>,
     events: &broadcast::Sender<VoiceEvent>,
+    avatar_tx: Option<&Sender<Outbox>>,
 ) {
     let transcript = asr.transcribe(utterance);
     if transcript.is_empty() {
@@ -389,57 +396,61 @@ fn handle_utterance(
     };
     state.active_deadline = None;
 
-    think_and_speak(command, cfg, llm, tts_tx, rt, state, events);
+    // The avatar page chat panel shows what the assistant actually heard.
+    if let Some(tx) = avatar_tx {
+        let _ = tx.send(Outbox::transcript("voice", "user", &command));
+    }
+
+    think_and_speak(command, cfg, brain, tts_tx, rt, state, events, avatar_tx);
 }
 
 /// LLM answer for one command, streamed sentence-by-sentence into TTS.
+/// The answer arrives from `ciel-server` over SSE; the conversation itself is
+/// remembered server-side under the shared session id.
 #[allow(clippy::too_many_arguments)]
 fn think_and_speak(
     question: String,
     cfg: &VoiceConfig,
-    llm: &Option<Engine>,
+    brain: &Option<ServerBrain>,
     tts_tx: &Sender<TtsJob>,
     rt: &tokio::runtime::Runtime,
     state: &mut State,
     events: &broadcast::Sender<VoiceEvent>,
+    avatar_tx: Option<&Sender<Outbox>>,
 ) {
-    let Some(engine) = llm else {
+    let Some(brain) = brain else {
         emit(
             events,
             VoiceEvent::Error {
-                message: "no LLM model loaded (start with --model <gguf>)".into(),
+                message: "no LLM server (start ciel-server and pass --server-url)".into(),
             },
         );
         return;
     };
     state.phase = Phase::Thinking;
     emit(events, VoiceEvent::State { phase: state.phase });
+    if let Some(tx) = avatar_tx {
+        let _ = tx.send(Outbox::activity("voice", "thinking"));
+    }
 
-    let messages = vec![
-        ChatMessage {
-            role: Role::System,
-            content: cfg.system_prompt.clone(),
-        },
-        ChatMessage {
-            role: Role::User,
-            content: question,
-        },
-    ];
-    let params = GenerationParams {
-        max_tokens: cfg.max_answer_tokens,
-        ..Default::default()
-    };
-    let mut rx = match engine.generate(messages, params) {
-        Ok(rx) => rx,
+    let mut stream = match rt.block_on(brain.start_stream(
+        &cfg.system_prompt,
+        &question,
+        cfg.max_answer_tokens,
+    )) {
+        Ok(s) => s,
         Err(e) => {
             emit(
                 events,
                 VoiceEvent::Error {
-                    message: format!("llm: {e}"),
+                    message: format!("server: {e}"),
                 },
             );
             state.phase = Phase::Idle;
             emit(events, VoiceEvent::State { phase: state.phase });
+            if let Some(tx) = avatar_tx {
+                let _ = tx.send(Outbox::activity("voice", "idle"));
+            }
             return;
         }
     };
@@ -451,41 +462,45 @@ fn think_and_speak(
     // TTS sentence so the avatar bridge can forward it as `expression`.
     let mut emotion: Option<String> = None;
     let mut tag_checked = false;
-    rt.block_on(async {
-        loop {
-            match rx.recv().await {
-                Some(GenEvent::Token { piece }) => {
-                    buf.push_str(&piece);
-                    if !tag_checked && buf.contains(']') {
-                        tag_checked = true;
-                        let (tag, rest) = text::strip_emotion_tag(&buf);
-                        if let Some(tag) = tag {
-                            emotion = Some(tag);
-                            buf = rest;
-                        }
-                    }
-                    for sentence in text::take_complete(&mut buf, 160) {
-                        emit(
-                            events,
-                            VoiceEvent::Assistant {
-                                text: sentence.clone(),
-                            },
-                        );
-                        let _ = tts_tx.send(TtsJob::Sentence {
-                            text: sentence,
-                            expression: emotion.take(),
-                        });
-                        spoken_any = true;
-                    }
-                }
-                Some(GenEvent::Done { .. }) | None => break,
-                Some(GenEvent::Error { message }) => {
-                    emit(events, VoiceEvent::Error { message });
-                    break;
-                }
+    while let Some(res) = stream.next_piece(rt) {
+        let piece = match res {
+            Ok(p) => p,
+            Err(e) => {
+                emit(
+                    events,
+                    VoiceEvent::Error {
+                        message: format!("server: {e}"),
+                    },
+                );
+                break;
+            }
+        };
+        buf.push_str(&piece);
+        if !tag_checked && buf.contains(']') {
+            tag_checked = true;
+            let (tag, rest) = text::strip_emotion_tag(&buf);
+            if let Some(tag) = tag {
+                emotion = Some(tag);
+                buf = rest;
             }
         }
-    });
+        for sentence in text::take_complete(&mut buf, 160) {
+            emit(
+                events,
+                VoiceEvent::Assistant {
+                    text: sentence.clone(),
+                },
+            );
+            if let Some(tx) = avatar_tx {
+                let _ = tx.send(Outbox::transcript("voice", "assistant", &sentence));
+            }
+            let _ = tts_tx.send(TtsJob::Sentence {
+                text: sentence,
+                expression: emotion.take(),
+            });
+            spoken_any = true;
+        }
+    }
 
     // flush the tail (last sentence without terminator)
     for sentence in text::split_sentences(&buf, 160) {
@@ -495,6 +510,9 @@ fn think_and_speak(
                 text: sentence.clone(),
             },
         );
+        if let Some(tx) = avatar_tx {
+            let _ = tx.send(Outbox::transcript("voice", "assistant", &sentence));
+        }
         let _ = tts_tx.send(TtsJob::Sentence {
             text: sentence,
             expression: emotion.take(),
@@ -522,4 +540,7 @@ fn think_and_speak(
 
     state.phase = Phase::Idle;
     emit(events, VoiceEvent::State { phase: state.phase });
+    if let Some(tx) = avatar_tx {
+        let _ = tx.send(Outbox::activity("voice", "idle"));
+    }
 }

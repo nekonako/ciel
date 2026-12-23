@@ -63,6 +63,11 @@ enum Cmd {
         /// Wait for the full reply instead of streaming
         #[arg(long)]
         no_stream: bool,
+
+        /// Shared conversation session id (default for interactive chat:
+        /// "ciel", matching the voice daemon and the avatar page)
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Show the model currently loaded in the server
@@ -228,6 +233,7 @@ async fn run(cli: Cli) -> Result<()> {
         temperature: None,
         max_tokens: None,
         no_stream: false,
+        session: None,
     });
 
     match cmd {
@@ -237,12 +243,17 @@ async fn run(cli: Cli) -> Result<()> {
             temperature,
             max_tokens,
             no_stream,
+            session,
         } => {
             let mut opts = ChatOptions {
                 system: system.or_else(|| cfg.system.clone()),
                 temperature: temperature.or(cfg.temperature),
                 max_tokens: max_tokens.or(cfg.max_tokens),
                 stream: !no_stream,
+                // One-shot (prompt arg / pipe) stays stateless unless a
+                // session is explicitly configured; interactive chat joins
+                // the shared "ciel" session by default.
+                session: session.or_else(|| cfg.session.clone()),
             };
             if !prompt.is_empty() {
                 let text = prompt.join(" ");
@@ -250,6 +261,13 @@ async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             if std::io::stdin().is_terminal() {
+                // Interactive chat joins the shared session by default.
+                // opts.session already holds `session.or(cfg.session)`; only
+                // fill in the default when it is still None (get_or_insert_with
+                // leaves Some("")/Some(" ") untouched, same as before).
+                if !opts.session_enabled() {
+                    opts.session.get_or_insert_with(|| "ciel".into());
+                }
                 chat::repl(&client, &mut opts).await?;
             } else {
                 // Piped stdin: read it all and answer once, no decoration.

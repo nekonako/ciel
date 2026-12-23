@@ -1,9 +1,12 @@
 //! Avatar bridge: forwards synthesized speech (and the optional emotion tag)
 //! to the ciel-avatar parameter relay so a rendered avatar can lip-sync and
-//! emote while the voice pipeline talks.
+//! emote while the voice pipeline talks — plus transcript/lifecycle events
+//! that feed the avatar page's chat panel.
 //!
-//! Wire protocol (controller side of the relay; one JSON message per sentence):
-//!   {"expression": "joy", "activity": "speaking", "tts": {"data": "<base64 wav>"}}
+//! Wire protocol (controller side of the relay; one JSON message per job):
+//!   speech:   {"expression": "joy", "activity": "speaking", "tts": {"data": "<base64 wav>"}}
+//!   event:    {"event": {"channel": "voice", "role": "user", "text": "..."}}
+//!             {"event": {"channel": "voice", "activity": "thinking"}}
 //! `expression` is omitted when the LLM emitted no emotion tag; `activity`
 //! is omitted when the caller has no lifecycle event to report.
 //!
@@ -30,16 +33,39 @@ pub struct AvatarJob {
     pub activity: Option<String>,
 }
 
+/// One thing to hand to the avatar relay: a synthesized sentence (speech)
+/// or a transcript/lifecycle event for the page chat panel.
+pub enum Outbox {
+    Speech(AvatarJob),
+    Event(serde_json::Value),
+}
+
+impl Outbox {
+    /// A transcript line from one channel ("voice", "cli", "page").
+    pub fn transcript(channel: &str, role: &str, text: &str) -> Outbox {
+        Outbox::Event(serde_json::json!({
+            "event": { "channel": channel, "role": role, "text": text },
+        }))
+    }
+
+    /// A lifecycle event without text ("thinking" | "idle").
+    pub fn activity(channel: &str, activity: &str) -> Outbox {
+        Outbox::Event(serde_json::json!({
+            "event": { "channel": channel, "activity": activity },
+        }))
+    }
+}
+
 /// Owns the bridge thread; keep it alive while the pipeline runs, then call
 /// [`Bridge::finish`] to flush pending jobs and wait for the thread to exit.
 pub struct Bridge {
-    tx: Sender<AvatarJob>,
+    tx: Sender<Outbox>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Bridge {
     /// Sender used by the pipeline to hand over jobs.
-    pub fn sender(&self) -> Sender<AvatarJob> {
+    pub fn sender(&self) -> Sender<Outbox> {
         self.tx.clone()
     }
 
@@ -58,7 +84,7 @@ impl Bridge {
 /// Spawn the bridge thread. Dropping every sender makes the thread drain its
 /// channel and exit.
 pub fn spawn(relay_url: String) -> Bridge {
-    let (tx, rx) = mpsc::channel::<AvatarJob>();
+    let (tx, rx) = mpsc::channel::<Outbox>();
     let join = std::thread::Builder::new()
         .name("ciel-avatar-bridge".into())
         .spawn(move || bridge_main(relay_url, rx))
@@ -66,7 +92,7 @@ pub fn spawn(relay_url: String) -> Bridge {
     Bridge { tx, join: Some(join) }
 }
 
-fn bridge_main(relay_url: String, rx: mpsc::Receiver<AvatarJob>) {
+fn bridge_main(relay_url: String, rx: mpsc::Receiver<Outbox>) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -103,9 +129,9 @@ fn deliver(
     stream: &mut Option<
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     >,
-    job: &AvatarJob,
+    job: &Outbox,
 ) {
-    let Some(msg) = build_message(job) else { return }; // empty audio: nothing to send
+    let Some(msg) = build_outbox(job) else { return }; // empty audio: nothing to send
     let mut sent = false;
     while !sent {
         if stream.is_none() {
@@ -138,7 +164,15 @@ async fn connect(
     Ok(ws)
 }
 
-/// Build the relay JSON for one job: `{"expression"?, "activity"?, "tts": {"data"}}`.
+/// Build the relay JSON for one outbox item.
+fn build_outbox(job: &Outbox) -> Option<String> {
+    match job {
+        Outbox::Speech(job) => build_message(job),
+        Outbox::Event(v) => serde_json::to_string(v).ok(),
+    }
+}
+
+/// Build the relay JSON for one speech job: `{"expression"?, "activity"?, "tts": {"data"}}`.
 fn build_message(job: &AvatarJob) -> Option<String> {
     if job.samples.is_empty() {
         return None;

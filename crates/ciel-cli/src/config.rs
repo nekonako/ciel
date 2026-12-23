@@ -28,10 +28,20 @@ pub struct Config {
     pub temperature: Option<f32>,
     /// Default max tokens per reply.
     pub max_tokens: Option<u32>,
+    /// Shared conversation session id (voice daemon + avatar page use the
+    /// same one, so every channel remembers the same conversation).
+    pub session: Option<String>,
 }
 
 /// Known config keys for `ciel config set/unset`.
-pub const KEYS: [&str; 5] = ["url", "model", "system", "temperature", "max_tokens"];
+pub const KEYS: [&str; 6] = [
+    "url",
+    "model",
+    "system",
+    "temperature",
+    "max_tokens",
+    "session",
+];
 
 impl Config {
     pub fn path() -> PathBuf {
@@ -138,6 +148,13 @@ pub fn show(cfg: &Config, url_flag: Option<&str>) {
                 .unwrap_or_else(|| "(server default)".into())
         )
     );
+    println!(
+        "  {}",
+        colors::kv(
+            "session",
+            cfg.session.as_deref().unwrap_or("(none; interactive defaults to 'ciel')")
+        )
+    );
     println!();
     println!(
         "{}",
@@ -148,7 +165,7 @@ pub fn show(cfg: &Config, url_flag: Option<&str>) {
     println!(
         "  {}",
         colors::faint(
-            "env overrides: CIEL_URL, CIEL_MODEL, CIEL_SYSTEM, CIEL_TEMPERATURE, CIEL_MAX_TOKENS"
+            "env overrides: CIEL_URL, CIEL_MODEL, CIEL_SYSTEM, CIEL_TEMPERATURE, CIEL_MAX_TOKENS, CIEL_SESSION"
         )
     );
 }
@@ -175,6 +192,7 @@ pub fn set(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
             anyhow::ensure!(n > 0, "max_tokens must be positive");
             cfg.max_tokens = Some(n);
         }
+        "session" => cfg.session = Some(value.to_string()),
         other => anyhow::bail!(
             "unknown key '{other}' — expected one of: {}",
             KEYS.join(", ")
@@ -192,6 +210,7 @@ pub fn unset(cfg: &mut Config, key: &str) -> Result<()> {
         "system" => cfg.system = None,
         "temperature" => cfg.temperature = None,
         "max_tokens" => cfg.max_tokens = None,
+        "session" => cfg.session = None,
         other => anyhow::bail!("unknown key '{other}'"),
     }
     cfg.save()?;
@@ -206,6 +225,7 @@ pub fn get(cfg: &Config, key: &str) -> Option<String> {
         "system" => cfg.system.clone(),
         "temperature" => cfg.temperature.map(|t| t.to_string()),
         "max_tokens" => cfg.max_tokens.map(|t| t.to_string()),
+        "session" => cfg.session.clone(),
         _ => None,
     }
 }

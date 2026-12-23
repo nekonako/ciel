@@ -18,6 +18,7 @@ use ciel_voice::audio::{Mic, PlaybackQueue, Resampler, Speaker};
 use ciel_voice::config::{ModelPaths, VoiceConfig};
 use ciel_voice::engine::VoiceEngine;
 use ciel_voice::events::Command;
+use ciel_voice::server::ServerBrain;
 use ciel_voice::stt::Asr;
 use ciel_voice::text;
 use ciel_voice::tts::Tts;
@@ -52,9 +53,14 @@ struct RunArgs {
     /// Directory containing vad/, asr/, tts/ model folders.
     #[arg(long, default_value = "models/voice")]
     models_dir: PathBuf,
-    /// GGUF model for the LLM (needed for spoken answers).
+    /// URL of the running ciel-server that provides the LLM brain
+    /// (e.g. http://127.0.0.1:8080). Without it the daemon runs in
+    /// transcripts-only mode.
     #[arg(long)]
-    model: Option<PathBuf>,
+    server_url: Option<String>,
+    /// Conversation session id shared with the CLI and the avatar page.
+    #[arg(long, default_value = "ciel")]
+    session: String,
     /// WebSocket control port.
     #[arg(long, default_value_t = 8765)]
     ws_port: u16,
@@ -118,9 +124,14 @@ struct SelftestArgs {
     text: String,
     #[arg(long, default_value = "/tmp/ciel-voice-selftest.wav")]
     wav: PathBuf,
-    /// Also run the full loop: LLM answer -> TTS -> second wav.
-    #[arg(long)]
-    model: Option<PathBuf>,
+    /// Also run the full loop against a running ciel-server:
+    /// question -> LLM answer -> TTS -> second wav. Bare flag defaults to
+    /// http://127.0.0.1:8080.
+    #[arg(long, num_args = 0..=1, default_missing_value = "http://127.0.0.1:8080")]
+    server: Option<String>,
+    /// Session id for the LLM loop (same session as voice/CLI/page).
+    #[arg(long, default_value = "ciel")]
+    session: String,
 }
 
 #[derive(clap::Args)]
@@ -167,22 +178,29 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     }
     cfg.avatar_relay = args.avatar;
 
-    let llm = if let Some(model_path) = &args.model {
-        let engine = ciel_core::engine::Engine::spawn()?;
-        let status = engine
-            .load(ciel_core::engine::ModelConfig::new(model_path.clone()).with_defaults())
-            .await?;
-        println!(
-            "[ciel-voice] LLM loaded: {}",
-            status.model_name.as_deref().unwrap_or("?")
-        );
-        Some(engine)
-    } else {
-        println!("[ciel-voice] running WITHOUT LLM (transcripts only)");
-        None
+    let brain = match &args.server_url {
+        Some(url) => {
+            let b = ServerBrain::new(url, &args.session)?;
+            match b.health().await {
+                Ok(Some(model)) => {
+                    println!("[ciel-voice] LLM server ready: {model} @ {url}")
+                }
+                Ok(None) => {
+                    println!("[ciel-voice] LLM server at {url} has NO model loaded — spoken answers will fail until one is loaded")
+                }
+                Err(e) => {
+                    println!("[ciel-voice] WARNING: LLM server at {url} unreachable ({e}) — running transcripts-only")
+                }
+            }
+            Some(b)
+        }
+        None => {
+            println!("[ciel-voice] running WITHOUT LLM (transcripts only; pass --server-url to enable answers)");
+            None
+        }
     };
 
-    let mut voice = VoiceEngine::spawn(cfg, llm)?;
+    let mut voice = VoiceEngine::spawn(cfg, brain)?;
     let handle = voice.handle().clone();
     let daemon = tokio::spawn(ciel_voice::daemon::serve(args.ws_port, handle));
     println!(
@@ -221,13 +239,15 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
                 None
             }
         });
-        let _ = tx.send(ciel_voice::avatar::AvatarJob {
-            samples: samples.clone(),
-            rate,
-            expression,
-            // One-shot `say`: the avatar is speaking while the wav plays.
-            activity: Some("speaking".into()),
-        });
+        let _ = tx.send(ciel_voice::avatar::Outbox::Speech(
+            ciel_voice::avatar::AvatarJob {
+                samples: samples.clone(),
+                rate,
+                expression,
+                // One-shot `say`: the avatar is speaking while the wav plays.
+                activity: Some("speaking".into()),
+            },
+        ));
         drop(tx);
         bridge.finish();
         eprintln!("[ciel-voice] sent wav to avatar relay {relay}");
@@ -382,56 +402,28 @@ fn selftest(args: SelftestArgs) -> anyhow::Result<()> {
     let (remainder, matched) = text::strip_wake_words(&transcript, &cfg.wake_words);
     println!("[wake] matched={matched} remainder={remainder:?}");
 
-    // 6. optional full loop: LLM answer -> TTS -> second wav
-    if let Some(model_path) = &args.model {
-        let engine = ciel_core::engine::Engine::spawn()?;
+    // 6. optional full loop against a running ciel-server (question -> answer
+    //    -> TTS -> second wav)
+    if let Some(url) = &args.server {
         let rt = tokio::runtime::Builder::new_current_thread().build()?;
-        let status = rt.block_on(
-            engine.load(ciel_core::engine::ModelConfig::new(model_path.clone()).with_defaults()),
-        )?;
-        println!(
-            "[llm] loaded {}",
-            status.model_name.as_deref().unwrap_or("?")
-        );
+        let brain = ServerBrain::new(url, &args.session)?;
+        match rt.block_on(brain.health()) {
+            Ok(Some(model)) => println!("[server] model: {model}"),
+            Ok(None) => anyhow::bail!("{url} has no model loaded"),
+            Err(e) => anyhow::bail!("{url} unreachable: {e}"),
+        }
 
         let question = if matched && !remainder.is_empty() {
             remainder
         } else {
             transcript.clone()
         };
-        let messages = vec![
-            ciel_core::types::ChatMessage {
-                role: ciel_core::types::Role::System,
-                content: cfg.system_prompt.clone(),
-            },
-            ciel_core::types::ChatMessage {
-                role: ciel_core::types::Role::User,
-                content: question,
-            },
-        ];
-        let params = ciel_core::types::GenerationParams {
-            max_tokens: cfg.max_answer_tokens,
-            ..Default::default()
-        };
-        let mut rx = engine.generate(messages, params)?;
-        let mut answer = String::new();
-        let mut llm_err: Option<String> = None;
-        rt.block_on(async {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    ciel_core::types::GenEvent::Token { piece } => answer.push_str(&piece),
-                    ciel_core::types::GenEvent::Done { .. } => break,
-                    ciel_core::types::GenEvent::Error { message } => {
-                        llm_err = Some(message);
-                        break;
-                    }
-                }
-            }
-        });
-        if let Some(m) = llm_err {
-            anyhow::bail!("llm error: {m}");
-        }
-        println!("[llm] answer: {answer:?}");
+        let answer = rt.block_on(brain.ask(
+            &cfg.system_prompt,
+            &question,
+            cfg.max_answer_tokens,
+        ))?;
+        println!("[server] answer: {answer:?}");
 
         let (samples2, rate2) = tts.synthesize(answer.trim(), cfg.tts_sid, cfg.tts_speed)?;
         let wav2 = args.wav.with_file_name("ciel-voice-selftest-answer.wav");
