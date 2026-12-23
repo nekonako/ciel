@@ -136,6 +136,10 @@ and stop-sequence trimming.
   to GBNF grammars applied as a sampler mask; `auto` mode injects a deterministic tool manifest
   into the system prompt and parses the `{"name", "arguments"}` envelope from the reply.
 - **Voice**: `ciel-voice` links `sherpa-onnx` with the `shared` feature (mode `shared`).
+  With `--avatar [ws://host:port/]` (on `run` or `say`) each synthesized sentence — plus the
+  `[emotion]` tag parsed from the model reply — is forwarded to the `ciel-avatar` parameter
+  relay, so a rendered avatar lip-syncs and emotes while Ciel talks. Delivery is
+  fire-and-forget: the voice pipeline never blocks on the avatar.
   Prebuilt sherpa/ORT static libs are built with GCC 11 + old COW `std::string` ABI, which
   mixes catastrophically with system-GCC-compiled llama.cpp (new SSO ABI) through weak
   template symbols (e.g. `std::regex` internals) and aborts in static init with `bad_alloc`.
