@@ -437,27 +437,21 @@ fn run_generation(
     // `kv.tokens` is the exact token sequence materialized in the persistent
     // context's KV cache. Chat templates are causal, so a multi-turn request
     // starts with the same tokens already in the cache (system prompt +
-    // history + the previous assistant reply). Find the longest common
-    // prefix and decode only the suffix.
+    // history + the previous assistant reply). When the *whole* cache is a
+    // strict prefix of the new prompt, decode only the suffix.
     //
-    // Reuse is safe only when the new prompt is at least as long as the
-    // cache (`new_len >= cached_len`): decoding the suffix overwrites the
-    // stale cells in [start..cached_len) and extends the cache. A shorter
-    // new prompt would leave stale cells beyond its length inside the
-    // attention window, so it forces a full re-prefill instead.
+    // Suffix reuse requires every decoded position to be strictly greater
+    // than the cache's seq_pos_max: llama.cpp's batch init rejects
+    // non-consecutive positions ("the sequence positions remain
+    // consecutive: Y = X + 1"). That holds only when the entire cached
+    // sequence is consumed as the prefix. A shorter or diverging new prompt
+    // (edited history, exact retry) forces a full re-prefill instead.
     let new_len = tokens.len();
-    let start = if !truncated && !kv.tokens.is_empty() && new_len >= kv.tokens.len() {
-        common_prefix_len(&kv.tokens, &tokens)
-    } else {
-        0
-    };
-    // Exact-retry edge case: the whole new prompt is already cached
-    // (`start == new_len`). There is nothing to prefill, but the logits
-    // state belongs to the last *generated* token, so re-decode the final
-    // prompt token at its original position to refresh the logits
-    // (one token, KV unchanged).
-    let refresh_logits = start == new_len;
-    let decode_from = if refresh_logits { start - 1 } else { start };
+    let full_prefix = !truncated
+        && !kv.tokens.is_empty()
+        && new_len > kv.tokens.len()
+        && common_prefix_len(&kv.tokens, &tokens) == kv.tokens.len();
+    let decode_from = if full_prefix { kv.tokens.len() } else { 0 };
 
     // ---- persistent context ------------------------------------------------
     // Created lazily on the first generation and reused afterwards; the
@@ -478,7 +472,7 @@ fn run_generation(
             })?;
         kv.ctx = Some(unsafe { erase_ctx_lifetime(c) });
     }
-    if start == 0 {
+    if !full_prefix {
         // Fresh prefill: wipe whatever the cache still holds.
         kv.ctx
             .as_mut()
@@ -652,7 +646,7 @@ fn run_generation(
     let stats = GenerationStats {
         prompt_tokens: prompt_token_count,
         completion_tokens: generated,
-        cached_tokens: start,
+        cached_tokens: decode_from,
         elapsed_ms: elapsed.as_millis() as u64,
         tokens_per_second: generated as f32 / elapsed.as_secs_f32().max(1e-6),
     };
