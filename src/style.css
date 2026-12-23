@@ -7,7 +7,11 @@ body {
   font-family: ui-monospace, "JetBrains Mono", monospace;
 }
 #stage-wrap { flex: 1; display: grid; place-items: center; padding: 24px; }
-#stage { background: transparent; max-width: 100%; }
+/* Plexus (2D) and the LivLiv player (WebGL2) need separate canvases: a canvas
+   keeps the context type it first asked for. Both share the same grid cell and
+   the mode toggle switches visibility. */
+#stage-wrap > canvas { grid-area: 1 / 1; width: 100%; height: 100%; background: transparent; }
+#stage-wrap > canvas.hidden { visibility: hidden; }
 #panel {
   width: 320px;
   padding: 20px;

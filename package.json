@@ -17,6 +17,7 @@
     "ws": "^8.23.4"
   },
   "dependencies": {
-    "@mediapipe/tasks-vision": "^0.10.22"
+    "@mediapipe/tasks-vision": "^0.10.22",
+    "@livliv-dev/player": "^0.7"
   }
 }

@@ -2,7 +2,22 @@
 // MediaPipe Face Landmarker gives ARKit blendshapes for the face, plus raw
 // landmarks we use for a coarse head yaw/roll estimate.
 import { FaceLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
-import type { Params } from "./rig";
+
+// Subset of the LivLiv player param names (plus a few extras the relay may
+// push) the face tracker fills in.
+type Params = {
+  headYaw?: number;
+  headRoll?: number;
+  browRaise?: number;
+  browAngry?: number;
+  eyeOpenL?: number;
+  eyeOpenR?: number;
+  eyeWide?: number;
+  eyeSquint?: number;
+  mouthOpen?: number;
+  mouthSmile?: number;
+  mouthPout?: number;
+};
 
 const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v));
 

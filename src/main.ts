@@ -1,64 +1,135 @@
-import { AvatarRenderer } from "./render";
-import { EXPRESSIONS, IDLE_PARAMS, PARAM_NAMES, type Params, type RigJson } from "./rig";
+import { Player } from "@livliv-dev/player";
 import { LipSync } from "./audio";
 import { FaceTracker } from "./face";
 import { PlexusRenderer, type ActivityName, type EmotionName } from "./plexus";
+import { EMOTION_TO_EXPRESSION } from "./expressions";
 
 async function boot(): Promise<void> {
   const canvas = document.getElementById("stage") as HTMLCanvasElement;
-  const res = await fetch("character/rig.json");
-  const rig = (await res.json()) as RigJson;
-  canvas.width = rig.width;
-  canvas.height = rig.height;
+  const wrap = document.getElementById("stage-wrap") as HTMLDivElement;
 
-  const renderer = new AvatarRenderer(canvas, rig);
-  await renderer.load();
-
-  // Alternate renderer: a constellation of drifting nodes driven by the same
-  // relay stream (activity presets, emotion tint, lip-sync band).
+  // Renderer 1: plexus constellation (default) — activity presets, emotion
+  // tint, lip-sync band, no character asset needed.
   const plexus = new PlexusRenderer(canvas);
-  let plexusMode = false;
-  const modeEl = document.getElementById("mode") as HTMLDivElement;
-  const modeBtn = document.createElement("button");
-  const syncModeBtn = (): void => {
-    modeBtn.textContent = plexusMode ? "plexus" : "anime";
-    modeBtn.classList.toggle("active", plexusMode);
-  };
-  modeBtn.addEventListener("click", () => {
-    plexusMode = !plexusMode;
-    syncModeBtn();
-  });
-  modeEl.appendChild(modeBtn);
-  syncModeBtn();
-  // Debug hook for e2e assertions (read-only view of the plexus state).
-  Object.defineProperty(window, "__plexusActivity", {
-    get: () => (plexusMode ? plexus.currentActivity : null),
-  });
 
-  const paramsEl = document.getElementById("params") as HTMLDivElement;
-  const sliders = new Map<string, HTMLInputElement>();
-  for (const name of PARAM_NAMES) {
-    const row = document.createElement("label");
-    row.innerHTML = `<span>${name}</span><input type="range" min="-1" max="1" step="0.01" value="0">`;
-    const input = row.querySelector("input") as HTMLInputElement;
-    input.addEventListener("input", () => {
-      renderer.set({ [name]: parseFloat(input.value) } as Partial<Params>);
-    });
-    sliders.set(name, input);
-    paramsEl.appendChild(row);
+  // Renderer 2: LivLiv player for imported characters (.livliv packages).
+  // The player needs a WebGL2 canvas and a canvas never changes context
+  // type, so it draws on its own overlay canvas in the same grid cell; the
+  // mode toggle just switches which layer is visible.
+  let player: Player | null = null;
+  let glCanvas: HTMLCanvasElement | null = null;
+  let mode: "plexus" | "character" = "plexus";
+
+  function syncLayerVisibility(): void {
+    canvas.classList.toggle("hidden", mode === "character");
+    glCanvas?.classList.toggle("hidden", mode !== "character");
   }
 
-  // Expressions replace the whole pose: start from IDLE so stale values
-  // (e.g. a mouth pushed open over WS) cannot leak into the next expression.
-  function applyExpression(name: string): void {
-    const full = { ...IDLE_PARAMS, ...(EXPRESSIONS[name] ?? {}) } as Partial<Params>;
-    renderer.set(full);
-    for (const [k, v] of Object.entries(full)) {
-      const s = sliders.get(k);
-      if (s) s.value = String(v);
+  // The plexus draws into the backing store, which has to follow the layout
+  // size (the player sizes its own canvas from CSS).
+  const fitStage = (): void => {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  };
+  new ResizeObserver(fitStage).observe(wrap);
+  fitStage();
+
+  const modeEl = document.getElementById("mode") as HTMLDivElement;
+  const modeBtn = document.createElement("button");
+  const importBtn = document.createElement("button");
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.accept = ".livliv,.zip";
+  fileInput.style.display = "none";
+  const syncModeBtn = (): void => {
+    modeBtn.textContent = mode === "plexus" ? "plexus" : "character";
+    modeBtn.classList.toggle("active", mode === "plexus");
+    importBtn.textContent = player ? "change model" : "import model";
+    importBtn.classList.toggle("active", mode === "character");
+  };
+  modeBtn.addEventListener("click", () => {
+    mode = mode === "plexus" ? "character" : "plexus";
+    syncModeBtn();
+    syncLayerVisibility();
+  });
+  importBtn.addEventListener("click", () => fileInput.click());
+
+  async function loadCharacter(files: FileList | File[]): Promise<void> {
+    // Reuse the overlay canvas: dispose keeps its WebGL2 context, so the
+    // browser's limit of ~16 contexts per page is never at risk.
+    if (player) {
+      player.dispose();
+      player = null;
     }
-    // Emotion also tints the plexus accent (activity presets stay in charge).
+    if (!glCanvas) {
+      glCanvas = document.createElement("canvas");
+      glCanvas.className = "gl-layer";
+      wrap.append(glCanvas);
+    }
+    const p = new Player(glCanvas, { followPointer: false });
+    await p.load(files);
+    player = p;
+    mode = "character";
+    syncModeBtn();
+    syncLayerVisibility();
+  }
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files?.length) void loadCharacter(fileInput.files);
+  });
+  modeEl.append(modeBtn, importBtn, fileInput);
+  syncModeBtn();
+  // Debug hook for e2e assertions (read-only view of the renderer state).
+  Object.defineProperty(window, "__plexusActivity", {
+    get: () => (mode === "plexus" ? plexus.currentActivity : null),
+  });
+  Object.defineProperty(window, "__avatarMode", {
+    get: () => (player ? mode : "plexus"),
+  });
+
+  // Parameter sliders are built per loaded model where meaningful; the relay
+  // still accepts raw `params` and maps the anime-rig names onto player
+  // params (see applyParams).
+  const paramsEl = document.getElementById("params") as HTMLDivElement;
+  const sliders = new Map<string, HTMLInputElement>();
+
+  function applyParams(raw: Record<string, unknown>): void {
+    if (player) {
+      const p = player.params as unknown as Record<string, number>;
+      for (const [k, v] of Object.entries(raw)) {
+        const mapped = PLAYER_PARAMS[k];
+        if (mapped && typeof v === "number") p[mapped] = v;
+      }
+    }
+    for (const [k, v] of Object.entries(raw)) {
+      const s = sliders.get(k);
+      if (s && typeof v === "number") s.value = String(v);
+    }
+  }
+
+  // anime-rig slider name -> LivLiv player param name (the player owns the
+  // rest: gaze, vowel, body lean...). Angles map onto the -30..30 head turn.
+  const PLAYER_PARAMS: Record<string, string> = {
+    headYaw: "angleZ",
+    headPitch: "angleX",
+    headRoll: "angleY",
+    eyeOpenL: "eyeLOpen",
+    eyeOpenR: "eyeROpen",
+    browRaise: "browLY",
+    mouthOpen: "mouthOpen",
+    mouthSmile: "smile",
+  };
+
+  // Emotion: expression on the character (when the model has it), tint on the
+  // plexus accent either way.
+  function applyExpression(name: string): void {
     plexus.setEmotion(name as EmotionName);
+    if (player) {
+      const id = EMOTION_TO_EXPRESSION[name] ?? "";
+      if (!id || player.setExpression(id)) return;
+      // Model lacks the id: fall back to neutral rather than stale face.
+      player.setExpression(null);
+    }
   }
 
   // Sensors: webcam face tracking and mic lip-sync, both opt-in toggles.
@@ -113,7 +184,7 @@ async function boot(): Promise<void> {
   });
 
   const exprEl = document.getElementById("expressions") as HTMLDivElement;
-  for (const name of Object.keys(EXPRESSIONS)) {
+  for (const name of Object.keys(EMOTION_TO_EXPRESSION)) {
     const b = document.createElement("button");
     b.textContent = name;
     b.addEventListener("click", () => applyExpression(name));
@@ -125,20 +196,16 @@ async function boot(): Promise<void> {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
     const mouth = lip.mouth();
-    if (plexusMode) {
+    if (mode === "plexus") {
       // Plexus: the mouth envelope swells the lower speaking band; face
       // tracking does not apply to the constellation.
       plexus.setMouth(mouth ?? 0);
       plexus.tick(dt);
       plexus.render();
-    } else {
-      // Sensor overrides sit on top of whatever expression/params are set:
-      // face tracking drives the whole pose, audio drives only the mouth.
-      const faceParams = face.tick(now);
-      if (faceParams) renderer.set(faceParams);
-      if (mouth !== null) renderer.set({ mouthOpen: mouth });
-      renderer.tick(dt);
-      renderer.render();
+    } else if (player) {
+      // Character: our TTS/mic envelope drives the mouth; face tracking is
+      // left to the player's own driver when enabled later.
+      if (mouth !== null) player.params.mouthOpen = mouth;
     }
     requestAnimationFrame(loop);
   }
@@ -164,7 +231,7 @@ async function boot(): Promise<void> {
     ws.addEventListener("message", (ev) => {
       try {
         const msg = JSON.parse(String(ev.data)) as {
-          params?: Partial<Params>;
+          params?: Record<string, unknown>;
           expression?: string;
           activity?: string;
           tts?: { data: string };
@@ -173,13 +240,9 @@ async function boot(): Promise<void> {
           plexus.setActivity(msg.activity as ActivityName);
         }
         if (msg.params) {
-          renderer.set(msg.params);
-          for (const [k, v] of Object.entries(msg.params)) {
-            const s = sliders.get(k);
-            if (s) s.value = String(v);
-          }
+          applyParams(msg.params as Record<string, unknown>);
         }
-        if (msg.expression && EXPRESSIONS[msg.expression]) {
+        if (msg.expression && msg.expression in EMOTION_TO_EXPRESSION) {
           applyExpression(msg.expression);
         }
         if (msg.tts && typeof msg.tts.data === "string") {
