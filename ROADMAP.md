@@ -100,6 +100,14 @@ daemon not exercised in CI or by automated tests.
       current generation (half-duplex → full-duplex).
 - [ ] **Wake-word UX** — configurable wake phrase/model, beep/visual feedback,
       timeout after wake.
+- [ ] **Avatar relay: activity hooks in the agent loop** — emit `activity`
+      (`thinking` / `writing` / `using_tool` / `debugging`) from the server's
+      agent loop (tool dispatch + streaming transitions) to the avatar relay,
+      mirroring what `ciel-voice` already sends for `speaking` (commit
+      6ddc218). Today only the voice side and the JS bridge/e2e emit these.
+- [ ] **Importable avatars** — replace the hand-built anime renderer with an
+      import mechanism: users bring their own avatar (third-party models/
+      rigs) instead of us shipping studio art. Flow and options TBD.
 
 ## Phase 5 — Multimodal & ecosystem (month 3+)
 
