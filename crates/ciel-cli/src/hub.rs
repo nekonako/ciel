@@ -27,7 +27,10 @@ struct HubModel {
 mod tests {
     #[test]
     fn clean_repo_strips_urls_and_slashes() {
-        assert_eq!(super::clean_repo("  https://huggingface.co/org/repo/ "), "org/repo");
+        assert_eq!(
+            super::clean_repo("  https://huggingface.co/org/repo/ "),
+            "org/repo"
+        );
         assert_eq!(super::clean_repo("org/repo"), "org/repo");
     }
 
@@ -66,20 +69,24 @@ fn http() -> Result<reqwest::Client> {
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
-    let resp = http()?.get(url).send().await.context("contacting Hugging Face")?;
+    let resp = http()?
+        .get(url)
+        .send()
+        .await
+        .context("contacting Hugging Face")?;
     if !resp.status().is_success() {
         bail!("Hugging Face API returned {}", resp.status());
     }
-    resp.json().await.context("decoding Hugging Face API response")
+    resp.json()
+        .await
+        .context("decoding Hugging Face API response")
 }
 
 /// Search GGUF models by free text, one page at a time (trending first).
 pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
     let limit = 18u32;
     let skip = page.saturating_sub(1) * limit;
-    let mut url = format!(
-        "{HF_API}/models?library=gguf&sort=downloads&limit={limit}&skip={skip}"
-    );
+    let mut url = format!("{HF_API}/models?library=gguf&sort=downloads&limit={limit}&skip={skip}");
     if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
         url.push_str(&format!("&search={}", url_encode(q)));
     }
@@ -106,11 +113,10 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
         .min(REPO_MAX)
         .max("REPO".len());
     println!(
-        "  {}",
-        colors::muted(&format!(
-            "{: <repo_width$} {:>10} {:>7}  TAGS",
-            "REPO", "DOWNLOADS", "LIKES", repo_width = repo_width
-        ))
+        "  {} {} {}  TAGS",
+        colors::muted(&colors::left("REPO", repo_width)),
+        colors::muted(&colors::right("DOWNLOADS", 10)),
+        colors::muted(&colors::right("LIKES", 7))
     );
     for m in &models {
         let tags: Vec<&str> = m
@@ -120,12 +126,9 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
             .filter(|t| !t.starts_with("region:") && !t.starts_with("arxiv:"))
             .take(4)
             .collect();
-        // Pad before coloring: padding a colored string would let the ANSI
-        // escapes count toward the width and break the alignment.
-        let repo_cell =
-            format!("{: <repo_width$}", truncate(&m.id, repo_width), repo_width = repo_width);
-        let dl_cell = format!("{:>10}", format_downloads(m.downloads));
-        let likes_cell = format!("{:>7}", m.likes);
+        let repo_cell = colors::left(&truncate(&m.id, repo_width), repo_width);
+        let dl_cell = colors::right(&format_downloads(m.downloads), 10);
+        let likes_cell = colors::right(&m.likes.to_string(), 7);
         println!(
             "  {} {} {}  {}",
             colors::primary(&repo_cell),
@@ -135,7 +138,11 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
         );
     }
     let hint = if models.len() as u32 == limit {
-        format!("{} — next page: `ciel hub --page {}`", colors::faint("more results"), page + 1)
+        format!(
+            "{} — next page: `ciel hub --page {}`",
+            colors::faint("more results"),
+            page + 1
+        )
     } else {
         colors::faint("end of results")
     };
@@ -176,7 +183,11 @@ fn split_repo_file(arg: &str) -> (String, Option<String>) {
 /// that say what to do next instead of leaking raw HTTP statuses.
 async fn list_repo_gguf(repo: &str) -> Result<Vec<(String, u64)>> {
     let url = format!("{HF_API}/models/{repo}/tree/main?recursive=true");
-    let resp = http()?.get(&url).send().await.context("contacting Hugging Face")?;
+    let resp = http()?
+        .get(&url)
+        .send()
+        .await
+        .context("contacting Hugging Face")?;
     let status = resp.status();
     if matches!(status.as_u16(), 401 | 403 | 404) {
         bail!(
@@ -186,8 +197,10 @@ async fn list_repo_gguf(repo: &str) -> Result<Vec<(String, u64)>> {
     if !status.is_success() {
         bail!("Hugging Face API returned {status} for {repo}");
     }
-    let entries: Vec<TreeEntry> =
-        resp.json().await.context("decoding Hugging Face API response")?;
+    let entries: Vec<TreeEntry> = resp
+        .json()
+        .await
+        .context("decoding Hugging Face API response")?;
     let mut gguf: Vec<(String, u64)> = entries
         .iter()
         .filter(|e| e.kind == "file" && is_gguf_name(&e.path))
@@ -211,7 +224,11 @@ pub async fn files(repo: &str) -> Result<()> {
     }
     println!("  {}", colors::primary(&repo));
     for (path, size) in &gguf {
-        println!("    {:>10}  {}", colors::muted(&human_size(*size)), path);
+        println!(
+            "    {}  {}",
+            colors::muted(&colors::right(&human_size(*size), 10)),
+            path
+        );
     }
     println!(
         "\n  {}",
@@ -267,8 +284,10 @@ fn choose_file(repo: &str, list: &[(String, u64)]) -> Result<String> {
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
     if !tty {
-        let mut msg =
-            format!("`{repo}` has {} GGUF files — name one: `ciel pull {repo} <FILE>`:", list.len());
+        let mut msg = format!(
+            "`{repo}` has {} GGUF files — name one: `ciel pull {repo} <FILE>`:",
+            list.len()
+        );
         for (i, (p, s)) in list.iter().enumerate() {
             msg.push_str(&format!("\n  {}. {}  ({})", i + 1, p, human_size(*s)));
         }
@@ -282,9 +301,9 @@ fn choose_file(repo: &str, list: &[(String, u64)]) -> Result<String> {
             "".to_string()
         };
         println!(
-            "    {}. {:>10}  {}{}",
+            "    {}. {}  {}{}",
             i + 1,
-            colors::muted(&human_size(*s)),
+            colors::muted(&colors::right(&human_size(*s), 10)),
             p,
             star
         );
@@ -358,7 +377,11 @@ async fn download(client: &Client, repo: &str, file: &str) -> Result<()> {
                         "\r  {} {:>5}%  {}  {:.1} MB/s",
                         colors::primary(&format!("{:>3}", p.pct)),
                         p.pct,
-                        colors::muted(&format!("{} / {}", human_size(p.downloaded), human_size(p.total))),
+                        colors::muted(&format!(
+                            "{} / {}",
+                            human_size(p.downloaded),
+                            human_size(p.total)
+                        )),
                         speed / 1e6,
                     );
                     let _ = std::io::Write::flush(&mut std::io::stdout());

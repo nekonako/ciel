@@ -22,17 +22,7 @@ use config::Config;
 
 /// Subcommand names, for the bare-prompt shorthand (`ciel "hello"`).
 const SUBCOMMANDS: &[&str] = &[
-    "chat",
-    "models",
-    "test",
-    "ls",
-    "load",
-    "unload",
-    "hub",
-    "files",
-    "pull",
-    "config",
-    "help",
+    "chat", "models", "test", "ls", "load", "unload", "hub", "files", "pull", "config", "help",
 ];
 
 #[derive(Parser)]
@@ -280,7 +270,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Test => {
-            println!("{} {}", colors::faint("server"), colors::muted(client.base()));
+            println!(
+                "{} {}",
+                colors::faint("server"),
+                colors::muted(client.base())
+            );
             match client.health().await {
                 Ok(h) => match h.model {
                     Some(m) => println!(
@@ -289,10 +283,7 @@ async fn run(cli: Cli) -> Result<()> {
                         colors::strong(&m),
                         h.n_ctx
                     ),
-                    None => println!(
-                        "  {} reachable, nothing loaded",
-                        colors::success("✓")
-                    ),
+                    None => println!("  {} reachable, nothing loaded", colors::success("✓")),
                 },
                 Err(e) => println!("  {} {e}", colors::danger("✗")),
             }
@@ -314,7 +305,10 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Ls => {
             let files = client.files().await?;
             if files.is_empty() {
-                println!("{}", colors::muted("no GGUF files yet — try `ciel pull` or `ciel hub`"));
+                println!(
+                    "{}",
+                    colors::muted("no GGUF files yet — try `ciel pull` or `ciel hub`")
+                );
                 return Ok(());
             }
             let loaded = client.health().await.ok().and_then(|h| h.model);
@@ -325,22 +319,22 @@ async fn run(cli: Cli) -> Result<()> {
                 .max()
                 .unwrap_or(4)
                 .min(64);
+            // Cells go through colors::left/right so padding always
+            // happens before the color wrap — headers and rows align
+            // whether or not ANSI colors are on.
             println!(
-                "  {:<10} {:<wfile$} {}",
-                colors::faint("SIZE"),
-                colors::faint("FILE"),
-                colors::faint("MODIFIED"),
-                wfile = wfile
+                "  {} {} {}",
+                colors::faint(&colors::left("SIZE", 10)),
+                colors::faint(&colors::left("FILE", wfile)),
+                colors::faint("MODIFIED")
             );
             for f in files {
                 let mark = match &loaded {
                     Some(m) if f.path.ends_with(m.as_str()) => colors::primary("→"),
                     _ => " ".to_string(),
                 };
-                // Pad before coloring: padding a colored string would let
-                // the ANSI escapes break the alignment.
-                let size_cell = format!("{:<10}", colors::human_bytes(f.size));
-                let path_cell = format!("{:<wfile$}", ellipsis(&f.path, wfile), wfile = wfile);
+                let size_cell = colors::left(&colors::human_bytes(f.size), 10);
+                let path_cell = colors::left(&ellipsis(&f.path, wfile), wfile);
                 println!(
                     "{} {} {} {}",
                     mark,
@@ -357,9 +351,20 @@ async fn run(cli: Cli) -> Result<()> {
             let path = file.join("/");
             match client.load(&path).await {
                 Ok(v) => {
-                    let name = v.get("model").and_then(serde_json::Value::as_str).unwrap_or(&path);
-                    let ctx = v.get("n_ctx").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    println!("  {} {} (ctx {})", colors::success("loaded"), colors::strong(name), ctx);
+                    let name = v
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&path);
+                    let ctx = v
+                        .get("n_ctx")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    println!(
+                        "  {} {} (ctx {})",
+                        colors::success("loaded"),
+                        colors::strong(name),
+                        ctx
+                    );
                     Ok(())
                 }
                 Err(e) => {
@@ -384,7 +389,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Hub { query, page } => {
-            let q = if query.is_empty() { None } else { Some(query.join(" ")) };
+            let q = if query.is_empty() {
+                None
+            } else {
+                Some(query.join(" "))
+            };
             hub::search(q.as_deref(), page).await
         }
 
@@ -410,7 +419,10 @@ async fn run(cli: Cli) -> Result<()> {
                     config::set(&mut cfg, &key, &value)?;
                     cfg.save()?;
                     println!("  {} {} = {}", colors::success("✓"), key, value);
-                    println!("  {}", colors::faint(&format!("saved to {}", Config::path().display())));
+                    println!(
+                        "  {}",
+                        colors::faint(&format!("saved to {}", Config::path().display()))
+                    );
                     Ok(())
                 }
                 Some(ConfigAction::Unset { key }) => {

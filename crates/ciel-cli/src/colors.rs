@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 // Palette (see design notes): warm neutrals, flat, gentle contrast.
 pub const STRONG: &str = "\x1b[38;2;233;220;203m"; // #E9DCCB
-pub const TEXT: &str = "\x1b[38;2;208;195;183m";   // #D0C3B7
-pub const MUTED: &str = "\x1b[38;2;170;155;144m";  // #AA9B90
-pub const FAINT: &str = "\x1b[38;2;119;107;101m";  // #776B65
+pub const TEXT: &str = "\x1b[38;2;208;195;183m"; // #D0C3B7
+pub const MUTED: &str = "\x1b[38;2;170;155;144m"; // #AA9B90
+pub const FAINT: &str = "\x1b[38;2;119;107;101m"; // #776B65
 pub const PRIMARY: &str = "\x1b[38;2;197;164;119m"; // antique gold #C5A477
 pub const SUCCESS: &str = "\x1b[38;2;146;155;124m"; // olive #929B7C
-pub const DANGER: &str = "\x1b[38;2;184;137;145m";  // dusty rose #B88991
+pub const DANGER: &str = "\x1b[38;2;184;137;145m"; // dusty rose #B88991
 pub const RESET: &str = "\x1b[0m";
 
 static COLOR: AtomicBool = AtomicBool::new(false);
@@ -47,17 +47,52 @@ pub fn paint(code: &str, s: &str) -> String {
     }
 }
 
-pub fn strong(s: &str) -> String { paint(STRONG, s) }
-pub fn text(s: &str) -> String { paint(TEXT, s) }
-pub fn muted(s: &str) -> String { paint(MUTED, s) }
-pub fn faint(s: &str) -> String { paint(FAINT, s) }
-pub fn primary(s: &str) -> String { paint(PRIMARY, s) }
-pub fn success(s: &str) -> String { paint(SUCCESS, s) }
-pub fn danger(s: &str) -> String { paint(DANGER, s) }
+pub fn strong(s: &str) -> String {
+    paint(STRONG, s)
+}
+pub fn text(s: &str) -> String {
+    paint(TEXT, s)
+}
+pub fn muted(s: &str) -> String {
+    paint(MUTED, s)
+}
+pub fn faint(s: &str) -> String {
+    paint(FAINT, s)
+}
+pub fn primary(s: &str) -> String {
+    paint(PRIMARY, s)
+}
+pub fn success(s: &str) -> String {
+    paint(SUCCESS, s)
+}
+pub fn danger(s: &str) -> String {
+    paint(DANGER, s)
+}
+
+/// Pad to a fixed width *before* wrapping with color. Padding a colored
+/// string would let the ANSI escapes count toward the width and break
+/// column alignment, so table cells always go through these helpers.
+pub fn left(s: &str, width: usize) -> String {
+    format!("{: <width$}", s, width = width)
+}
+
+pub fn right(s: &str, width: usize) -> String {
+    format!("{: >width$}", s, width = width)
+}
 
 /// "Name: value" lines with the label dimmed — used by banners and `config`.
 pub fn kv(label: &str, value: &str) -> String {
     format!("{} {}", faint(&format!("{label}:")), value)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pad_helpers_measure_plain_text() {
+        assert_eq!(super::left("ab", 5), "ab   ");
+        assert_eq!(super::right("ab", 5), "   ab");
+        assert_eq!(super::left("", 2), "  ");
+    }
 }
 
 /// Human-readable byte size (binary units, one decimal).
