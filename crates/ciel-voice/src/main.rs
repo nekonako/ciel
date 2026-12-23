@@ -225,6 +225,8 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
             samples: samples.clone(),
             rate,
             expression,
+            // One-shot `say`: the avatar is speaking while the wav plays.
+            activity: Some("speaking".into()),
         });
         drop(tx);
         bridge.finish();

@@ -3,8 +3,9 @@
 //! emote while the voice pipeline talks.
 //!
 //! Wire protocol (controller side of the relay; one JSON message per sentence):
-//!   {"expression": "joy", "tts": {"data": "<base64 wav>"}}
-//! `expression` is omitted when the LLM emitted no emotion tag.
+//!   {"expression": "joy", "activity": "speaking", "tts": {"data": "<base64 wav>"}}
+//! `expression` is omitted when the LLM emitted no emotion tag; `activity`
+//! is omitted when the caller has no lifecycle event to report.
 //!
 //! The bridge runs on its own thread with a small single-threaded tokio
 //! runtime (same pattern as the LLM bridge in `engine`). It connects lazily,
@@ -24,6 +25,9 @@ pub struct AvatarJob {
     pub rate: i32,
     /// Emotion tag parsed from the LLM answer (sent as `expression`).
     pub expression: Option<String>,
+    /// Agent lifecycle event (sent as `activity`, e.g. "speaking"); drives
+    /// renderer presets like the plexus avatar. Omitted when unknown.
+    pub activity: Option<String>,
 }
 
 /// Owns the bridge thread; keep it alive while the pipeline runs, then call
@@ -134,7 +138,7 @@ async fn connect(
     Ok(ws)
 }
 
-/// Build the relay JSON for one job: `{"expression"?, "tts": {"data"}}`.
+/// Build the relay JSON for one job: `{"expression"?, "activity"?, "tts": {"data"}}`.
 fn build_message(job: &AvatarJob) -> Option<String> {
     if job.samples.is_empty() {
         return None;
@@ -143,6 +147,9 @@ fn build_message(job: &AvatarJob) -> Option<String> {
     let mut map = serde_json::Map::new();
     if let Some(expression) = &job.expression {
         map.insert("expression".into(), serde_json::Value::String(expression.clone()));
+    }
+    if let Some(activity) = &job.activity {
+        map.insert("activity".into(), serde_json::Value::String(activity.clone()));
     }
     map.insert(
         "tts".into(),
@@ -208,10 +215,12 @@ mod tests {
             samples: vec![0.25; 100],
             rate: 22050,
             expression: Some("joy".into()),
+            activity: Some("speaking".into()),
         };
         let msg = build_message(&job).unwrap();
         let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert_eq!(v["expression"], "joy");
+        assert_eq!(v["activity"], "speaking");
         let data = v["tts"]["data"].as_str().unwrap();
         let wav = BASE64_STANDARD.decode(data).unwrap();
         assert_eq!(&wav[0..4], b"RIFF");
@@ -224,9 +233,11 @@ mod tests {
             samples: vec![0.0; 10],
             rate: 22050,
             expression: None,
+            activity: None,
         };
         let v: serde_json::Value = serde_json::from_str(&build_message(&job).unwrap()).unwrap();
         assert!(v.get("expression").is_none());
+        assert!(v.get("activity").is_none());
         assert!(v["tts"]["data"].is_string());
     }
 
@@ -236,6 +247,7 @@ mod tests {
             samples: vec![],
             rate: 22050,
             expression: None,
+            activity: None,
         };
         assert!(build_message(&job).is_none());
     }

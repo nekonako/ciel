@@ -226,6 +226,8 @@ fn pipeline_main(
                                         samples,
                                         rate,
                                         expression,
+                                        // The avatar talks while this sentence plays.
+                                        activity: Some("speaking".into()),
                                     });
                                 }
                             }
