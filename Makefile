@@ -11,6 +11,18 @@
 
 MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 
+# Speed up llama.cpp rebuilds: llama-cpp-sys compiles all of llama.cpp (and
+# the CUDA backend with nvcc) from build.rs, which is the slow part of any
+# feature/dependency change. cmake natively honours these launcher vars, so
+# ccache caches the C++/CUDA objects without touching the build scripts.
+# Degrades silently on machines without ccache; override with e.g.
+# `make CMAKE_CUDA_COMPILER_LAUNCHER=`.
+ifeq ($(shell command -v ccache 2>/dev/null),)
+else
+export CMAKE_CXX_COMPILER_LAUNCHER ?= ccache
+export CMAKE_CUDA_COMPILER_LAUNCHER ?= ccache
+endif
+
 .PHONY: test check e2e release serve get cli run
 
 test:
