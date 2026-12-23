@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 description = "Ciel inference core: local GGUF model engine on top of llama.cpp"
 
+[features]
+# CUDA is on by default so plain `cargo build` keeps GPU support locally.
+# CI (and CPU-only machines) opt out with `--no-default-features`, which
+# skips the nvcc compile of the whole CUDA backend.
+default = ["cuda"]
+cuda = ["llama-cpp-2/cuda"]
+
 [dependencies]
 llama-cpp-2.workspace = true
 serde.workspace = true

@@ -29,10 +29,11 @@ daemon not exercised in CI or by automated tests.
 - [ ] CI (GitHub Actions), designed around the llama.cpp build cost —
       `llama-cpp-sys` compiles all of llama.cpp in `build.rs`, so every
       job pays ~10–20 min (CPU-only, 8-core runner) or worse:
-      - Gate the CUDA backend behind a `cuda` cargo feature (default off;
-        local builds/Makefile pass `--features cuda`). CI hosts have no
-        GPU, so they build CPU-only; `cargo check --features cuda` runs
-        weekly as a compile-only gate (toolchain present, no execution).
+      - The CUDA backend sits behind ciel-core's `cuda` feature, on by
+        default so plain local `cargo build` keeps GPU support. CI hosts
+        have no GPU, so every CI job passes `--no-default-features`
+        (CPU-only); a weekly `cargo check` with defaults runs as a
+        compile-only gate (CUDA toolkit present in the image, no exec).
       - Cache `target/` + `~/.cargo` keyed by rustc version + Cargo.lock
         hash (actions/cache), with ccache for the C++ half — the first
         run pays the build, incremental PRs reuse it.
