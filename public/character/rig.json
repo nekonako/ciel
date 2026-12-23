@@ -1,0 +1,94 @@
+{
+  "width": 720,
+  "height": 960,
+  "headPivot": [
+    360,
+    492
+  ],
+  "headShift": {
+    "x": 30,
+    "y": 14
+  },
+  "headRollMax": 0.1,
+  "layers": [
+    {
+      "file": "hair_back.png",
+      "anchor": "static",
+      "parallax": 0.3
+    },
+    {
+      "file": "body.png",
+      "anchor": "static",
+      "parallax": 0.0
+    },
+    {
+      "file": "face.png",
+      "anchor": "head"
+    },
+    {
+      "file": "ears.png",
+      "anchor": "head"
+    },
+    {
+      "file": "hair_front.png",
+      "anchor": "head"
+    },
+    {
+      "file": "ahoge.png",
+      "anchor": "head"
+    }
+  ],
+  "eyes": {
+    "L": {
+      "open": "eye_open_L.png",
+      "closed": "eye_closed_L.png",
+      "center": [
+        425,
+        345
+      ]
+    },
+    "R": {
+      "open": "eye_open_R.png",
+      "closed": "eye_closed_R.png",
+      "center": [
+        295,
+        345
+      ]
+    }
+  },
+  "brows": {
+    "L": {
+      "file": "brow_L.png",
+      "pivot": [
+        425,
+        285
+      ]
+    },
+    "R": {
+      "file": "brow_R.png",
+      "pivot": [
+        295,
+        285
+      ]
+    }
+  },
+  "mouth": {
+    "center": [
+      360,
+      440
+    ],
+    "files": {
+      "closed": "mouth_closed.png",
+      "smile": "mouth_smile.png",
+      "frown": "mouth_frown.png",
+      "a": "mouth_a.png",
+      "i": "mouth_i.png",
+      "u": "mouth_u.png",
+      "o": "mouth_o.png"
+    }
+  },
+  "blush": {
+    "L": "blush_L.png",
+    "R": "blush_R.png"
+  }
+}
