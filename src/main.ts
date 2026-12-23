@@ -113,7 +113,17 @@ async function boot(): Promise<void> {
   requestAnimationFrame(loop);
 
   const wsProto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${wsProto}://${location.hostname}:8790/?role=page`);
+  // Same-origin path proxied to the relay (vite dev proxy / reverse proxy);
+  // fall back to the direct relay port when no proxy is in front.
+  // `?relay=<wss-url>` overrides the endpoint (e.g. page served by one tunnel,
+  // relay reached through another that supports WebSocket upgrades).
+  const relayOverride = new URLSearchParams(location.search).get("relay");
+  const wsUrl = relayOverride
+    ? relayOverride
+    : location.port === "8790"
+      ? `${wsProto}://${location.host}/?role=page`
+      : `${wsProto}://${location.host}/relay/?role=page`;
+  const ws = new WebSocket(wsUrl);
   ws.addEventListener("message", (ev) => {
     try {
       const msg = JSON.parse(String(ev.data)) as {
