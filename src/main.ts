@@ -2,6 +2,7 @@ import { AvatarRenderer } from "./render";
 import { EXPRESSIONS, IDLE_PARAMS, PARAM_NAMES, type Params, type RigJson } from "./rig";
 import { LipSync } from "./audio";
 import { FaceTracker } from "./face";
+import { PlexusRenderer, type ActivityName, type EmotionName } from "./plexus";
 
 async function boot(): Promise<void> {
   const canvas = document.getElementById("stage") as HTMLCanvasElement;
@@ -12,6 +13,27 @@ async function boot(): Promise<void> {
 
   const renderer = new AvatarRenderer(canvas, rig);
   await renderer.load();
+
+  // Alternate renderer: a constellation of drifting nodes driven by the same
+  // relay stream (activity presets, emotion tint, lip-sync band).
+  const plexus = new PlexusRenderer(canvas);
+  let plexusMode = false;
+  const modeEl = document.getElementById("mode") as HTMLDivElement;
+  const modeBtn = document.createElement("button");
+  const syncModeBtn = (): void => {
+    modeBtn.textContent = plexusMode ? "plexus" : "anime";
+    modeBtn.classList.toggle("active", plexusMode);
+  };
+  modeBtn.addEventListener("click", () => {
+    plexusMode = !plexusMode;
+    syncModeBtn();
+  });
+  modeEl.appendChild(modeBtn);
+  syncModeBtn();
+  // Debug hook for e2e assertions (read-only view of the plexus state).
+  Object.defineProperty(window, "__plexusActivity", {
+    get: () => (plexusMode ? plexus.currentActivity : null),
+  });
 
   const paramsEl = document.getElementById("params") as HTMLDivElement;
   const sliders = new Map<string, HTMLInputElement>();
@@ -35,6 +57,8 @@ async function boot(): Promise<void> {
       const s = sliders.get(k);
       if (s) s.value = String(v);
     }
+    // Emotion also tints the plexus accent (activity presets stay in charge).
+    plexus.setEmotion(name as EmotionName);
   }
 
   // Sensors: webcam face tracking and mic lip-sync, both opt-in toggles.
@@ -100,14 +124,22 @@ async function boot(): Promise<void> {
   function loop(now: number): void {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    // Sensor overrides sit on top of whatever expression/params are set:
-    // face tracking drives the whole pose, audio drives only the mouth.
-    const faceParams = face.tick(now);
-    if (faceParams) renderer.set(faceParams);
     const mouth = lip.mouth();
-    if (mouth !== null) renderer.set({ mouthOpen: mouth });
-    renderer.tick(dt);
-    renderer.render();
+    if (plexusMode) {
+      // Plexus: the mouth envelope swells the lower speaking band; face
+      // tracking does not apply to the constellation.
+      plexus.setMouth(mouth ?? 0);
+      plexus.tick(dt);
+      plexus.render();
+    } else {
+      // Sensor overrides sit on top of whatever expression/params are set:
+      // face tracking drives the whole pose, audio drives only the mouth.
+      const faceParams = face.tick(now);
+      if (faceParams) renderer.set(faceParams);
+      if (mouth !== null) renderer.set({ mouthOpen: mouth });
+      renderer.tick(dt);
+      renderer.render();
+    }
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
@@ -134,8 +166,12 @@ async function boot(): Promise<void> {
         const msg = JSON.parse(String(ev.data)) as {
           params?: Partial<Params>;
           expression?: string;
+          activity?: string;
           tts?: { data: string };
         };
+        if (msg.activity) {
+          plexus.setActivity(msg.activity as ActivityName);
+        }
         if (msg.params) {
           renderer.set(msg.params);
           for (const [k, v] of Object.entries(msg.params)) {

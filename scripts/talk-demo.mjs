@@ -19,9 +19,10 @@ console.log("[demo] connected; playing scripted conversation");
 for (const step of SCRIPT) {
   ws.send(JSON.stringify({ expression: step.expression }));
   const wav = synthSpeech(step.say);
-  ws.send(JSON.stringify({ tts: { data: wav.toString("base64") } }));
+  ws.send(JSON.stringify({ activity: "speaking", tts: { data: wav.toString("base64") } }));
   const waitMs = (wavDurationSec(wav) + 0.5) * 1000;
   await new Promise((r) => setTimeout(r, waitMs));
 }
+ws.send(JSON.stringify({ activity: "neutral" }));
 ws.close();
 process.exit(0);

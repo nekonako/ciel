@@ -19,13 +19,39 @@ demos) connect to the same relay.
 ## Wire protocol (WS, JSON)
 
 ```jsonc
-{"params":     {"mouthOpen": 0.8, "browRaise": 0.4, ...}}  // raw param overrides
+{"params":     {"mouthOpen": 0.8, "browRaise": 0.4, ...}}  // raw param overrides (anime rig)
 {"expression": "joy"}                                      // preset: neutral|joy|sad|angry|surprised|smug|shy
+{"activity":   "thinking"}                                 // agent lifecycle event (plexus renderer)
 {"tts":        {"data": "<base64 wav, 16-bit mono>"}}       // lip-sync from audio; overrides mic while playing
 ```
 
 Parameters are the rig's named channels (see `src/rig.ts`): head/body rotation,
-brows, eyes, pupils, mouth, blush, tears, ahoge.
+brows, eyes, pupils, mouth, blush, tears, ahoge. `expression` also tints the
+plexus accent; `activity` only affects plexus mode (anime ignores it).
+
+## Render modes
+
+The panel's **render** section toggles between two renderers on the same
+canvas and relay stream:
+
+- **anime** - the layered sprite avatar (default), driven by params/expressions.
+- **plexus** - a constellation of drifting nodes that link when close (see
+  `src/plexus.ts`). Activity presets retarget the swarm physics:
+
+| activity | look |
+| --- | --- |
+| `neutral` | calm gold drift |
+| `listening` | slightly tighter, responsive |
+| `thinking` | slow lavender orbit around the core |
+| `writing` | bright gold, fast micro-jitter |
+| `using_tool` | nodes pulled into a dense sage core |
+| `debugging` | sparse rose web with rogue nodes wandering off |
+| `speaking` | gold drift + mouth-band swell from lip-sync |
+| `error` | terracotta glitch burst |
+
+If no activity arrives for 10s the swarm settles back to `neutral`.
+Emotion tags (`[joy]` etc.) tint the accent; the TTS wav and mic envelope
+drive the speaking band in both modes.
 
 ## Sensors
 

@@ -3,6 +3,10 @@
 // the spoken reply as {tts} wav over the params WebSocket. TTS uses
 // ciel-voice when a voice model is installed, else a synth fallback.
 //
+// Lifecycle events ({activity}) let renderers like the plexus avatar show
+// what the agent is doing: thinking -> writing -> speaking -> neutral,
+// or error when the LLM call fails.
+//
 //   LLM_API_KEY=... node scripts/ciel-bridge.mjs [--url URL] [--model M] [--ws WS]
 
 import { createInterface } from "node:readline";
@@ -67,18 +71,28 @@ rl.on("line", async (line) => {
   const text = line.trim();
   if (!text) return;
   try {
+    ws.send(JSON.stringify({ activity: "thinking" }));
     const reply = await askLLM(text);
+    ws.send(JSON.stringify({ activity: "writing" }));
     const m = reply.match(/^\[(neutral|joy|sad|angry|surprised|smug|shy)\]/);
     const expression = m ? m[1] : "neutral";
     const speech = m ? reply.slice(m[0].length).trim() : reply;
     console.error(`[bridge] ${expression}: ${speech}`);
-    if (!speech) return;
+    if (!speech) {
+      ws.send(JSON.stringify({ activity: "neutral" }));
+      return;
+    }
     ws.send(JSON.stringify({ expression }));
     const wav = tts(speech);
-    ws.send(JSON.stringify({ tts: { data: wav.toString("base64") } }));
+    ws.send(JSON.stringify({ activity: "speaking", tts: { data: wav.toString("base64") } }));
     // Keep the relay busy-free: next line may arrive whenever the user types.
     console.error(`[bridge] tts ${wavDurationSec(wav).toFixed(2)}s sent`);
+    // Return to neutral once the sentence is done playing.
+    const waitMs = (wavDurationSec(wav) + 0.4) * 1000;
+    setTimeout(() => ws.send(JSON.stringify({ activity: "neutral" })), waitMs);
   } catch (err) {
     console.error("[bridge] error:", err.message);
+    ws.send(JSON.stringify({ activity: "error" }));
+    setTimeout(() => ws.send(JSON.stringify({ activity: "neutral" })), 2500);
   }
 });
