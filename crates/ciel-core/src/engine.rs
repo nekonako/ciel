@@ -199,6 +199,25 @@ impl Engine {
     }
 }
 
+/// llama.cpp signals low-level failures (CUDA out-of-memory, a truncated
+/// GGUF, an unsupported architecture) with a generic "null result" or "null
+/// reference" string — the real reason only reaches its own log stream.
+/// Detect that pattern and append actionable hints so API clients get a
+/// usable message instead of a bare "null".
+fn describe_null_failure(msg: String) -> String {
+    if msg.contains("null result") || msg.contains("null reference") {
+        format!(
+            "{msg} — llama.cpp failed without a specific message; most \
+             commonly one of: not enough VRAM (retry with fewer GPU layers, \
+             or n_gpu_layers=0 to force CPU), a truncated/corrupt GGUF \
+             (re-download it), or an unsupported architecture. The exact \
+             ggml/llama.cpp reason is in the server log."
+        )
+    } else {
+        msg
+    }
+}
+
 fn engine_main(rx: std_mpsc::Receiver<Command>) {
     let mut backend: Option<LlamaBackend> = match LlamaBackend::init() {
         Ok(b) => Some(b),
@@ -248,7 +267,11 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                         .with_use_mlock(new_cfg.use_mlock);
 
                     let m = LlamaModel::load_from_file(backend, &new_cfg.path, &mparams)
-                        .map_err(|e| CielError::Llama(e.to_string()))?;
+                        .map_err(|e| {
+                            CielError::Llama(describe_null_failure(format!(
+                                "failed to load model: {e}"
+                            )))
+                        })?;
 
                     let name = new_cfg
                         .path
@@ -448,7 +471,11 @@ fn run_generation(
         }
         let c = model
             .new_context(backend, ctx_params)
-            .map_err(|e| CielError::Llama(format!("failed to create context: {e}")))?;
+            .map_err(|e| {
+                CielError::Llama(describe_null_failure(format!(
+                    "failed to create context: {e}"
+                )))
+            })?;
         kv.ctx = Some(unsafe { erase_ctx_lifetime(c) });
     }
     if start == 0 {
@@ -734,7 +761,11 @@ fn embed_with(
     }
     let mut ctx = model
         .new_context(backend, params)
-        .map_err(|e| CielError::Llama(format!("embedding context failed: {e}")))?;
+        .map_err(|e| {
+            CielError::Llama(describe_null_failure(format!(
+                "embedding context failed: {e}"
+            )))
+        })?;
 
     let mut batch = LlamaBatch::new(n_batch as usize, 1);
     let last = tokens.len() as i32 - 1;
@@ -885,5 +916,25 @@ mod tests {
         let mut cached = t(&[9, 9]);
         update_kv_cache(&mut cached, &t(&[1, 2]), &t(&[3]));
         assert_eq!(cached, t(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn null_failures_get_actionable_hints() {
+        let m = describe_null_failure("null result from llama cpp".to_string());
+        assert!(m.contains("VRAM"));
+        assert!(m.contains("n_gpu_layers=0"));
+        assert!(m.contains("corrupt"));
+        // stage prefixes survive the hint append
+        let m = describe_null_failure(
+            "failed to create context: null reference from llama.cpp".to_string(),
+        );
+        assert!(m.starts_with("failed to create context:"));
+        assert!(m.contains("VRAM"));
+    }
+
+    #[test]
+    fn descriptive_errors_pass_through_unchanged() {
+        let m = describe_null_failure("failed to decode: bad token".to_string());
+        assert_eq!(m, "failed to decode: bad token");
     }
 }
