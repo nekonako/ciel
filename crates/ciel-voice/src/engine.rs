@@ -15,6 +15,7 @@ use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use tokio::sync::broadcast;
 
 use crate::audio::{Mic, PlaybackQueue, Speaker};
+use crate::avatar::{self, AvatarJob};
 use crate::config::VoiceConfig;
 use crate::events::{Command, Phase, VoiceEvent};
 use crate::stt::Asr;
@@ -104,7 +105,12 @@ pub fn make_vad(cfg: &VoiceConfig) -> anyhow::Result<VoiceActivityDetector> {
 
 /// Work item for the TTS worker thread.
 enum TtsJob {
-    Sentence(String),
+    /// One sentence to synthesize; `expression` (when set) is forwarded to
+    /// the avatar bridge together with the synthesized audio.
+    Sentence {
+        text: String,
+        expression: Option<String>,
+    },
     /// Barrier: once every sentence before it has been synthesized, `done` fires.
     Barrier(Sender<()>),
 }
@@ -194,6 +200,14 @@ fn pipeline_main(
         }
     };
 
+    // ---- Avatar bridge (optional) -------------------------------------------
+    // Forwards every synthesized sentence to the ciel-avatar parameter relay
+    // so a rendered avatar can lip-sync and emote. Disabled when no relay URL
+    // is configured; the pipeline never blocks on avatar delivery.
+    let avatar_bridge: Option<avatar::Bridge> =
+        cfg.avatar_relay.clone().map(|url| avatar::spawn(url));
+    let avatar_tx: Option<Sender<AvatarJob>> = avatar_bridge.as_ref().map(|b| b.sender());
+
     // ---- TTS worker thread --------------------------------------------------
     let (tts_tx, tts_rx) = mpsc::channel::<TtsJob>();
     let tts_queue = Arc::clone(&queue);
@@ -203,9 +217,18 @@ fn pipeline_main(
         .spawn(move || {
             for job in tts_rx {
                 match job {
-                    TtsJob::Sentence(text) => {
+                    TtsJob::Sentence { text, expression } => {
                         match tts.synthesize(&text, cfg.tts_sid, cfg.tts_speed) {
-                            Ok((samples, _rate)) => tts_queue.push(&samples),
+                            Ok((samples, rate)) => {
+                                tts_queue.push(&samples);
+                                if let Some(tx) = &avatar_tx {
+                                    let _ = tx.send(AvatarJob {
+                                        samples,
+                                        rate,
+                                        expression,
+                                    });
+                                }
+                            }
                             Err(e) => tracing::error!(%e, "tts failed"),
                         }
                     }
@@ -254,7 +277,10 @@ fn pipeline_main(
                 }
                 Command::Say { text } => {
                     emit(&events, VoiceEvent::Assistant { text: text.clone() });
-                    let _ = tts_tx.send(TtsJob::Sentence(text));
+                    let _ = tts_tx.send(TtsJob::Sentence {
+                        text,
+                        expression: None,
+                    });
                 }
                 Command::Status => {
                     emit(&events, VoiceEvent::State { phase: state.phase });
@@ -418,11 +444,24 @@ fn think_and_speak(
 
     let mut buf = String::new();
     let mut spoken_any = false;
+    // Leading `[emotion]` tag from the model: parsed once as soon as the first
+    // `]` arrives, stripped from the spoken text, and attached to the first
+    // TTS sentence so the avatar bridge can forward it as `expression`.
+    let mut emotion: Option<String> = None;
+    let mut tag_checked = false;
     rt.block_on(async {
         loop {
             match rx.recv().await {
                 Some(GenEvent::Token { piece }) => {
                     buf.push_str(&piece);
+                    if !tag_checked && buf.contains(']') {
+                        tag_checked = true;
+                        let (tag, rest) = text::strip_emotion_tag(&buf);
+                        if let Some(tag) = tag {
+                            emotion = Some(tag);
+                            buf = rest;
+                        }
+                    }
                     for sentence in text::take_complete(&mut buf, 160) {
                         emit(
                             events,
@@ -430,7 +469,10 @@ fn think_and_speak(
                                 text: sentence.clone(),
                             },
                         );
-                        let _ = tts_tx.send(TtsJob::Sentence(sentence));
+                        let _ = tts_tx.send(TtsJob::Sentence {
+                            text: sentence,
+                            expression: emotion.take(),
+                        });
                         spoken_any = true;
                     }
                 }
@@ -451,7 +493,10 @@ fn think_and_speak(
                 text: sentence.clone(),
             },
         );
-        let _ = tts_tx.send(TtsJob::Sentence(sentence));
+        let _ = tts_tx.send(TtsJob::Sentence {
+            text: sentence,
+            expression: emotion.take(),
+        });
         spoken_any = true;
     }
     buf.clear();

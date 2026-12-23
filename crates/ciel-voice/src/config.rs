@@ -67,6 +67,10 @@ pub struct VoiceConfig {
     /// TTS voice id (multi-speaker models) and speed.
     pub tts_sid: i32,
     pub tts_speed: f32,
+    /// When set, synthesized speech (plus the parsed emotion tag) is forwarded
+    /// to this ciel-avatar parameter relay URL (e.g. ws://127.0.0.1:8790/),
+    /// so the rendered avatar lip-syncs and emotes while Ciel talks.
+    pub avatar_relay: Option<String>,
 }
 
 impl Default for VoiceConfig {
@@ -83,12 +87,13 @@ impl Default for VoiceConfig {
             max_answer_tokens: 256,
             // The LLM must answer in the user's language; the prompt itself stays
             // English (project-wide docs language) but instructs short spoken answers.
-            system_prompt: "You are Ciel, a local voice assistant. Answer briefly and clearly in 1-3 sentences, in the same language the user speaks, because your answer will be spoken aloud.".to_string(),
+            system_prompt: "You are Ciel, a local voice assistant. Answer briefly and clearly in 1-3 sentences, in the same language the user speaks, because your answer will be spoken aloud. Start every answer with exactly one bracketed mood tag for the avatar: [joy], [sad], [angry], [surprised], [smug], [shy] or [neutral].".to_string(),
             asr_language: None,
             mic_device: None,
             speaker_device: None,
             tts_sid: 0,
             tts_speed: 1.05,
+            avatar_relay: None,
         }
     }
 }

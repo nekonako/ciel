@@ -4,6 +4,7 @@
 //! plus a daemon mode exposing a WebSocket control/event protocol.
 
 pub mod audio;
+pub mod avatar;
 pub mod config;
 pub mod daemon;
 pub mod engine;

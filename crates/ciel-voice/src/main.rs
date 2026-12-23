@@ -67,6 +67,10 @@ struct RunArgs {
     /// System prompt for spoken answers.
     #[arg(long)]
     system_prompt: Option<String>,
+    /// Forward synthesized speech + emotion tags to a running ciel-avatar page
+    /// via its parameter relay. Bare flag defaults to ws://127.0.0.1:8790/.
+    #[arg(long, num_args = 0..=1, default_missing_value = "ws://127.0.0.1:8790/")]
+    avatar: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -85,6 +89,13 @@ struct SayArgs {
     sid: i32,
     #[arg(long, default_value_t = 1.05)]
     speed: f32,
+    /// Also send the synthesized wav to a ciel-avatar parameter relay
+    /// (bare flag defaults to ws://127.0.0.1:8790/).
+    #[arg(long, num_args = 0..=1, default_missing_value = "ws://127.0.0.1:8790/")]
+    avatar: Option<String>,
+    /// Force an avatar expression for this utterance (only used with --avatar).
+    #[arg(long)]
+    expression: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -154,6 +165,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(p) = args.system_prompt {
         cfg.system_prompt = p;
     }
+    cfg.avatar_relay = args.avatar;
 
     let llm = if let Some(model_path) = &args.model {
         let engine = ciel_core::engine::Engine::spawn()?;
@@ -195,6 +207,29 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
     let cfg = base_config(&args.models_dir);
     let tts = Tts::new(&cfg.models.tts_dir, 2)?;
     let (samples, rate) = tts.synthesize(&args.text, args.sid, args.speed)?;
+    // Optional: forward the synthesized wav to the avatar relay and wait for
+    // delivery before exiting (headless-friendly avatar demo path).
+    if let Some(relay) = &args.avatar {
+        let bridge = ciel_voice::avatar::spawn(relay.clone());
+        let tx = bridge.sender();
+        let expression = args.expression.as_deref().and_then(|e| {
+            let e = e.trim().to_ascii_lowercase();
+            if text::EMOTIONS.contains(&e.as_str()) {
+                Some(e)
+            } else {
+                eprintln!("[ciel-voice] unknown expression '{e}', ignoring");
+                None
+            }
+        });
+        let _ = tx.send(ciel_voice::avatar::AvatarJob {
+            samples: samples.clone(),
+            rate,
+            expression,
+        });
+        drop(tx);
+        bridge.finish();
+        eprintln!("[ciel-voice] sent wav to avatar relay {relay}");
+    }
     if let Some(out) = &args.out {
         if !sherpa_onnx::write(&out.to_string_lossy(), &samples, rate) {
             anyhow::bail!("failed to write {}", out.display());

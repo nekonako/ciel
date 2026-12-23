@@ -39,6 +39,70 @@ pub fn strip_wake_words(text: &str, wake_words: &[String]) -> (String, bool) {
     }
 }
 
+/// Emotion tags the avatar recognizes (mirrors the ciel-avatar expression set).
+pub const EMOTIONS: [&str; 7] = ["neutral", "joy", "sad", "angry", "surprised", "smug", "shy"];
+
+/// Strip a leading `[emotion]` tag from model output.
+///
+/// Returns the matched tag (lowercased) plus the text with the tag removed.
+/// Matches only at the very start of the text (leading whitespace allowed),
+/// and only when the tag is one of [`EMOTIONS`]; anything else is left alone.
+pub fn strip_emotion_tag(text: &str) -> (Option<String>, String) {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return (None, text.to_string());
+    };
+    let Some(close) = rest.find(']') else {
+        return (None, text.to_string());
+    };
+    let tag = rest[..close].trim().to_ascii_lowercase();
+    if EMOTIONS.contains(&tag.as_str()) {
+        (Some(tag), rest[close + 1..].trim_start().to_string())
+    } else {
+        (None, text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod emotion_tests {
+    use super::*;
+
+    #[test]
+    fn strips_known_tag() {
+        let (tag, rest) = strip_emotion_tag("[joy] Hello there!");
+        assert_eq!(tag.as_deref(), Some("joy"));
+        assert_eq!(rest, "Hello there!");
+    }
+
+    #[test]
+    fn case_insensitive_and_whitespace() {
+        let (tag, rest) = strip_emotion_tag("  [Surprised]  really?");
+        assert_eq!(tag.as_deref(), Some("surprised"));
+        assert_eq!(rest, "really?");
+    }
+
+    #[test]
+    fn unknown_tag_untouched() {
+        let (tag, rest) = strip_emotion_tag("[happy] hi");
+        assert_eq!(tag, None);
+        assert_eq!(rest, "[happy] hi");
+    }
+
+    #[test]
+    fn no_tag_untouched() {
+        let (tag, rest) = strip_emotion_tag("plain text [bracket] later");
+        assert_eq!(tag, None);
+        assert_eq!(rest, "plain text [bracket] later");
+    }
+
+    #[test]
+    fn tag_must_be_at_start() {
+        let (tag, rest) = strip_emotion_tag("Sure. [joy] wait, that is mid-text");
+        assert_eq!(tag, None);
+        assert_eq!(rest, "Sure. [joy] wait, that is mid-text");
+    }
+}
+
 /// Split LLM output into TTS-friendly sentences.
 ///
 /// Breaks on `.`, `!`, `?`, newlines and (for very long chunks) commas,
