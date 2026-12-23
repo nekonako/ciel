@@ -177,7 +177,8 @@ say: voice ## Synthesize text: make say SAY="halo dunia" [SAY_OUT=x.wav] [AVATAR
 # ---------- avatar (packages/ciel-avatar) ----------
 
 avatar-install: ## Install npm dependencies for the avatar package
-	@test -d $(AVATAR_DIR)/node_modules || (cd $(AVATAR_DIR) && npm install)
+	@test -d $(AVATAR_DIR)/node_modules || (cd $(AVATAR_DIR) && \
+	  if [ -f package-lock.json ]; then npm ci; else npm install; fi)
 
 avatar-server: ## Avatar param relay, foreground (ws://127.0.0.1:8790)
 	$(MAKE) avatar-install
