@@ -1,0 +1,116 @@
+# ciel Roadmap
+
+Living document. Status legend: `[ ]` planned · `[~]` in progress · `[x]` done.
+Priorities assume a single maintainer and a local-first, no-Python, no-Electron stack.
+
+## Where we are (v0.1.0, 2026-12)
+
+- **ciel-core** — GGUF inference over llama.cpp (CUDA backend pinned to a
+  llama-cpp-rs fork), actor-thread engine, streaming with UTF-8-safe tokens,
+  KV-cache prefix reuse, GBNF grammar-constrained decoding, tool calling.
+- **ciel-server** — OpenAI-compatible HTTP API (`/v1/chat/completions`,
+  `/v1/completions`, `/v1/embeddings`, `/v1/models`), model management
+  (`/api/files|load|unload|download` with SSE progress), OpenAI error envelope.
+- **ciel-cli** — native terminal client: REPL chat, one-shot & pipe mode,
+  model management, Hugging Face hub (search/files/pull), layered config.
+- **ciel-voice** — local voice daemon: mic → VAD → wake word → STT → LLM →
+  TTS with WebSocket control (sherpa-onnx, shared-lib linking).
+
+Known gaps this roadmap addresses: single loaded model, no server-side config
+file, no CI, no packaging, no session history, no multimodal input, voice
+daemon not exercised in CI or by automated tests.
+
+---
+
+## Phase 0 — Keep the repo healthy (days)
+
+- [ ] Push the local commits to `origin` — the default branch is 20+ commits
+      ahead of GitHub; that is the first data-loss risk in the project.
+- [ ] CI (GitHub Actions): `cargo fmt --check`, `cargo clippy -D warnings`,
+      `cargo test --workspace` on push; nightly job runs the model-gated
+      `make e2e` with a small GGUF (Qwen2.5-0.5B) cached between runs.
+- [ ] `rust-toolchain.toml` pinning the MSRV so CI and local builds agree.
+- [ ] Track the llama-cpp-rs fork: pin doc-comment already links the fork and
+      revision; add a note on how to bump it (and why crates.io lags — LFM3
+      support). Consider upstreaming the `cuda` feature work.
+
+## Phase 1 — Server fundamentals (weeks 1–2)
+
+- [ ] **Server config file (`ciel.toml`)** — `--config` flag; resolution order
+      CLI flags > env > config file > built-in defaults, mirroring the CLI's
+      config design. Keys: bind host/port, ctx size, gpu layers, threads,
+      models dir, log level.
+- [ ] **Auth token** — optional `--api-key` / `CIEL_API_KEY`; server binds
+      0.0.0.0 by default for LAN/Tailscale, so anything beyond localhost needs
+      a bearer-token check on all routes (OpenAI-style 401 envelope).
+- [ ] **Model management API completion** — `DELETE /api/files/{path}` (with
+      in-use guard), model metadata in listings (size, arch, context length
+      from GGUF header), and `GET /api/config` for introspection.
+- [ ] **Graceful degradation** — clear 503 + hint when a request targets a
+      model that is not loaded; `--startup-model` load failure should not kill
+      the server (serve empty, report via `/health`).
+
+## Phase 2 — Multi-model & memory (weeks 3–4)
+
+- [ ] **Multi-model hot-swap** — several models resident at once, addressed by
+      name/path in `model` (currently one global model). Engine keeps the
+      actor design: per-model engine instances behind a registry.
+- [ ] **Memory budgeting** — configured VRAM/RAM budget with LRU eviction
+      (`--max-loaded-gb`); `/v1/models` reports which are resident vs evicted.
+- [ ] **Concurrency policy** — queued vs concurrent generation when N models
+      share one GPU; document the chosen policy in the README.
+
+## Phase 3 — CLI polish (weeks 3–5, parallel with 1–2)
+
+- [ ] **Session persistence & resume** — conversations saved as JSONL under
+      `~/.local/share/ciel/sessions/`; `ciel --continue [id]` resumes,
+      `ciel sessions` lists them. Builds on the existing `/save`.
+- [ ] **Richer terminal rendering** — markdown-aware output (code blocks,
+      lists, tables) using the existing warm-neutral palette; streaming stays
+      byte-faithful (render on completed blocks, not mid-token).
+- [ ] **REPL ergonomics** — rustyline completer for slash commands and
+      `/model` file names; Ctrl-C cancels an in-flight generation without
+      killing the REPL; `/stats` shows KV-cache hit rate.
+- [ ] **Download resume** — `/api/download` continues partial files instead of
+      restarting (Range requests; HF supports them).
+
+## Phase 4 — Voice to usable (weeks 5–7)
+
+- [ ] **Automated tests** — CI-runnable pipeline test: canned WAV in →
+      transcript + reply text out, with the LLM stubbed (no model needed).
+- [ ] **Latency instrumentation** — time-to-first-token per stage (VAD,
+      STT, LLM, TTS) exposed via `ciel-voice status`; a `--profile` mode that
+      logs stage timings.
+- [ ] **Barge-in** — speech while TTS is playing cancels playback and the
+      current generation (half-duplex → full-duplex).
+- [ ] **Wake-word UX** — configurable wake phrase/model, beep/visual feedback,
+      timeout after wake.
+
+## Phase 5 — Multimodal & ecosystem (month 3+)
+
+- [ ] **Vision input** — LFM3-VL-class models: accept OpenAI-style image
+      content arrays in `/v1/chat/completions` (currently string-only),
+      image → processor → KV pipeline in ciel-core.
+- [ ] **Embeddings for RAG** — the MiniLM file is already in the library:
+      add a minimal `ciel embed` + local vector store so `ciel` can ground
+      answers in user documents.
+- [ ] **Packaging** — Dockerfile (multi-stage, CUDA and CPU variants),
+      systemd unit, `make install` for release binaries; document
+      `LD_LIBRARY_PATH`-free voice bundle (the 3 `.so` files) in the image.
+- [ ] **Speculative decoding / sampling extras** — evaluate with the pinned
+      llama.cpp; add `min_p`, DRY repetition penalty if the upstream sampler
+      supports them cheaply.
+
+## Explicitly out of scope (for now)
+
+- Cloud/multi-tenant features, user accounts, billing.
+- A web UI — the CLI is the client; revisit only if the REPL's limits bite.
+- Training or fine-tuning tooling.
+
+## Working agreements
+
+- Every phase ships with tests (unit, and e2e where the feature needs a real
+  model) — no phase is "done" without CI-visible verification.
+- Commits stay atomic and English-only; messy history gets squashed before
+  moving on.
+- Version bumps: 0.x minor per phase completion.
