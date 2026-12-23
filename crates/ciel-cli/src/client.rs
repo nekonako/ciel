@@ -72,7 +72,10 @@ impl Client {
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
             .context("building HTTP client")?;
-        Ok(Client { http, base: base.trim_end_matches('/').to_string() })
+        Ok(Client {
+            http,
+            base: base.trim_end_matches('/').to_string(),
+        })
     }
 
     pub fn base(&self) -> &str {
@@ -146,7 +149,9 @@ impl Client {
 
     /// POST /api/download {repo, file} — SSE stream of download events.
     pub async fn download(&self, repo: &str, file: &str) -> Result<mpsc::Receiver<DownloadEvent>> {
-        let resp = self.post("/api/download", &json!({ "repo": repo, "file": file })).await?;
+        let resp = self
+            .post("/api/download", &json!({ "repo": repo, "file": file }))
+            .await?;
         if !resp.status().is_success() {
             return Err(self.error_response(resp).await);
         }
@@ -159,8 +164,12 @@ impl Client {
                     event = ev.trim().to_string();
                     continue;
                 }
-                let Some(data) = line.strip_prefix("data: ") else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                let Some(data) = line.strip_prefix("data: ") else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
                 let ev = match event.as_str() {
                     "progress" => DownloadEvent::Progress(DownloadProgress {
                         downloaded: v.get("downloaded").and_then(Value::as_u64).unwrap_or(0),
@@ -168,11 +177,19 @@ impl Client {
                         pct: v.get("pct").and_then(Value::as_u64).unwrap_or(0),
                     }),
                     "done" => DownloadEvent::Done(DownloadDone {
-                        path: v.get("path").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        path: v
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                         bytes: v.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                     }),
                     _ => DownloadEvent::Error(DownloadError {
-                        message: v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string(),
+                        message: v
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error")
+                            .to_string(),
                     }),
                 };
                 if tx.send(ev).await.is_err() {
@@ -187,12 +204,21 @@ impl Client {
 
     async fn get(&self, path: &str) -> Result<reqwest::Response> {
         let url = format!("{}{}", self.base, path);
-        self.http.get(&url).send().await.map_err(|e| self.transport_error(e))
+        self.http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| self.transport_error(e))
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<reqwest::Response> {
         let url = format!("{}{}", self.base, path);
-        self.http.post(&url).json(body).send().await.map_err(|e| self.transport_error(e))
+        self.http
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| self.transport_error(e))
     }
 
     /// Read a JSON body, turning non-2xx into the server's error envelope.
@@ -288,7 +314,9 @@ async fn sse_receiver(resp: reqwest::Response) -> mpsc::Receiver<ServerEvent> {
         let mut lines = line_reader(resp).await;
         while let Some(line) = lines.recv().await {
             // Keep-alive comments and other SSE fields are ignored.
-            let Some(data) = line.strip_prefix("data: ") else { continue };
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
             if data.trim() == "[DONE]" {
                 let _ = tx.send(ServerEvent::Done).await;
                 break;

@@ -94,22 +94,63 @@ impl Config {
 pub fn show(cfg: &Config, url_flag: Option<&str>) {
     let path = Config::path();
     println!("{}", colors::strong("ciel config"));
-    println!("  {} {}", colors::kv("path", &path.display().to_string()), colors::faint(if path.exists() { "(exists)" } else { "(not created yet)" }));
+    println!(
+        "  {} {}",
+        colors::kv("path", &path.display().to_string()),
+        colors::faint(if path.exists() {
+            "(exists)"
+        } else {
+            "(not created yet)"
+        })
+    );
     let url = cfg.resolve_url(url_flag);
     println!(
         "  {} {}",
         colors::kv("url", &url),
         colors::faint(&format!("({})", Config::source(url_flag, "url")))
     );
-    println!("  {}", colors::kv("model", cfg.model.as_deref().unwrap_or("(none)")));
-    println!("  {}", colors::kv("system", cfg.system.as_deref().unwrap_or("(built-in default)")));
-    println!("  {}", colors::kv("temperature", &cfg.temperature.map(|t| t.to_string()).unwrap_or_else(|| "(server default)".into())));
-    println!("  {}", colors::kv("max_tokens", &cfg.max_tokens.map(|t| t.to_string()).unwrap_or_else(|| "(server default)".into())));
+    println!(
+        "  {}",
+        colors::kv("model", cfg.model.as_deref().unwrap_or("(none)"))
+    );
+    println!(
+        "  {}",
+        colors::kv(
+            "system",
+            cfg.system.as_deref().unwrap_or("(built-in default)")
+        )
+    );
+    println!(
+        "  {}",
+        colors::kv(
+            "temperature",
+            &cfg.temperature
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "(server default)".into())
+        )
+    );
+    println!(
+        "  {}",
+        colors::kv(
+            "max_tokens",
+            &cfg.max_tokens
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "(server default)".into())
+        )
+    );
     println!();
-    println!("{}", colors::faint("set with: ciel config set <key> <value>"));
+    println!(
+        "{}",
+        colors::faint("set with: ciel config set <key> <value>")
+    );
     let keys: Vec<String> = KEYS.iter().map(|k| colors::primary(k)).collect();
     println!("  {} {}", colors::faint("keys:"), keys.join(", "));
-    println!("  {}", colors::faint("env overrides: CIEL_URL, CIEL_MODEL, CIEL_SYSTEM, CIEL_TEMPERATURE, CIEL_MAX_TOKENS"));
+    println!(
+        "  {}",
+        colors::faint(
+            "env overrides: CIEL_URL, CIEL_MODEL, CIEL_SYSTEM, CIEL_TEMPERATURE, CIEL_MAX_TOKENS"
+        )
+    );
 }
 
 /// `ciel config set <key> <value>` — validate and persist.
@@ -121,15 +162,23 @@ pub fn set(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
         "system" => cfg.system = Some(value.to_string()),
         "temperature" => {
             let t: f32 = value.parse().context("temperature must be a number")?;
-            anyhow::ensure!((0.0..=2.0).contains(&t), "temperature should be within 0..2");
+            anyhow::ensure!(
+                (0.0..=2.0).contains(&t),
+                "temperature should be within 0..2"
+            );
             cfg.temperature = Some(t);
         }
         "max_tokens" => {
-            let n: u32 = value.parse().context("max_tokens must be a positive integer")?;
+            let n: u32 = value
+                .parse()
+                .context("max_tokens must be a positive integer")?;
             anyhow::ensure!(n > 0, "max_tokens must be positive");
             cfg.max_tokens = Some(n);
         }
-        other => anyhow::bail!("unknown key '{other}' — expected one of: {}", KEYS.join(", ")),
+        other => anyhow::bail!(
+            "unknown key '{other}' — expected one of: {}",
+            KEYS.join(", ")
+        ),
     }
     cfg.save()?;
     Ok(())

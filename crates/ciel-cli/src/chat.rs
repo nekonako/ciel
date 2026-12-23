@@ -75,11 +75,7 @@ fn build_messages(opts: &ChatOptions, user_text: &str) -> Vec<Value> {
 /// Send `messages` and render the streamed reply to stdout. Returns the full
 /// reply text. Decoration (the model/ctx header) is the caller's business —
 /// `one_shot` prints it to stderr when not quiet.
-async fn stream_reply(
-    client: &Client,
-    opts: &ChatOptions,
-    messages: &[Value],
-) -> Result<String> {
+async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -> Result<String> {
     let mut body = json!({
         "messages": messages,
         "stream": opts.stream,
@@ -150,11 +146,7 @@ async fn stream_reply(
                 elapsed,
                 tokens as f64 / elapsed
             ),
-            None => format!(
-                "{} {:.1}s",
-                paint(colors::FAINT, "—"),
-                elapsed
-            ),
+            None => format!("{} {:.1}s", paint(colors::FAINT, "—"), elapsed),
         };
         eprintln!("{stats}");
     }
@@ -200,7 +192,11 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         let prompt = match model.as_deref() {
             Some(m) => {
                 let short = m.rsplit('/').next().unwrap_or(m);
-                format!("{}{}", colors::faint(&format!("[{short}] ")), paint(colors::PRIMARY, "❯ "))
+                format!(
+                    "{}{}",
+                    colors::faint(&format!("[{short}] ")),
+                    paint(colors::PRIMARY, "❯ ")
+                )
             }
             None => paint(colors::PRIMARY, "❯ "),
         };
@@ -299,9 +295,10 @@ async fn handle_slash(
             Ok(SlashAction::Continue)
         }
         "/stats" => {
-            let chars: usize = messages.iter().filter_map(|m| {
-                m.get("content").and_then(Value::as_str).map(str::len)
-            }).sum();
+            let chars: usize = messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_str).map(str::len))
+                .sum();
             println!(
                 "  {} turns · {} messages · {} chars sent",
                 turn_count,
@@ -331,8 +328,15 @@ async fn handle_slash(
             None => {
                 match client.health().await {
                     Ok(h) => match h.model {
-                        Some(m) => println!("  {} {}", colors::muted("current model"), colors::strong(&m)),
-                        None => println!("  {} nothing loaded — usage: /model <file>", colors::muted("current model")),
+                        Some(m) => println!(
+                            "  {} {}",
+                            colors::muted("current model"),
+                            colors::strong(&m)
+                        ),
+                        None => println!(
+                            "  {} nothing loaded — usage: /model <file>",
+                            colors::muted("current model")
+                        ),
                     },
                     Err(e) => println!("  {} {e}", colors::danger("✗")),
                 }
@@ -340,8 +344,16 @@ async fn handle_slash(
             }
             Some(file) => match client.load(file).await {
                 Ok(v) => {
-                    let name = v.get("model").and_then(Value::as_str).unwrap_or(file).to_string();
-                    println!("  {} loaded {}", colors::success("✓"), colors::strong(&name));
+                    let name = v
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or(file)
+                        .to_string();
+                    println!(
+                        "  {} loaded {}",
+                        colors::success("✓"),
+                        colors::strong(&name)
+                    );
                     Ok(SlashAction::Model(name))
                 }
                 Err(e) => {
@@ -352,16 +364,11 @@ async fn handle_slash(
         },
         "/quit" | "/exit" | "/q" => Ok(SlashAction::Quit),
         other => {
-            println!(
-                "  {} unknown command '{}'",
-                colors::danger("✗"),
-                other
-            );
+            println!("  {} unknown command '{}'", colors::danger("✗"), other);
             Ok(SlashAction::Continue)
         }
     }
 }
-
 
 /// Print the welcome banner of an interactive session.
 fn print_banner(url: &str, model: Option<&str>) {
@@ -400,8 +407,8 @@ fn render_markdown(messages: &[Value], path: &std::path::Path) -> Result<()> {
         };
         doc.push_str(&format!("## {title}\n\n{content}\n\n"));
     }
-    let mut f = std::fs::File::create(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     f.write_all(doc.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
