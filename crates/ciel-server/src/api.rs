@@ -1155,7 +1155,7 @@ pub async fn list_files(State(state): State<SharedState>) -> Response {
     if state.models_dir.is_dir() {
         walk_gguf(&state.models_dir, &state.models_dir, &mut out);
     }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.sort_by_key(|f| std::cmp::Reverse(f.modified));
     Json(serde_json::json!({ "files": out })).into_response()
 }
 
@@ -1229,7 +1229,9 @@ async fn run_download(
             let due = (total > 0 && downloaded / step > last_sent / step)
                 || downloaded - last_sent >= 4 << 20;
             if due {
-                let pct = if total > 0 { (downloaded * 100 / total).min(100) } else { 0 };
+                let pct = (downloaded * 100)
+                    .checked_div(total)
+                    .map_or(0, |v| v.min(100));
                 let event = serde_json::json!({ "downloaded": downloaded, "total": total, "pct": pct });
                 let _ = tx.send(format!("event: progress\ndata: {event}\n\n")).await;
                 last_sent = downloaded;

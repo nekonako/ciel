@@ -1,0 +1,413 @@
+//! Interactive and one-shot chat against the server's OpenAI-compatible API.
+//!
+//! The REPL keeps the conversation in memory, streams tokens as they arrive,
+//! and understands a few slash commands. Piped stdin and `ciel chat "prompt"`
+//! both take the one-shot path with no decoration.
+
+use std::io::Write;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use crate::{
+    client::{Client, ServerEvent},
+    colors::{self, paint},
+};
+
+/// Per-invocation chat settings, resolved from flags + config + defaults.
+pub struct ChatOptions {
+    pub system: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub stream: bool,
+}
+
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            system: None,
+            temperature: None,
+            max_tokens: None,
+            stream: true,
+        }
+    }
+}
+
+const DEFAULT_SYSTEM: &str = "You are a helpful local assistant. \
+     Answer clearly and concisely; use plain text unless asked for markup.";
+
+/// One-shot: send `prompt`, stream the reply to stdout, return the full text.
+///
+/// `quiet` only suppresses the model/ctx header (meant for pipes); the reply
+/// itself is always printed.
+pub async fn one_shot(
+    client: &Client,
+    opts: &ChatOptions,
+    prompt: &str,
+    quiet: bool,
+) -> Result<String> {
+    let messages = build_messages(opts, prompt);
+    if !quiet {
+        if let Ok(health) = client.health().await {
+            let model = health.model.unwrap_or_else(|| "(unknown)".into());
+            eprintln!(
+                "  {} {} {}",
+                paint(colors::FAINT, "model"),
+                paint(colors::STRONG, &model),
+                paint(colors::FAINT, &format!("· ctx {}", health.n_ctx))
+            );
+        }
+    }
+    stream_reply(client, opts, &messages).await
+}
+
+/// Build the messages array for a fresh conversation.
+fn build_messages(opts: &ChatOptions, user_text: &str) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let system = opts.system.as_deref().unwrap_or(DEFAULT_SYSTEM);
+    if !system.trim().is_empty() {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    messages.push(json!({ "role": "user", "content": user_text }));
+    messages
+}
+/// Send `messages` and render the streamed reply to stdout. Returns the full
+/// reply text. Decoration (the model/ctx header) is the caller's business —
+/// `one_shot` prints it to stderr when not quiet.
+async fn stream_reply(
+    client: &Client,
+    opts: &ChatOptions,
+    messages: &[Value],
+) -> Result<String> {
+    let mut body = json!({
+        "messages": messages,
+        "stream": opts.stream,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(t) = opts.temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(m) = opts.max_tokens {
+        body["max_tokens"] = json!(m);
+    }
+
+    if !opts.stream {
+        let reply = client.chat_oneshot(body).await?;
+        println!("{reply}");
+        std::io::stdout().flush()?;
+        return Ok(reply);
+    }
+
+    let mut rx = client.chat_stream(body).await?;
+    let mut reply = String::new();
+    let mut usage: Option<u64> = None;
+    let started = Instant::now();
+    let mut cancelled = false;
+
+    loop {
+        let event = tokio::select! {
+            maybe = rx.recv() => match maybe {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = tokio::signal::ctrl_c() => {
+                cancelled = true;
+                break;
+            }
+        };
+        match event {
+            ServerEvent::Data(v) => {
+                if let Some(text) = v
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                {
+                    print!("{text}");
+                    std::io::stdout().flush()?;
+                    reply.push_str(text);
+                }
+                if let Some(tokens) = v
+                    .pointer("/usage/completion_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    usage = Some(tokens);
+                }
+            }
+            ServerEvent::Done => break,
+        }
+    }
+
+    std::io::stdout().flush()?;
+    if cancelled {
+        println!("\n{}", paint(colors::DANGER, "(cancelled)"));
+    } else {
+        println!();
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let stats = match usage {
+            Some(tokens) => format!(
+                "{} {:.1}s · {:.0} tok/s",
+                paint(colors::FAINT, "—"),
+                elapsed,
+                tokens as f64 / elapsed
+            ),
+            None => format!(
+                "{} {:.1}s",
+                paint(colors::FAINT, "—"),
+                elapsed
+            ),
+        };
+        eprintln!("{stats}");
+    }
+    Ok(reply)
+}
+/// Interactive chat session.
+pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
+    use rustyline::error::ReadlineError;
+    use rustyline::DefaultEditor;
+
+    let mut rl = DefaultEditor::new().context("starting the line editor")?;
+    let history_path = history_path();
+    let _ = rl.load_history(&history_path);
+
+    let mut model = client.health().await.ok().and_then(|h| h.model);
+    print_banner(client.base(), model.as_deref());
+
+    // Preferred model from config: load it when nothing is served yet.
+    if model.is_none() {
+        if let Some(preferred) = crate::config::Config::load().ok().and_then(|c| c.model) {
+            match client.load(&preferred).await {
+                Ok(v) => {
+                    model = v.get("model").and_then(Value::as_str).map(str::to_string);
+                    println!(
+                        "  {} {}",
+                        colors::success("loaded"),
+                        colors::strong(&model.clone().unwrap_or_default())
+                    );
+                }
+                Err(e) => eprintln!(
+                    "  {} could not auto-load '{}': {e}",
+                    colors::danger("warn"),
+                    preferred
+                ),
+            }
+        }
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    let mut turn_count = 0usize;
+
+    loop {
+        let prompt = match model.as_deref() {
+            Some(m) => {
+                let short = m.rsplit('/').next().unwrap_or(m);
+                format!("{}{}", colors::faint(&format!("[{short}] ")), paint(colors::PRIMARY, "❯ "))
+            }
+            None => paint(colors::PRIMARY, "❯ "),
+        };
+        let mut line = match rl.readline(&prompt) {
+            Ok(l) => l,
+            Err(ReadlineError::Interrupted) => continue,
+            Err(ReadlineError::Eof) => break,
+            Err(e) => {
+                eprintln!("{} {e}", colors::danger("input error:"));
+                break;
+            }
+        };
+        let trimmed = line.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Multi-line input: a trailing backslash continues the message.
+        if trimmed.ends_with('\\') {
+            let mut text = trimmed.trim_end_matches('\\').to_string();
+            while let Ok(more) = rl.readline(&paint(colors::FAINT, "  … ")) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&more);
+                if !more.trim_end().ends_with('\\') {
+                    break;
+                }
+                text = text.trim_end().trim_end_matches('\\').to_string();
+            }
+            line = text;
+        }
+
+        if line.starts_with('/') {
+            match handle_slash(client, &mut messages, &line, turn_count).await {
+                Ok(SlashAction::Continue) => {}
+                Ok(SlashAction::Model(m)) => model = Some(m),
+                Ok(SlashAction::Quit) => break,
+                Err(e) => eprintln!("{} {e:#}", colors::danger("error:")),
+            }
+            continue;
+        }
+
+        let _ = rl.add_history_entry(&line);
+        messages.push(json!({ "role": "user", "content": line }));
+        turn_count += 1;
+
+        match stream_reply(client, opts, &messages).await {
+            Ok(reply) => {
+                if !reply.trim().is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": reply }));
+                }
+            }
+            Err(e) => {
+                eprintln!("{} {e:#}", colors::danger("error:"));
+                messages.pop(); // drop the unanswered user turn
+            }
+        }
+    }
+
+    let _ = rl.save_history(&history_path);
+    println!("{}", colors::text("bye ✦"));
+    Ok(())
+}
+
+/// Execute a slash command. Returns how the REPL should proceed.
+enum SlashAction {
+    Continue,
+    Model(String),
+    Quit,
+}
+
+async fn handle_slash(
+    client: &Client,
+    messages: &mut Vec<Value>,
+    line: &str,
+    turn_count: usize,
+) -> Result<SlashAction> {
+    let mut parts = line.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    match cmd {
+        "/help" => {
+            println!("  {}", colors::strong("commands"));
+            println!("    /help          show this help");
+            println!("    /clear         reset the conversation");
+            println!("    /model [file]  show or load a model");
+            println!("    /save [path]   save the transcript as Markdown");
+            println!("    /stats         conversation statistics");
+            println!("    /quit          leave (also Ctrl-D)");
+            Ok(SlashAction::Continue)
+        }
+        "/clear" => {
+            messages.clear();
+            println!("  {}", colors::success("conversation cleared"));
+            Ok(SlashAction::Continue)
+        }
+        "/stats" => {
+            let chars: usize = messages.iter().filter_map(|m| {
+                m.get("content").and_then(Value::as_str).map(str::len)
+            }).sum();
+            println!(
+                "  {} turns · {} messages · {} chars sent",
+                turn_count,
+                messages.len(),
+                chars
+            );
+            Ok(SlashAction::Continue)
+        }
+        "/save" => {
+            let path = match rest.first() {
+                Some(p) => std::path::PathBuf::from(*p),
+                None => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    std::path::PathBuf::from(format!("ciel-chat-{secs}.md"))
+                }
+            };
+            match render_markdown(messages, &path) {
+                Ok(()) => println!("  {} saved to {}", colors::success("✓"), path.display()),
+                Err(e) => println!("  {} {}", colors::danger("✗"), e),
+            }
+            Ok(SlashAction::Continue)
+        }
+        "/model" => match rest.first() {
+            None => {
+                match client.health().await {
+                    Ok(h) => match h.model {
+                        Some(m) => println!("  {} {}", colors::muted("current model"), colors::strong(&m)),
+                        None => println!("  {} nothing loaded — usage: /model <file>", colors::muted("current model")),
+                    },
+                    Err(e) => println!("  {} {e}", colors::danger("✗")),
+                }
+                Ok(SlashAction::Continue)
+            }
+            Some(file) => match client.load(file).await {
+                Ok(v) => {
+                    let name = v.get("model").and_then(Value::as_str).unwrap_or(file).to_string();
+                    println!("  {} loaded {}", colors::success("✓"), colors::strong(&name));
+                    Ok(SlashAction::Model(name))
+                }
+                Err(e) => {
+                    println!("  {} {e}", colors::danger("✗"));
+                    Ok(SlashAction::Continue)
+                }
+            },
+        },
+        "/quit" | "/exit" | "/q" => Ok(SlashAction::Quit),
+        other => {
+            println!(
+                "  {} unknown command '{}'",
+                colors::danger("✗"),
+                other
+            );
+            Ok(SlashAction::Continue)
+        }
+    }
+}
+
+
+/// Print the welcome banner of an interactive session.
+fn print_banner(url: &str, model: Option<&str>) {
+    println!();
+    println!(
+        "  {}  {} — terminal chat for local models",
+        colors::primary("✦"),
+        colors::strong("ciel")
+    );
+    println!("  {} {}", colors::faint("server"), colors::muted(url));
+    match model {
+        Some(m) => println!("  {} {}", colors::faint("model"), colors::strong(m)),
+        None => println!(
+            "  {} {} (nothing loaded yet — {}",
+            colors::faint("model"),
+            colors::danger("—"),
+            colors::muted("/model <file>, or `ciel pull` then load")
+        ),
+    }
+    println!("  {}", colors::faint("/help for commands · Ctrl-D to quit"));
+    println!();
+}
+
+/// Write the conversation to `path` as a simple Markdown document.
+fn render_markdown(messages: &[Value], path: &std::path::Path) -> Result<()> {
+    use std::io::Write as _;
+    let mut doc = String::new();
+    doc.push_str("# ciel conversation\n\n");
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
+        let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+        let title = match role {
+            "user" => "you",
+            "system" => "system",
+            _ => "ciel",
+        };
+        doc.push_str(&format!("## {title}\n\n{content}\n\n"));
+    }
+    let mut f = std::fs::File::create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(doc.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Where the REPL keeps its input history.
+fn history_path() -> std::path::PathBuf {
+    crate::config::config_home().join("history")
+}

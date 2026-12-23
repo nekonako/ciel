@@ -11,7 +11,8 @@
 //!
 //! This actor design sidesteps `LlamaContext`\'s lifetime/borrow constraints
 //! and makes the engine safely shareable across async tasks and threads —
-//! the same API will be used by the future Dioxus UI.
+//! the same API is used by every client (the `ciel-cli` terminal app, and
+//! anything else that can reach the server).
 //!
 //! ```no_run
 //! use ciel_core::{engine::{Engine, ModelConfig}, types::{ChatMessage, Role}};

@@ -2,8 +2,8 @@
 
 Local-first AI server in Rust: load a GGUF model and serve an **OpenAI-compatible API** from it, or point any OpenAI client at a model running elsewhere.
 
-The engine (`ciel-core`) is a pure-Rust wrapper around [llama.cpp](https://github.com/ggml-org/llama.cpp) — no Python, no Electron. The UI (`apps/ciel-app`) is a single Dioxus codebase
-covering web, desktop, and mobile as a client over the OpenAI-compatible API; the core stays embeddable later via FFI.
+The engine (`ciel-core`) is a pure-Rust wrapper around [llama.cpp](https://github.com/ggml-org/llama.cpp) — no Python, no Electron. The terminal client (`ciel-cli`, the `ciel` binary)
+is a native client over the OpenAI-compatible API and the server's model-management endpoints; the core stays embeddable later via FFI.
 
 ## Crates
 
@@ -22,8 +22,8 @@ covering web, desktop, and mobile as a client over the OpenAI-compatible API; th
 # 2. serve it (either pass the model up front...
 ./target/debug/ciel-server --model models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --ctx-size 2048
 
-# ...or start empty and load models at runtime (the web app's Model hub
-# does exactly this: download via /api/download, run via /api/load):
+# ...or start empty and load models at runtime (the CLI's `ciel pull` +
+# `ciel load` do exactly this: download via /api/download, run via /api/load):
 ./target/debug/ciel-server --ctx-size 2048
 curl -X POST http://127.0.0.1:8080/api/load -d '{"file":"Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"}'
 
@@ -41,6 +41,40 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="not-needed")
 r = client.chat.completions.create(model="local", messages=[{"role": "user", "content": "Hi"}])
 print(r.choices[0].message.content)
 ```
+
+## Terminal client (`ciel-cli`)
+
+The `ciel` binary is a native chat client for the server — or for any
+OpenAI-compatible endpoint reachable over HTTP.
+
+```bash
+ciel                         # interactive chat (no arguments needed)
+ciel "explain KV caching"    # one-shot question, streamed answer
+echo "summarize this" | ciel # pipe-friendly: answer on stdout, stats on stderr
+ciel "..." --no-stream       # single JSON response instead of streaming
+
+ciel test                    # connectivity + loaded model + library size
+ciel models                  # the model currently loaded
+ciel ls                      # GGUF files in the server's models directory
+ciel load <file>             # load a model into the engine at runtime
+ciel unload                  # free the loaded model
+
+ciel hub <query>             # search Hugging Face for GGUF models (--page N)
+ciel files <repo>            # list a repository's GGUF files
+ciel pull <repo> <file>      # download a model through the server
+
+ciel config                  # show the effective configuration and its sources
+ciel config set <key> <val>  # url | model | system | temperature | max_tokens
+ciel config get <key>
+ciel config unset <key>
+```
+
+In the interactive chat: `/help`, `/clear`, `/model [file]`, `/save [path]`,
+`/stats`, `/quit` (or Ctrl-D). A line ending with `\` continues the message.
+
+Configuration resolves from `-u/--url`, then the `CIEL_*` environment
+variables, then `~/.config/ciel/config.json` (set `CIEL_CONFIG` to use a
+different file).
 
 ## Server options
 
@@ -108,9 +142,8 @@ and stop-sequence trimming.
   The shared `.so`s stay self-consistent; the build script copies them next to the binary and
   `.cargo/config.toml` adds `$ORIGIN` RUNPATH (ELF targets only) so no `LD_LIBRARY_PATH` is
   needed. Bundle the 3 `.so` files alongside the executable when distributing.
-- **Roadmap**: vision models, multi-model hot-swap, config file (`ciel.toml`), Dockerfile +
-  systemd unit, CI. Frontend polish: streaming rendering, conversation persistence, and
-  native mobile builds once the Dioxus mobile toolchain settles.
+- **Roadmap**: vision models, multi-model hot-swap, server-side config (`ciel.toml`), Dockerfile +
+  systemd unit, CI. Client polish: conversation persistence and richer rendering.
 
 ## License
 
