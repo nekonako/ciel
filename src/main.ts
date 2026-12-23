@@ -118,34 +118,40 @@ async function boot(): Promise<void> {
   // `?relay=<wss-url>` overrides the endpoint (e.g. page served by one tunnel,
   // relay reached through another that supports WebSocket upgrades).
   const relayOverride = new URLSearchParams(location.search).get("relay");
+  // Some embedders load the page in an opaque-origin wrapper (srcdoc) where
+  // location.host is empty; in that case we cannot derive the relay host and
+  // the page simply runs in local-only mode until ?relay= is provided.
+  const host = location.host || (document.baseURI ? new URL(document.baseURI).host : "");
   const wsUrl = relayOverride
     ? relayOverride
     : location.port === "8790"
-      ? `${wsProto}://${location.host}/?role=page`
-      : `${wsProto}://${location.host}/relay/?role=page`;
-  const ws = new WebSocket(wsUrl);
-  ws.addEventListener("message", (ev) => {
-    try {
-      const msg = JSON.parse(String(ev.data)) as {
-        params?: Partial<Params>;
-        expression?: string;
-        tts?: { data: string };
-      };
-      if (msg.params) {
-        renderer.set(msg.params);
-        for (const [k, v] of Object.entries(msg.params)) {
-          const s = sliders.get(k);
-          if (s) s.value = String(v);
+      ? `${wsProto}://${host}/?role=page`
+      : `${wsProto}://${host}/relay/?role=page`;
+  const ws = host ? new WebSocket(wsUrl) : null;
+  if (ws) {
+    ws.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as {
+          params?: Partial<Params>;
+          expression?: string;
+          tts?: { data: string };
+        };
+        if (msg.params) {
+          renderer.set(msg.params);
+          for (const [k, v] of Object.entries(msg.params)) {
+            const s = sliders.get(k);
+            if (s) s.value = String(v);
+          }
         }
-      }
-      if (msg.expression && EXPRESSIONS[msg.expression]) {
-        applyExpression(msg.expression);
-      }
-      if (msg.tts && typeof msg.tts.data === "string") {
-        void lip.playWav(msg.tts.data);
-      }
-    } catch { /* ignore malformed */ }
-  });
+        if (msg.expression && EXPRESSIONS[msg.expression]) {
+          applyExpression(msg.expression);
+        }
+        if (msg.tts && typeof msg.tts.data === "string") {
+          void lip.playWav(msg.tts.data);
+        }
+      } catch { /* ignore malformed */ }
+    });
+  }
 }
 
 boot();
