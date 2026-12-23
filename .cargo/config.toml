@@ -1,3 +1,15 @@
+# Pin the llama.cpp CUDA backend to this machine's GPU (RTX 5070 Ti,
+# compute 12.0 -> 120a) for EVERY cargo invocation, including raw
+# `cargo build`/`cargo test` that bypasses the Makefile: without this, the
+# cmake fallback compiles fatbins for sm_75..sm_121 (incl. sm_86) and
+# buries the build in architectures this machine does not have.
+# See .clanker/build.md. The Makefile exports the same value; `make
+# CUDA_ARCH=` exports an empty value, which cargo counts as "set" and
+# leaves untouched - preserving the fatbin escape hatch for redistributable
+# binaries.
+[env]
+CMAKE_CUDA_ARCHITECTURES = "120a"
+
 # rpath "$ORIGIN": sherpa-onnx in `shared` mode copies the runtime .so files
 # (libsherpa-onnx-c-api.so, libonnxruntime.so, etc.) next to the executable in
 # target/{debug,release}/. With $ORIGIN in the RUNPATH the binary finds them
