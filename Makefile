@@ -7,6 +7,7 @@
 #   make e2e           full test suite against a real GGUF model
 #   make smoke         boot the server, ping it with the CLI, tear down
 #   make verify        test + e2e + headless voice selftest (full automated suite)
+#   make doctor        pinned build env + cache stats (wiring self-check)
 #
 # Voice pipeline:
 #   make voice-models    one-time download of the VAD + ASR models
@@ -56,16 +57,58 @@ else
 export RUSTC_WRAPPER ?= sccache
 endif
 
+# --- Pinned build environment ------------------------------------------------
+# Everything below used to be hand-exported per invocation; forgetting one
+# caused real damage: a differing TMPDIR re-hashed the entire ccache, the
+# uncapped parallelism OOM'd the box (16x cicc next to llama-server), and a
+# stray sandbox rustc busted every cargo fingerprint (full rebuild). They
+# live here now so every `make <target>` is self-contained. All overridable
+# from the command line, e.g. `make test CMAKE_BUILD_PARALLEL_LEVEL=8`.
+
+# $HOME (and pre-set CCACHE_DIR/TMPDIR) can be remapped by agent shells to
+# sandbox paths — `make doctor` caught exactly that: a bare `make` silently
+# pointed at an empty cache dir and a foreign TMPDIR, re-hashing everything.
+# Derive the real home from the passwd database instead, and FORCE the
+# machine-critical paths so a polluted environment can never win. Command
+# line still overrides everything (`make test TMPDIR=/var/tmp`).
+REAL_HOME ?= $(shell getent passwd $$(id -un) 2>/dev/null | cut -d: -f6)
+REAL_HOME := $(if $(REAL_HOME),$(REAL_HOME),$(HOME))
+
+# Cache storage, forced to the real user's dirs.
+export CCACHE_DIR := $(REAL_HOME)/.ccache
+export SCCACHE_DIR := $(REAL_HOME)/.cache/sccache
+
+# ccache hashes TMPDIR into its lookup keys — a differing TMPDIR between
+# invocations invalidates the ENTIRE cache. Always the same one, forced.
+export TMPDIR := /tmp
+
+# Parallelism cap for the cmake/ninja build of llama.cpp. llama-cpp-sys'
+# build.rs defaults to every core; the fattn template TUs need ~1 GiB each
+# and OOM the box next to llama-server. 4 is proven safe — raise it when
+# the GPU is free (make test CMAKE_BUILD_PARALLEL_LEVEL=8).
+export CMAKE_BUILD_PARALLEL_LEVEL ?= 4
+
+# The user's rustup toolchain, never a stray system/sandbox rustc: a
+# different rustc version invalidates every cargo fingerprint (full rebuild).
+# Only when ~/.rustup exists, so other machines keep their own setup.
+ifneq ($(wildcard $(REAL_HOME)/.rustup),)
+export RUSTUP_HOME := $(REAL_HOME)/.rustup
+export CARGO_HOME := $(REAL_HOME)/.cargo
+export PATH := $(REAL_HOME)/.cargo/bin:$(PATH)
+endif
+
 # CUDA arch for the llama.cpp backend. Without this, the cmake fallback
 # compiles fatbins for EVERY GPU (sm_75..sm_121), which dominates release
 # build time. The fork's build.rs forwards CMAKE_* env vars to cmake, so
 # pinning the arch here is enough. RTX 5070 Ti = compute 12.0 -> 120a.
 # Override: `make CUDA_ARCH=89` (older GPU), `make CUDA_ARCH=` (llama.cpp
 # default: all arches, e.g. for redistributable binaries).
+# Always export, even when empty: .cargo/config.toml pins 120a via [env] so
+# that raw cargo invocations can never fall back to the fatbin default. An
+# empty export (`make CUDA_ARCH=`) counts as "set" for cargo's [env], which
+# then stays out of the way - that is what keeps the fatbin hatch working.
 CUDA_ARCH ?= 120a
-ifneq ($(CUDA_ARCH),)
 export CMAKE_CUDA_ARCHITECTURES := $(CUDA_ARCH)
-endif
 
 # GPU=0 hides the GPU from every target (CUDA_VISIBLE_DEVICES=), forcing
 # CPU-only inference. Use when the GPU is busy with something else — even
@@ -76,12 +119,27 @@ ifeq ($(GPU),0)
 export CUDA_VISIBLE_DEVICES :=
 endif
 
-.PHONY: help test check e2e smoke verify release serve get cli run \
+.PHONY: help doctor test check e2e smoke verify release serve get cli run \
        voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run say \
        avatar-install avatar-server avatar-dev avatar-e2e
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*?## "}; /^[a-zA-Z_-]+:.*?## /{printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST) | sort
+
+doctor: ## Show the pinned build environment + cache stats (wiring self-check)
+	@echo "rustc:                   $$(rustc --version 2>/dev/null || echo MISSING)"
+	@echo "cargo:                   $$(cargo --version 2>/dev/null || echo MISSING)"
+	@echo "RUSTUP_HOME:             $$RUSTUP_HOME"
+	@echo "CARGO_HOME:              $$CARGO_HOME"
+	@echo "CCACHE_DIR:              $$CCACHE_DIR"
+	@echo "SCCACHE_DIR:             $$SCCACHE_DIR"
+	@echo "TMPDIR:                  $$TMPDIR"
+	@echo "CMAKE_BUILD_PARALLEL_LEVEL: $$CMAKE_BUILD_PARALLEL_LEVEL"
+	@echo "CMAKE_CUDA_ARCHITECTURES:   $$CMAKE_CUDA_ARCHITECTURES"
+	@echo "RUSTC_WRAPPER:           $$RUSTC_WRAPPER"
+	@echo "CUDA/CXX launcher:       $$CMAKE_CUDA_COMPILER_LAUNCHER / $$CMAKE_CXX_COMPILER_LAUNCHER"
+	@if command -v ccache >/dev/null; then ccache -s | grep -E "Cacheable|Hits:|Misses:|Cache size"; else echo "ccache: not installed"; fi
+	@if command -v sccache >/dev/null; then timeout 5 sccache --show-stats 2>/dev/null | grep -E "Compile requests executed|Cache hits |Cache misses |hits rate" || echo "sccache: server not running"; else echo "sccache: not installed"; fi
 
 test: ## Unit + integration tests (model-gated tests skip)
 	cargo test --workspace
@@ -113,6 +171,8 @@ serve: release ## Run the server (PORT=..., MODEL=... to override)
 	./target/release/ciel-server --model $(MODEL) --port $(PORT)
 
 get: ## Download a model from Hugging Face (REPO=... FILE=...)
+	@{ [ -n "$(REPO)" ] && [ -n "$(FILE)" ]; } || { echo "usage: make get REPO=<hf-repo> FILE=<file.gguf> — e.g. make get REPO=unsloth/SmolLM2-135M-Instruct-GGUF FILE=SmolLM2-135M-Instruct-Q4_K_M.gguf"; exit 1; }
+	@test -x ./target/release/ciel-get || $(MAKE) release
 	./target/release/ciel-get $(REPO) $(FILE)
 
 cli: ## Build the terminal client (debug)
