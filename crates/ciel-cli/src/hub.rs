@@ -95,9 +95,22 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
         return Ok(());
     }
 
+    // REPO column: as wide as the longest name on the page, capped at 46,
+    // so every row lines up under the header.
+    const REPO_MAX: usize = 46;
+    let repo_width = models
+        .iter()
+        .map(|m| m.id.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(REPO_MAX)
+        .max("REPO".len());
     println!(
         "  {}",
-        colors::muted(&format!("{: <46} {:>10} {:>7}  TAGS", "REPO", "DOWNLOADS", "LIKES"))
+        colors::muted(&format!(
+            "{: <repo_width$} {:>10} {:>7}  TAGS",
+            "REPO", "DOWNLOADS", "LIKES", repo_width = repo_width
+        ))
     );
     for m in &models {
         let tags: Vec<&str> = m
@@ -107,11 +120,17 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
             .filter(|t| !t.starts_with("region:") && !t.starts_with("arxiv:"))
             .take(4)
             .collect();
+        // Pad before coloring: padding a colored string would let the ANSI
+        // escapes count toward the width and break the alignment.
+        let repo_cell =
+            format!("{: <repo_width$}", truncate(&m.id, repo_width), repo_width = repo_width);
+        let dl_cell = format!("{:>10}", format_downloads(m.downloads));
+        let likes_cell = format!("{:>7}", m.likes);
         println!(
-            "  {} {:>10} {:>7}  {}",
-            colors::primary(&truncate(&m.id, 46)),
-            colors::muted(&format_downloads(m.downloads)),
-            colors::muted(&m.likes.to_string()),
+            "  {} {} {}  {}",
+            colors::primary(&repo_cell),
+            colors::muted(&dl_cell),
+            colors::muted(&likes_cell),
             colors::faint(&tags.join(", ")),
         );
     }
