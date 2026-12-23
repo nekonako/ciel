@@ -196,13 +196,24 @@ fn civil_date(epoch: i64) -> String {
 /// True when the first meaningful argument is not a known subcommand, so
 /// the bare-prompt shorthand (`ciel "hello"`) should kick in.
 fn needs_chat_shorthand(args: &[OsString]) -> bool {
-    let Some(first) = args.iter().skip(1).find(|a| {
+    let mut it = args.iter().skip(1).peekable();
+    while let Some(a) = it.next() {
         let s = a.to_string_lossy();
-        s != "--" && !s.starts_with('-')
-    }) else {
-        return false; // only flags: let clap handle help/version/etc.
-    };
-    !SUBCOMMANDS.contains(&first.to_string_lossy().as_ref())
+        if s == "--" {
+            return false; // everything after `--` belongs to clap
+        }
+        if s.starts_with('-') {
+            // Skip the value of a value-taking flag (`-u URL`, `--url URL`).
+            // Without this, `ciel -u http://host test` would see the URL as
+            // the first non-flag argument and route to the chat shorthand.
+            if s == "-u" || s == "--url" {
+                it.next();
+            }
+            continue;
+        }
+        return !SUBCOMMANDS.contains(&s.as_ref());
+    }
+    false // only flags: let clap handle help/version/etc.
 }
 
 async fn run(cli: Cli) -> Result<()> {
