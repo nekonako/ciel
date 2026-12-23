@@ -26,9 +26,23 @@ daemon not exercised in CI or by automated tests.
 
 - [ ] Push the local commits to `origin` — the default branch is 20+ commits
       ahead of GitHub; that is the first data-loss risk in the project.
-- [ ] CI (GitHub Actions): `cargo fmt --check`, `cargo clippy -D warnings`,
-      `cargo test --workspace` on push; nightly job runs the model-gated
-      `make e2e` with a small GGUF (Qwen2.5-0.5B) cached between runs.
+- [ ] CI (GitHub Actions), designed around the llama.cpp build cost —
+      `llama-cpp-sys` compiles all of llama.cpp in `build.rs`, so every
+      job pays ~10–20 min (CPU-only, 8-core runner) or worse:
+      - Gate the CUDA backend behind a `cuda` cargo feature (default off;
+        local builds/Makefile pass `--features cuda`). CI hosts have no
+        GPU, so they build CPU-only; `cargo check --features cuda` runs
+        weekly as a compile-only gate (toolchain present, no execution).
+      - Cache `target/` + `~/.cargo` keyed by rustc version + Cargo.lock
+        hash (actions/cache), with ccache for the C++ half — the first
+        run pays the build, incremental PRs reuse it.
+      - PR job: `cargo fmt --check`, `cargo clippy -D warnings`,
+        `cargo test --workspace` (model-gated e2e tests skip without
+        `CIEL_TEST_MODEL`).
+      - Nightly job: `make e2e` with a small cached GGUF (Qwen2.5-0.5B).
+      - GPU e2e belongs on a self-hosted runner when one exists: sm_120
+        needs CUDA ≥ 12.8 which GitHub-hosted images lag on — and that
+        runner doubles as the release build box.
 - [ ] `rust-toolchain.toml` pinning the MSRV so CI and local builds agree.
 - [ ] Track the llama-cpp-rs fork: pin doc-comment already links the fork and
       revision; add a note on how to bump it (and why crates.io lags — LFM3
