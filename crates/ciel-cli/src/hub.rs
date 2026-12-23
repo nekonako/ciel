@@ -23,6 +23,31 @@ struct HubModel {
     tags: Vec<String>,
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clean_repo_strips_urls_and_slashes() {
+        assert_eq!(super::clean_repo("  https://huggingface.co/org/repo/ "), "org/repo");
+        assert_eq!(super::clean_repo("org/repo"), "org/repo");
+    }
+
+    #[test]
+    fn split_repo_file_handles_full_paths() {
+        assert_eq!(
+            super::split_repo_file("org/repo/file.gguf"),
+            ("org/repo".to_string(), Some("file.gguf".to_string()))
+        );
+        assert_eq!(
+            super::split_repo_file("org/repo"),
+            ("org/repo".to_string(), None)
+        );
+        assert_eq!(
+            super::split_repo_file("file.gguf"),
+            ("file.gguf".to_string(), None)
+        );
+    }
+}
+
 /// One entry from the repo tree API (files and directories).
 #[derive(Deserialize)]
 struct TreeEntry {
@@ -104,41 +129,185 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
 }
 
 /// List the GGUF files of one repo (tree API, recursive).
-pub async fn files(repo: &str) -> Result<()> {
-    let repo = repo
-        .trim()
+/// Strip whitespace, a pasted `huggingface.co` URL prefix, and edge slashes.
+fn clean_repo(repo: &str) -> String {
+    repo.trim()
         .trim_start_matches("https://huggingface.co/")
-        .trim_matches('/');
+        .trim_start_matches("http://huggingface.co/")
+        .trim_matches('/')
+        .to_string()
+}
+
+fn is_gguf_name(s: &str) -> bool {
+    s.to_ascii_lowercase().ends_with(".gguf")
+}
+
+/// Split a `pull` repository argument that actually carries a full
+/// `owner/name/file.gguf` path in one string.
+fn split_repo_file(arg: &str) -> (String, Option<String>) {
+    let segs: Vec<&str> = arg.split('/').collect();
+    if segs.len() >= 3 && is_gguf_name(arg) {
+        (segs[..2].join("/"), Some(segs[2..].join("/")))
+    } else {
+        (arg.to_string(), None)
+    }
+}
+
+/// Fetch and sort the GGUF files of a repo (smallest first), with errors
+/// that say what to do next instead of leaking raw HTTP statuses.
+async fn list_repo_gguf(repo: &str) -> Result<Vec<(String, u64)>> {
     let url = format!("{HF_API}/models/{repo}/tree/main?recursive=true");
-    let entries: Vec<TreeEntry> = get_json(&url).await?;
-    let mut gguf: Vec<(&str, u64)> = entries
+    let resp = http()?.get(&url).send().await.context("contacting Hugging Face")?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 401 | 403 | 404) {
+        bail!(
+            "repository `{repo}` was not found or is private ({status}) — check the spelling, or search first: `ciel hub search <query>`"
+        );
+    }
+    if !status.is_success() {
+        bail!("Hugging Face API returned {status} for {repo}");
+    }
+    let entries: Vec<TreeEntry> =
+        resp.json().await.context("decoding Hugging Face API response")?;
+    let mut gguf: Vec<(String, u64)> = entries
         .iter()
-        .filter(|e| e.kind == "file")
-        .filter_map(|e| {
-            if e.path.to_ascii_lowercase().ends_with(".gguf") {
-                Some((e.path.as_str(), e.size.unwrap_or(0)))
-            } else {
-                None
-            }
-        })
+        .filter(|e| e.kind == "file" && is_gguf_name(&e.path))
+        .map(|e| (e.path.clone(), e.size.unwrap_or(0)))
         .collect();
     gguf.sort_by_key(|(_, size)| *size);
+    Ok(gguf)
+}
+
+/// List the GGUF files of one repo (tree API, recursive).
+pub async fn files(repo: &str) -> Result<()> {
+    let repo = clean_repo(repo);
+    if is_gguf_name(&repo) {
+        bail!(
+            "`{repo}` looks like a file name — a repository is `owner/name`, e.g. `ggml-org/Qwen2.5-0.5B-Instruct-GGUF`"
+        );
+    }
+    let gguf = list_repo_gguf(&repo).await?;
     if gguf.is_empty() {
         bail!("no .gguf files found in {repo}");
     }
-    println!("  {}", colors::primary(repo));
+    println!("  {}", colors::primary(&repo));
     for (path, size) in &gguf {
         println!("    {:>10}  {}", colors::muted(&human_size(*size)), path);
     }
     println!(
         "\n  {}",
-        colors::faint(&format!("download one with:  ciel pull {repo} <FILE>"))
+        colors::faint(&format!(
+            "download one with:  ciel pull {repo} <FILE>   (or `ciel pull {repo}` to pick interactively)"
+        ))
     );
     Ok(())
 }
 
+/// Download through the server. Accepts `owner/name` with an optional file
+/// (interactive picker when the file is omitted), a full `owner/name/file.gguf`
+/// path in one argument, or — for a lone word — a hub search.
+pub async fn pull(client: &Client, repo_arg: &str, file: Option<&str>) -> Result<()> {
+    let (repo, split_file) = split_repo_file(&clean_repo(repo_arg));
+    let file = file.map(str::to_string).or(split_file);
+    if is_gguf_name(&repo) {
+        let stem = repo.trim_end_matches(".gguf");
+        bail!(
+            "`{repo}` is a file name, not a repository — find it with `ciel hub search {stem}` (or `ciel files <owner>/<repo>`), then `ciel pull <owner>/<repo> {repo}`"
+        );
+    }
+    if !repo.contains('/') {
+        // A lone word: run it as a hub search instead of failing.
+        search(Some(&repo), 0).await?;
+        println!(
+            "  {}",
+            colors::faint("then download one with:  ciel pull <owner>/<repo> [file.gguf]")
+        );
+        return Ok(());
+    }
+    let file = match file {
+        Some(f) => f.to_string(),
+        None => {
+            let list = list_repo_gguf(&repo).await?;
+            match list.len() {
+                0 => bail!("no .gguf files found in {repo}"),
+                1 => list[0].0.clone(),
+                _ => choose_file(&repo, &list)?,
+            }
+        }
+    };
+    download(client, &repo, &file).await
+}
+
+/// Interactive file picker; falls back to an explicit error when not a TTY.
+fn choose_file(repo: &str, list: &[(String, u64)]) -> Result<String> {
+    // Community-default quant first, otherwise the smallest file.
+    let recommended = list
+        .iter()
+        .position(|(p, _)| p.to_ascii_lowercase().contains("q4_k_m"))
+        .unwrap_or(0);
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if !tty {
+        let mut msg =
+            format!("`{repo}` has {} GGUF files — name one: `ciel pull {repo} <FILE>`:", list.len());
+        for (i, (p, s)) in list.iter().enumerate() {
+            msg.push_str(&format!("\n  {}. {}  ({})", i + 1, p, human_size(*s)));
+        }
+        bail!(msg);
+    }
+    println!("  {}", colors::primary(repo));
+    for (i, (p, s)) in list.iter().enumerate() {
+        let star = if i == recommended {
+            colors::faint("  (recommended)")
+        } else {
+            "".to_string()
+        };
+        println!(
+            "    {}. {:>10}  {}{}",
+            i + 1,
+            colors::muted(&human_size(*s)),
+            p,
+            star
+        );
+    }
+    print!(
+        "  {} ",
+        colors::faint(&format!(
+            "pick [1-{}] (Enter = {}):",
+            list.len(),
+            list[recommended].0
+        ))
+    );
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading your choice")?;
+    let choice = line.trim();
+    if choice.is_empty() {
+        return Ok(list[recommended].0.clone());
+    }
+    if let Ok(n) = choice.parse::<usize>() {
+        if (1..=list.len()).contains(&n) {
+            return Ok(list[n - 1].0.clone());
+        }
+        bail!("{} is not between 1 and {}", n, list.len());
+    }
+    // Otherwise allow typing (part of) a file name.
+    let lower = choice.to_ascii_lowercase();
+    let hits: Vec<&(String, u64)> = list
+        .iter()
+        .filter(|(p, _)| p.to_ascii_lowercase().contains(&lower))
+        .collect();
+    match hits.len() {
+        1 => Ok(hits[0].0.clone()),
+        0 => bail!("no file in `{repo}` matches `{choice}`"),
+        _ => bail!("`{choice}` is ambiguous — use a number from the list"),
+    }
+}
+
 /// Download `repo/file` through the server, rendering SSE progress.
-pub async fn pull(client: &Client, repo: &str, file: &str) -> Result<()> {
+async fn download(client: &Client, repo: &str, file: &str) -> Result<()> {
     let mut rx = client.download(repo, file).await?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut last_step: u64 = 0;

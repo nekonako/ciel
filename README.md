@@ -56,12 +56,12 @@ ciel "..." --no-stream       # single JSON response instead of streaming
 ciel test                    # connectivity + loaded model + library size
 ciel models                  # the model currently loaded
 ciel ls                      # GGUF files in the server's models directory
-ciel load <file>             # load a model into the engine at runtime
+ciel load <file>             # load a model — bare name, ls path, or `org/repo file.gguf`
 ciel unload                  # free the loaded model
 
 ciel hub <query>             # search Hugging Face for GGUF models (--page N)
 ciel files <repo>            # list a repository's GGUF files
-ciel pull <repo> <file>      # download a model through the server
+ciel pull <repo> [file]      # download through the server (omit file to pick)
 
 ciel config                  # show the effective configuration and its sources
 ciel config set <key> <val>  # url | model | system | temperature | max_tokens

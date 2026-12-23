@@ -1060,17 +1060,41 @@ pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Byt
             "invalid_request_error",
         );
     }
-    let path = state.models_dir.join(&req.file);
-    if !path.is_file() {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            &format!(
+    // Resolve the request against what is actually on disk: the exact path,
+    // a `models/`-prefixed copy of it, an owner-omitted suffix, or a bare
+    // file name all work, so any path `ciel ls` or `ciel pull` prints loads.
+    let candidates: Vec<String> =
+        collect_local_files(&state.models_dir).into_iter().map(|f| f.path).collect();
+    let rel = match match_rel_path(&candidates, &req.file) {
+        PathMatch::Exact(rel) | PathMatch::Unique(rel) => rel,
+        PathMatch::Ambiguous(mut cands) => {
+            cands.sort();
+            let list: Vec<String> = cands.iter().map(|c| format!("`{c}`")).collect();
+            return error_response(
+                StatusCode::CONFLICT,
+                &format!(
+                    "`{}` matches several files — be more specific: {}",
+                    req.file,
+                    list.join(", ")
+                ),
+                "invalid_request_error",
+            );
+        }
+        PathMatch::NotFound => {
+            let mut msg = format!(
                 "{} is not in the models directory — download it from the Model hub first",
                 req.file
-            ),
-            "invalid_request_error",
-        );
-    }
+            );
+            if !candidates.is_empty() {
+                let mut near: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                near.sort();
+                near.truncate(5);
+                msg.push_str(&format!("\nyou have: {}", near.join(", ")));
+            }
+            return error_response(StatusCode::NOT_FOUND, &msg, "invalid_request_error");
+        }
+    };
+    let path = state.models_dir.join(rel);
     let cfg = ModelConfig {
         path,
         n_ctx: state.n_ctx,
@@ -1149,12 +1173,81 @@ fn walk_gguf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<LocalF
     }
 }
 
+/// Every GGUF file under `models_dir`, with paths relative to it.
+fn collect_local_files(models_dir: &std::path::Path) -> Vec<LocalFileCard> {
+    let mut out: Vec<LocalFileCard> = Vec::new();
+    if models_dir.is_dir() {
+        walk_gguf(models_dir, models_dir, &mut out);
+    }
+    out
+}
+
+/// Outcome of matching a user-typed model path against the files present.
+#[derive(Debug)]
+enum PathMatch {
+    /// The request matched a candidate exactly.
+    Exact(String),
+    /// A partial path or bare file name matched exactly one candidate.
+    Unique(String),
+    /// The input matched several candidates — the user must narrow it down.
+    Ambiguous(Vec<String>),
+    /// Nothing matched.
+    NotFound,
+}
+
+/// Match `requested` (a path the user typed, possibly partial) against
+/// `candidates` (relative paths as reported by `/api/files`). Tolerant, in
+/// order: exact relative path, component-aligned suffix (owner omitted),
+/// then unique bare file name. A leading `models/` is ignored so copy-pasted
+/// hints and absolute-looking listings work too.
+fn match_rel_path(candidates: &[String], requested: &str) -> PathMatch {
+    let mut want = requested.trim().trim_start_matches("./").to_string();
+    while let Some(rest) = want.strip_prefix("models/") {
+        want = rest.to_string();
+    }
+    if want.is_empty() {
+        return PathMatch::NotFound;
+    }
+    if let Some(c) = candidates.iter().find(|c| **c == want) {
+        return PathMatch::Exact(c.clone());
+    }
+    let want_segs: Vec<&str> = want.split('/').collect();
+    // Component-aligned suffix: `repo/file.gguf` matches `org/repo/file.gguf`.
+    let suffixes: Vec<&String> = candidates
+        .iter()
+        .filter(|c| {
+            let c_segs: Vec<&str> = c.split('/').collect();
+            c_segs.len() >= want_segs.len()
+                && c_segs[c_segs.len() - want_segs.len()..] == want_segs[..]
+        })
+        .collect();
+    if suffixes.len() == 1 {
+        return PathMatch::Unique(suffixes[0].clone());
+    }
+    if suffixes.len() > 1 {
+        return PathMatch::Ambiguous(suffixes.into_iter().cloned().collect());
+    }
+    // Bare file name, unique across the whole tree.
+    let name = want_segs[want_segs.len() - 1];
+    let by_name: Vec<&String> = candidates
+        .iter()
+        .filter(|c| {
+            let c_segs: Vec<&str> = c.split('/').collect();
+            c_segs[c_segs.len() - 1] == name
+        })
+        .collect();
+    if by_name.len() == 1 {
+        return PathMatch::Unique(by_name[0].clone());
+    }
+    if by_name.len() > 1 {
+        return PathMatch::Ambiguous(by_name.into_iter().cloned().collect());
+    }
+    PathMatch::NotFound
+}
+
 /// GET /api/files — every GGUF file downloaded into the models directory.
 pub async fn list_files(State(state): State<SharedState>) -> Response {
-    let mut out: Vec<LocalFileCard> = Vec::new();
-    if state.models_dir.is_dir() {
-        walk_gguf(&state.models_dir, &state.models_dir, &mut out);
-    }
+    let mut out = collect_local_files(&state.models_dir);
     out.sort_by_key(|f| std::cmp::Reverse(f.modified));
     Json(serde_json::json!({ "files": out })).into_response()
 }
@@ -1239,7 +1332,18 @@ async fn run_download(
         }
         f.flush().await.map_err(|e| e.to_string())?;
         drop(f);
-        let event = serde_json::json!({ "path": out.display().to_string(), "bytes": downloaded });
+        // Report the path relative to the models directory so it matches
+        // what `/api/files` (and `ciel ls`) prints and `/api/load` expects.
+        let rel = out
+            .strip_prefix(&dir)
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_else(|_| out.display().to_string());
+        let event = serde_json::json!({ "path": rel, "bytes": downloaded });
         let _ = tx.send(format!("event: done\ndata: {event}\n\n")).await;
         Ok(())
     }
@@ -1401,5 +1505,56 @@ mod tests {
         assert!(m1.contains("get_weather"));
         assert!(m1.contains("set_alarm"));
         assert!(m1.contains("Get the weather"));
+    }
+
+    #[test]
+    fn match_rel_path_resolves_forgivingly() {
+        let cands: Vec<String> = vec![
+            "LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf".to_string(),
+            "SmolLM2-135M-Instruct-Q4_K_M.gguf".to_string(),
+        ];
+        // exact
+        assert!(matches!(
+            match_rel_path(&cands, "LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"),
+            PathMatch::Exact(p) if p == cands[0]
+        ));
+        // `models/` prefix from copy-pasted hints is tolerated
+        assert!(matches!(
+            match_rel_path(&cands, "models/LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"),
+            PathMatch::Exact(_)
+        ));
+        // owner segment omitted
+        assert!(matches!(
+            match_rel_path(&cands, "LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"),
+            PathMatch::Unique(p) if p == cands[0]
+        ));
+        // bare file name
+        assert!(matches!(
+            match_rel_path(&cands, "SmolLM2-135M-Instruct-Q4_K_M.gguf"),
+            PathMatch::Exact(_)
+        ));
+        // nothing
+        assert!(matches!(match_rel_path(&cands, "nope.gguf"), PathMatch::NotFound));
+        assert!(matches!(match_rel_path(&cands, ""), PathMatch::NotFound));
+    }
+
+    #[test]
+    fn match_rel_path_reports_ambiguity() {
+        let cands: Vec<String> = vec![
+            "org-a/repo/file.gguf".to_string(),
+            "org-b/repo/file.gguf".to_string(),
+        ];
+        match match_rel_path(&cands, "repo/file.gguf") {
+            PathMatch::Ambiguous(mut c) => {
+                c.sort();
+                assert_eq!(c, cands);
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        // same bare name in two places is ambiguous too
+        assert!(matches!(
+            match_rel_path(&cands, "file.gguf"),
+            PathMatch::Ambiguous(_)
+        ));
     }
 }

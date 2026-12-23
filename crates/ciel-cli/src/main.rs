@@ -86,8 +86,10 @@ enum Cmd {
 
     /// Load a downloaded GGUF file into the engine
     Load {
-        /// Model file (name inside the server's models dir)
-        file: String,
+        /// Model file — anything `ciel ls` shows, a bare file name, or
+        /// separate path segments: `ciel load LiquidAI/repo model.gguf`
+        #[arg(required = true)]
+        file: Vec<String>,
     },
 
     /// Free the loaded model
@@ -110,10 +112,11 @@ enum Cmd {
 
     /// Download a GGUF file through the server
     Pull {
-        /// Repository, e.g. `ggml-org/Qwen2.5-0.5B-Instruct-GGUF`
+        /// Repository (`owner/name`), a full `owner/name/file.gguf` path,
+        /// or a search query
         repo: String,
-        /// File name inside the repository
-        file: String,
+        /// File name inside the repository (omit to pick interactively)
+        file: Option<String>,
     },
 
     /// Show or change CLI settings
@@ -153,6 +156,51 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// Truncate `s` to `max` characters, marking the cut with an ellipsis.
+fn ellipsis(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}\u{2026}")
+}
+
+/// Human-friendly age of a Unix timestamp: "just now", "5m ago", "3d ago",
+/// then `YYYY-MM-DD` once it stops being recent.
+fn rel_time(epoch: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(epoch);
+    let delta = (now - epoch).max(0);
+    if delta < 60 {
+        "just now".to_string()
+    } else if delta < 3_600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3_600)
+    } else if delta < 7 * 86_400 {
+        format!("{}d ago", delta / 86_400)
+    } else {
+        civil_date(epoch)
+    }
+}
+
+/// `YYYY-MM-DD` for a Unix timestamp (Howard Hinnant's civil-from-days).
+fn civil_date(epoch: i64) -> String {
+    let days = epoch.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// True when the first meaningful argument is not a known subcommand, so
@@ -270,43 +318,64 @@ async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let loaded = client.health().await.ok().and_then(|h| h.model);
+            // Column width follows the longest path so rows stay aligned.
+            let wfile = files
+                .iter()
+                .map(|f| f.path.chars().count())
+                .max()
+                .unwrap_or(4)
+                .min(64);
             println!(
-                "  {:<10} {:<48} {}",
+                "  {:<10} {:<wfile$} {}",
                 colors::faint("SIZE"),
                 colors::faint("FILE"),
-                colors::faint("MODIFIED")
+                colors::faint("MODIFIED"),
+                wfile = wfile
             );
             for f in files {
                 let mark = match &loaded {
                     Some(m) if f.path.ends_with(m.as_str()) => colors::primary("→"),
                     _ => " ".to_string(),
                 };
+                // Pad before coloring: padding a colored string would let
+                // the ANSI escapes break the alignment.
+                let size_cell = format!("{:<10}", colors::human_bytes(f.size));
+                let path_cell = format!("{:<wfile$}", ellipsis(&f.path, wfile), wfile = wfile);
                 println!(
-                    "{} {:<10} {:<48} {}",
+                    "{} {} {} {}",
                     mark,
-                    colors::muted(&colors::human_bytes(f.size)),
-                    colors::strong(&f.path),
-                    colors::faint(&format!("{}", f.modified))
+                    colors::muted(&size_cell),
+                    colors::strong(&path_cell),
+                    colors::faint(&rel_time(f.modified))
                 );
             }
             Ok(())
         }
 
-        Cmd::Load { file } => match client.load(&file).await {
-            Ok(v) => {
-                let name = v.get("model").and_then(serde_json::Value::as_str).unwrap_or(&file);
-                let ctx = v.get("n_ctx").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                println!("  {} {} (ctx {})", colors::success("loaded"), colors::strong(name), ctx);
-                Ok(())
-            }
-            Err(e) => {
-                eprintln!("{} {e}", colors::danger("error:"));
-                if e.to_string().contains("404") || e.to_string().to_lowercase().contains("not found") {
-                    eprintln!("hint: run `ciel ls` to see what the server has downloaded");
+        Cmd::Load { file } => {
+            // Accept `ciel load org/repo model.gguf` as well as one full path.
+            let path = file.join("/");
+            match client.load(&path).await {
+                Ok(v) => {
+                    let name = v.get("model").and_then(serde_json::Value::as_str).unwrap_or(&path);
+                    let ctx = v.get("n_ctx").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    println!("  {} {} (ctx {})", colors::success("loaded"), colors::strong(name), ctx);
+                    Ok(())
                 }
-                Err(e)
+                Err(e) => {
+                    // `main` prints the error once; fold the hint into it so
+                    // it is not duplicated.
+                    let msg = e.to_string();
+                    if msg.contains("404") || msg.to_lowercase().contains("not found") {
+                        Err(anyhow::anyhow!(
+                            "{e}\nhint: run `ciel ls` to see what the server has downloaded"
+                        ))
+                    } else {
+                        Err(e)
+                    }
+                }
             }
-        },
+        }
 
         Cmd::Unload => {
             client.unload().await?;
@@ -321,7 +390,7 @@ async fn run(cli: Cli) -> Result<()> {
 
         Cmd::Files { repo } => hub::files(&repo).await,
 
-        Cmd::Pull { repo, file } => hub::pull(&client, &repo, &file).await,
+        Cmd::Pull { repo, file } => hub::pull(&client, &repo, file.as_deref()).await,
 
         Cmd::Config { action } => {
             let mut cfg = Config::load().unwrap_or_default();
@@ -352,5 +421,37 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_time_buckets() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(rel_time(now), "just now");
+        assert_eq!(rel_time(now - 300), "5m ago");
+        assert_eq!(rel_time(now - 2 * 3600), "2h ago");
+        assert_eq!(rel_time(now - 3 * 86_400), "3d ago");
+        // older than a week: falls back to a plain date
+        assert!(rel_time(now - 30 * 86_400).contains('-'));
+    }
+
+    #[test]
+    fn civil_date_known_values() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(1_767_225_600), "2026-01-01");
+        assert_eq!(civil_date(1_797_984_000), "2026-12-23");
+    }
+
+    #[test]
+    fn ellipsis_truncates_long_paths() {
+        assert_eq!(ellipsis("short.gguf", 10), "short.gguf");
+        assert_eq!(ellipsis("0123456789", 5), "0123…");
     }
 }
