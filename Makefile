@@ -1,15 +1,40 @@
 # Ciel — common tasks
 #
-#   make test     unit + integration tests (model-gated tests skip)
-#   make e2e      full test suite against a real GGUF model
-#   make release  build optimized binaries (server + CLI)
-#   make serve    run the server (MODEL=... to override)
-#   make get      download a model from Hugging Face (REPO=... FILE=...)
-#   make cli      build the terminal client (debug)
-#   make run      build the CLI and start an interactive chat
+#   Run `make help` for the full target list with descriptions.
+#
+# Everyday workflow:
+#   make test          unit + integration tests (model-gated tests skip)
+#   make e2e           full test suite against a real GGUF model
+#   make smoke         boot the server, ping it with the CLI, tear down
+#   make verify        test + e2e + headless voice selftest (full automated suite)
+#
+# Voice pipeline:
+#   make voice-models    one-time download of the VAD + ASR models
+#   make voice-selftest  headless pipeline test (TTS -> wav -> VAD -> ASR)
+#   make voice-listen    one-shot mic transcript (LISTEN_SECS=10 to auto-stop)
+#   make voice-run       full daemon (mic + speaker + wake word)
+#
+# Avatar (packages/ciel-avatar):
+#   make avatar-server   param relay on ws://127.0.0.1:8790 (foreground)
+#   make avatar-dev      avatar page via vite (foreground)
+#   make avatar-e2e      headless avatar e2e (spawns its own dev server)
+#   make say SAY="..."   synthesize text; AVATAR=1 to also drive the relay
 #
 
 MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+PORT ?= 8080
+URL ?= http://127.0.0.1:$(PORT)
+VOICE_MODELS ?= models/voice
+ASR_DIR ?= $(VOICE_MODELS)/asr/whisper-tiny-int8
+AVATAR_DIR ?= packages/ciel-avatar
+RELAY_URL ?= ws://127.0.0.1:8790/
+# `make say SAY="text here"` — optional: AVATAR=1 forwards to the relay.
+SAY ?= halo, dunia
+SAY_OUT ?=
+LISTEN_SECS ?= 0
+SHERPA_BASE ?= https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+
+.DEFAULT_GOAL := help
 
 # Speed up llama.cpp rebuilds: llama-cpp-sys compiles all of llama.cpp (and
 # the CUDA backend with nvcc) from build.rs, which is the slow part of any
@@ -23,28 +48,151 @@ export CMAKE_CXX_COMPILER_LAUNCHER ?= ccache
 export CMAKE_CUDA_COMPILER_LAUNCHER ?= ccache
 endif
 
-.PHONY: test check e2e release serve get cli run
+# Rust crates: ccache does NOT support rustc (every rustc call is counted as
+# "called for link" and passed through). sccache is the right tool here; use
+# it when installed. Override: `make RUSTC_WRAPPER=` to disable.
+ifeq ($(shell command -v sccache 2>/dev/null),)
+else
+export RUSTC_WRAPPER ?= sccache
+endif
 
-test:
+# CUDA arch for the llama.cpp backend. Without this, the cmake fallback
+# compiles fatbins for EVERY GPU (sm_75..sm_121), which dominates release
+# build time. The fork's build.rs forwards CMAKE_* env vars to cmake, so
+# pinning the arch here is enough. RTX 5070 Ti = compute 12.0 -> 120a.
+# Override: `make CUDA_ARCH=89` (older GPU), `make CUDA_ARCH=` (llama.cpp
+# default: all arches, e.g. for redistributable binaries).
+CUDA_ARCH ?= 120a
+ifneq ($(CUDA_ARCH),)
+export CMAKE_CUDA_ARCHITECTURES := $(CUDA_ARCH)
+endif
+
+# GPU=0 hides the GPU from every target (CUDA_VISIBLE_DEVICES=), forcing
+# CPU-only inference. Use when the GPU is busy with something else — even
+# n_gpu_layers=0 needs a small CUDA scratch buffer for the compute graph,
+# which fails with "out of memory" on a crowded GPU. Example: make smoke GPU=0
+GPU ?= 1
+ifeq ($(GPU),0)
+export CUDA_VISIBLE_DEVICES :=
+endif
+
+.PHONY: help test check e2e smoke verify release serve get cli run \
+       voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run say \
+       avatar-install avatar-server avatar-dev avatar-e2e
+
+help: ## Show this help
+	@awk 'BEGIN{FS=":.*?## "}; /^[a-zA-Z_-]+:.*?## /{printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST) | sort
+
+test: ## Unit + integration tests (model-gated tests skip)
 	cargo test --workspace
 
-check:
+check: ## cargo check across the workspace (all targets)
 	cargo check --workspace --all-targets
 
-e2e:
+e2e: ## Full test suite against a real GGUF model (MODEL=... to override)
+	@test -f $(MODEL) || { echo "missing model: $(MODEL) — pick MODEL=... or run: make get"; exit 1; }
 	CIEL_TEST_MODEL=$(MODEL) cargo test --workspace -- --test-threads=1
 
-release:
+smoke: release ## Boot the server, roundtrip it through the CLI, tear down (GPU=0 for CPU-only)
+	@test -f $(MODEL) || { echo "missing model: $(MODEL)"; exit 1; }
+	@set -e; \
+	./target/release/ciel-server --model $(MODEL) --port $(PORT) & SERVER=$$!; \
+	trap 'kill $$SERVER 2>/dev/null; wait $$SERVER 2>/dev/null || true' EXIT; \
+	echo "[smoke] waiting for $(URL)/health"; \
+	for i in $$(seq 1 60); do curl -sf $(URL)/health >/dev/null 2>&1 && break; sleep 1; done; \
+	curl -sf $(URL)/health >/dev/null || { echo "[smoke] server never became healthy"; exit 1; }; \
+	./target/release/ciel -u $(URL) test; \
+	./target/release/ciel -u $(URL) chat "Reply with the single word: OK" --no-stream
+
+verify: test e2e voice-selftest ## Full automated suite: unit + e2e + voice selftest
+
+release: ## Build optimized binaries (server + CLI)
 	cargo build --release -p ciel-server -p ciel-cli
 
-serve: release
-	./target/release/ciel-server --model $(MODEL)
+serve: release ## Run the server (PORT=..., MODEL=... to override)
+	./target/release/ciel-server --model $(MODEL) --port $(PORT)
 
-get:
+get: ## Download a model from Hugging Face (REPO=... FILE=...)
 	./target/release/ciel-get $(REPO) $(FILE)
 
-cli:
+cli: ## Build the terminal client (debug)
 	cargo build -p ciel-cli
 
-run: cli
+run: cli ## Build the CLI and start an interactive chat
 	./target/debug/ciel
+
+# ---------- voice (crates/ciel-voice) ----------
+
+voice: ## Build the voice daemon + CLI (debug)
+	cargo build -p ciel-voice
+
+voice-models: ## One-time download of silero VAD + whisper-tiny int8 models
+	@mkdir -p $(VOICE_MODELS)/vad $(ASR_DIR)
+	@if [ ! -f $(VOICE_MODELS)/vad/silero_vad.onnx ]; then \
+	  echo "[voice-models] downloading silero_vad.onnx"; \
+	  curl -L --retry 3 -o $(VOICE_MODELS)/vad/silero_vad.onnx $(SHERPA_BASE)/silero_vad.onnx; \
+	fi
+	@if [ ! -f $(ASR_DIR)/decoder-int8.onnx ]; then \
+	  echo "[voice-models] downloading sherpa-onnx-whisper-tiny (int8)"; \
+	  tmp=$(ASR_DIR).dl-tmp; \
+	  rm -rf "$$tmp"; mkdir -p "$$tmp"; \
+	  curl -L --retry 3 -o "$$tmp/whisper-tiny.tar.bz2" $(SHERPA_BASE)/sherpa-onnx-whisper-tiny.tar.bz2; \
+	  tar -xjf "$$tmp/whisper-tiny.tar.bz2" -C "$$tmp"; \
+	  enc=$$(find "$$tmp" -name '*encoder*int8*.onnx' | head -1); \
+	  dec=$$(find "$$tmp" -name '*decoder*int8*.onnx' | head -1); \
+	  tok=$$(find "$$tmp" -name '*tokens.txt' | head -1); \
+	  { [ -n "$$enc" ] && [ -n "$$dec" ] && [ -n "$$tok" ]; } || { echo "[voice-models] unexpected tarball layout"; rm -rf "$$tmp"; exit 1; }; \
+	  cp "$$enc" $(ASR_DIR)/encoder-int8.onnx; \
+	  cp "$$dec" $(ASR_DIR)/decoder-int8.onnx; \
+	  cp "$$tok" $(ASR_DIR)/tokens.txt; \
+	  rm -rf "$$tmp"; \
+	fi
+	@echo "[voice-models] done: vad + asr under $(VOICE_MODELS)/ (tts/default must exist separately)"
+
+voice-selftest: voice ## Headless pipeline test: TTS -> wav -> VAD -> ASR (no mic)
+	@for f in $(VOICE_MODELS)/vad/silero_vad.onnx $(ASR_DIR)/encoder-int8.onnx $(ASR_DIR)/tokens.txt $(VOICE_MODELS)/tts/default/tokens.txt; do \
+	  [ -f $$f ] || { echo "missing $$f — run: make voice-models (and check tts/default)"; exit 1; }; \
+	done; \
+	ls $(VOICE_MODELS)/tts/default/*.onnx >/dev/null 2>&1 || { echo "no .onnx model in $(VOICE_MODELS)/tts/default"; exit 1; }
+	./target/debug/ciel-voice selftest --models-dir $(VOICE_MODELS)
+
+voice-selftest-llm: voice ## Selftest plus the full loop: LLM answer -> TTS (MODEL=...)
+	@test -f $(MODEL) || { echo "missing model: $(MODEL)"; exit 1; }
+	./target/debug/ciel-voice selftest --models-dir $(VOICE_MODELS) --model $(MODEL)
+
+voice-status: voice ## Query a running voice daemon over its WebSocket
+	./target/debug/ciel-voice status
+
+voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop, 0 = until Ctrl-C)
+	./target/debug/ciel-voice listen --models-dir $(VOICE_MODELS) --duration $(LISTEN_SECS)
+
+voice-run: voice ## Full voice daemon: mic + speaker + wake word (VOICE_EXTRA="--avatar" etc.)
+	./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) --model $(MODEL) $(VOICE_EXTRA)
+
+say: voice ## Synthesize text: make say SAY="halo dunia" [SAY_OUT=x.wav] [AVATAR=1]
+	./target/debug/ciel-voice say "$(SAY)" --models-dir $(VOICE_MODELS) \
+	  $(if $(SAY_OUT),--out $(SAY_OUT),) \
+	  $(if $(AVATAR),--avatar $(RELAY_URL),)
+
+# ---------- avatar (packages/ciel-avatar) ----------
+
+avatar-install: ## Install npm dependencies for the avatar package
+	@test -d $(AVATAR_DIR)/node_modules || (cd $(AVATAR_DIR) && npm install)
+
+avatar-server: ## Avatar param relay, foreground (ws://127.0.0.1:8790)
+	$(MAKE) avatar-install
+	cd $(AVATAR_DIR) && npm run server
+
+avatar-dev: ## Avatar page via vite, foreground
+	$(MAKE) avatar-install
+	cd $(AVATAR_DIR) && npm run dev
+
+avatar-e2e: ## Headless avatar e2e (spawns its own vite + relay, screenshots)
+	$(MAKE) avatar-install
+	@set -e; \
+	cd $(AVATAR_DIR); \
+	npm run dev >/tmp/ciel-avatar-dev.log 2>&1 & DEV=$$!; \
+	trap 'kill $$DEV 2>/dev/null; wait $$DEV 2>/dev/null || true' EXIT; \
+	for i in $$(seq 1 30); do curl -sf http://127.0.0.1:5173/ >/dev/null 2>&1 && break; sleep 1; done; \
+	curl -sf http://127.0.0.1:5173/ >/dev/null || { echo "[avatar-e2e] vite never came up on :5173"; exit 1; }; \
+	npm run test:e2e
