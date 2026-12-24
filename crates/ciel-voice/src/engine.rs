@@ -174,6 +174,9 @@ fn pipeline_main(
         }
     };
     let queue = PlaybackQueue::new();
+    // The main loop reads the same queue to know when TTS audio is still on
+    // its way to the speakers (echo gate — see below).
+    let queue_main = Arc::clone(&queue);
     let speaker = match Speaker::start(
         cfg.speaker_device.as_deref(),
         tts.sample_rate() as u32,
@@ -275,6 +278,13 @@ fn pipeline_main(
     };
     emit(&events, VoiceEvent::State { phase: state.phase });
     let mut vad_window: Vec<f32> = Vec::new();
+    // Echo gate: while TTS audio is queued (or within this tail after it
+    // empties, covering the speaker buffer and room echo), mic frames are
+    // dropped instead of fed to the VAD. Without this the assistant transcribes
+    // its own voice ("I will assist you today." -> answer -> loop) and picks
+    // up the tail of every answer as a new command.
+    let echo_tail = Duration::from_millis(400);
+    let mut echo_gate_until = Instant::now();
 
     'main: loop {
         // 1) drain commands
@@ -314,6 +324,19 @@ fn pipeline_main(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Phase::Idle | Phase::Active => {
+                // 0) echo gate — discard everything while the assistant is
+                // (still) talking, and reset the VAD so a half-heard echo
+                // segment can never survive into the next utterance.
+                if !queue_main.is_empty() {
+                    echo_gate_until = Instant::now() + echo_tail;
+                }
+                if Instant::now() < echo_gate_until {
+                    while mic_rx.try_recv().is_ok() {}
+                    vad_window.clear();
+                    vad.clear();
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 if state.phase == Phase::Active
                     && state
                         .active_deadline

@@ -31,8 +31,10 @@ MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 PORT ?= 8080
 URL ?= http://127.0.0.1:$(PORT)
 VOICE_MODELS ?= models/voice
-# ASR model size: tiny | base | small | medium (int8). Bigger = better wake-word
-# accuracy; e.g. `make voice-models ASR_SIZE=small && make voice-run ASR_SIZE=small`.
+# ASR model size: tiny | base | small | medium | large-v3 | turbo (int8).
+# Bigger = better wake-word accuracy; `turbo` (whisper large-v3-turbo) is the
+# best quality/speed trade-off. e.g. `make voice-models ASR_SIZE=turbo &&
+# make voice-run ASR_SIZE=turbo`.
 # "auto" (default) does not pin a size: the binary scans models/voice/asr and
 # picks the best installed model (voice-models still needs an explicit size).
 ASR_SIZE ?= auto
@@ -218,8 +220,8 @@ run: cli ## Build the CLI and start an interactive chat
 voice: ## Build the voice daemon + CLI (debug)
 	cargo build -p ciel-voice
 
-voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium): VAD + whisper int8 + vits-ljs TTS
-	@if [ "$(ASR_SIZE)" = "auto" ]; then echo "voice-models: pick a size, e.g. make voice-models ASR_SIZE=small (tiny|base|small|medium)"; exit 1; fi
+voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium|large-v3|turbo): VAD + whisper int8 + vits-ljs TTS
+	@if [ "$(ASR_SIZE)" = "auto" ]; then echo "voice-models: pick a size, e.g. make voice-models ASR_SIZE=turbo (tiny|base|small|medium|large-v3|turbo)"; exit 1; fi
 	@mkdir -p $(VOICE_MODELS)/vad $(ASR_DIR)
 	@if [ ! -f $(VOICE_MODELS)/vad/silero_vad.onnx ]; then \
 	  echo "[voice-models] downloading silero_vad.onnx"; \

@@ -34,7 +34,9 @@ fn resolve_asr_dir(base: &Path) -> PathBuf {
                 .collect()
         })
         .unwrap_or_default();
-    // int8 first, then alphabetical (largest available model wins ties).
+    // int8 first, then alphabetical — and the model names sort from biggest to
+    // smallest in practice (whisper-large-* < whisper-medium < whisper-small <
+    // whisper-tiny), so the largest installed model wins.
     candidates.sort_by_key(|p| (!p.to_string_lossy().contains("int8"), p.clone()));
     candidates
         .first()
