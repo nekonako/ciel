@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/ciel-core", "crates/ciel-server", "crates/ciel-voice", "crates/ciel-cli"]
+members = [
+    "crates/ciel-core",
+    "crates/ciel-server",
+    "crates/ciel-voice",
+    "crates/ciel-cli",
+    "crates/ciel-spec-spike",
+]
 
 [workspace.package]
 version = "0.1.0"
