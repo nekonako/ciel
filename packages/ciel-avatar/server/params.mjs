@@ -1,6 +1,8 @@
 // Param relay: pages (avatar) connect and receive; controllers (ciel bridge,
-// test scripts) connect and push {params?, expression?}; every push is
-// broadcast to all pages. Last push is replayed to newly connected pages.
+// test scripts) connect and push {params?, expression?} state; any client can
+// also publish {"event": {...}} transcript entries (voice daemon, CLI, page).
+// Every push is broadcast to all pages. The last state push and the recent
+// event ring are replayed to newly connected pages.
 import { WebSocketServer } from "ws";
 
 const PORT = Number(process.env.PORT ?? 8790);
@@ -8,7 +10,20 @@ const wss = new WebSocketServer({ port: PORT });
 
 /** @type {Set<import("ws").WebSocket>} */
 const pages = new Set();
+// Last controller *state* push (params/expression/activity/tts), replayed to
+// pages that connect later so a late-joining page renders the current state.
 let lastState = null;
+
+// Transcript ring: recent {"event": {...}} messages from every channel,
+// replayed to pages that connect later so the chat panel shows the recent
+// conversation instead of an empty log.
+const recentEvents = [];
+const MAX_EVENTS = 100;
+
+function pushEvent(ev) {
+  recentEvents.push(ev);
+  if (recentEvents.length > MAX_EVENTS) recentEvents.shift();
+}
 
 wss.on("connection", (ws, req) => {
   const role = req.url?.includes("role=page") ? "page" : "controller";
@@ -20,7 +35,11 @@ wss.on("connection", (ws, req) => {
     } catch {
       return; // ignore malformed
     }
-    if (role === "controller") {
+    if (msg && typeof msg === "object" && msg.event) {
+      // Transcript event: record for late joiners and forward to pages; keep
+      // it out of the state replay (an event is not avatar state).
+      pushEvent(msg.event);
+    } else if (role === "controller") {
       lastState = msg;
       const preview = JSON.stringify(msg, (k, v) =>
         typeof v === "string" && v.length > 48 ? `${v.slice(0, 48)}…(${v.length} bytes)` : v,
@@ -37,6 +56,10 @@ wss.on("connection", (ws, req) => {
   });
   if (role === "page") {
     pages.add(ws);
+    // Replay the recent transcript first, then the current avatar state.
+    for (const ev of recentEvents) {
+      ws.send(JSON.stringify({ event: ev }));
+    }
     if (lastState) ws.send(JSON.stringify(lastState));
   }
 });

@@ -192,14 +192,19 @@ async function boot(): Promise<void> {
   }
 
   let last = performance.now();
+  // True while a typed chat reply is streaming (drives the mouth pulse below).
+  let typedSpeaking = false;
   function loop(now: number): void {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
     const mouth = lip.mouth();
     if (mode === "plexus") {
       // Plexus: the mouth envelope swells the lower speaking band; face
-      // tracking does not apply to the constellation.
-      plexus.setMouth(mouth ?? 0);
+      // tracking does not apply to the constellation. Typed replies have no
+      // TTS envelope, so while one streams we oscillate a small mouth pulse
+      // to keep the face reading as speaking.
+      const typed = typedSpeaking ? 0.2 + 0.2 * Math.sin(now / 90) : 0;
+      plexus.setMouth(Math.max(mouth ?? 0, typed));
       plexus.tick(dt);
       plexus.render();
     } else if (player) {
@@ -235,6 +240,7 @@ async function boot(): Promise<void> {
           expression?: string;
           activity?: string;
           tts?: { data: string };
+          event?: RelayEvent;
         };
         if (msg.activity) {
           plexus.setActivity(msg.activity as ActivityName);
@@ -248,8 +254,148 @@ async function boot(): Promise<void> {
         if (msg.tts && typeof msg.tts.data === "string") {
           void lip.playWav(msg.tts.data);
         }
+        if (msg.event) {
+          handleRelayEvent(msg.event);
+        }
       } catch { /* ignore malformed */ }
     });
+  }
+
+  // ---- chat panel ---------------------------------------------------------
+  // Typed conversation with the shared "ciel" session on the server, plus a
+  // transcript log fed by relay events from every channel (voice, CLI, page).
+  interface RelayEvent {
+    channel?: string;
+    role?: string;
+    text?: string;
+    activity?: string;
+  }
+
+  const chatLog = document.getElementById("chat-log") as HTMLDivElement;
+  const chatForm = document.getElementById("chat-form") as HTMLFormElement;
+  const chatInput = document.getElementById("chat-input") as HTMLInputElement;
+  const chatStatus = document.getElementById("chat-status") as HTMLDivElement;
+  const serverInput = document.getElementById("chat-server") as HTMLInputElement;
+
+  const qs = new URLSearchParams(location.search);
+  const SERVER_KEY = "ciel-server-url";
+  const serverBase = (): string =>
+    (serverInput.value.trim() || "http://127.0.0.1:8080").replace(/\/+$/, "");
+  serverInput.value =
+    qs.get("server") ?? localStorage.getItem(SERVER_KEY) ?? "http://127.0.0.1:8080";
+  serverInput.addEventListener("change", () => {
+    localStorage.setItem(SERVER_KEY, serverBase());
+  });
+  const sessionId = qs.get("session") ?? "ciel";
+
+  /** Append one transcript line; returns the text node for streaming updates. */
+  function chatLine(channel: string, role: "user" | "assistant", text = ""): HTMLSpanElement {
+    const line = document.createElement("div");
+    line.className = `chat-line chat-${role}`;
+    const badge = document.createElement("span");
+    badge.className = "chat-chan";
+    badge.textContent = channel;
+    const body = document.createElement("span");
+    body.className = "chat-text";
+    body.textContent = text;
+    line.append(badge, body);
+    chatLog.appendChild(line);
+    chatLog.scrollTop = chatLog.scrollHeight;
+    return body;
+  }
+
+  /** Relay event: text -> log line; bare activity cue -> status + face. */
+  function handleRelayEvent(ev: RelayEvent): void {
+    const channel = ev.channel ?? "?";
+    if (typeof ev.text === "string" && ev.text.length > 0) {
+      chatLine(channel, ev.role === "assistant" ? "assistant" : "user", ev.text);
+      return;
+    }
+    if (typeof ev.activity === "string") {
+      if (ev.activity === "idle") {
+        // Not an ActivityName preset: settle back to neutral and clear the cue.
+        if (plexus.currentActivity === "speaking") plexus.setActivity("neutral");
+        chatStatus.textContent = "";
+      } else {
+        plexus.setActivity(ev.activity as ActivityName);
+        chatStatus.textContent = `${channel}: ${ev.activity}`;
+      }
+    }
+  }
+
+  /** Mouth/activity while a typed reply streams (no TTS envelope to follow). */
+  function setTypedSpeaking(on: boolean): void {
+    typedSpeaking = on;
+    if (on) {
+      plexus.setActivity("speaking");
+      chatStatus.textContent = "page: thinking";
+    } else {
+      if (plexus.currentActivity === "speaking") plexus.setActivity("neutral");
+      chatStatus.textContent = "";
+    }
+  }
+
+  chatForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = chatInput.value.trim();
+    if (!text) return;
+    chatInput.value = "";
+    void sendChat(text);
+  });
+
+  /** One typed turn: POST to the shared server session, stream the reply in. */
+  async function sendChat(text: string): Promise<void> {
+    chatLine("page", "user", text);
+    const body = chatLine("page", "assistant");
+    setTypedSpeaking(true);
+    try {
+      const res = await fetch(`${serverBase()}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          messages: [{ role: "user", content: text }],
+          session: sessionId,
+          stream: true,
+        }),
+      });
+      if (!res.ok || !res.body) throw new Error(`server returned ${res.status}`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let acc = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep: number;
+        while ((sep = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          for (const raw of block.split("\n")) {
+            if (!raw.trim().startsWith("data:")) continue;
+            const data = raw.trim().slice(5).trim();
+            if (!data || data === "[DONE]") continue;
+            try {
+              const j = JSON.parse(data) as {
+                choices?: { delta?: { content?: string } }[];
+              };
+              const d = j.choices?.[0]?.delta?.content;
+              if (d) {
+                acc += d;
+                body.textContent = acc;
+                chatLog.scrollTop = chatLog.scrollHeight;
+              }
+            } catch { /* skip malformed frame */ }
+          }
+        }
+      }
+      if (!acc) body.textContent = "(empty reply)";
+    } catch (err) {
+      body.textContent = `error: ${err instanceof Error ? err.message : String(err)}`;
+      body.parentElement?.classList.add("chat-error");
+    } finally {
+      setTypedSpeaking(false);
+    }
   }
 }
 

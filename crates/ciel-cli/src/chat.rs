@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::{
     client::{Client, ServerEvent},
     colors::{self, paint},
+    relay,
 };
 
 /// Per-invocation chat settings, resolved from flags + config + defaults.
@@ -73,7 +74,14 @@ pub async fn one_shot(
             );
         }
     }
-    stream_reply(client, opts, &messages).await
+    // Mirror the turn to the avatar relay so the face shows typed chats too
+    // (best-effort; CIEL_RELAY=off disables).
+    relay::emit_turn("user", prompt).await;
+    let reply = stream_reply(client, opts, &messages).await?;
+    if !reply.trim().is_empty() {
+        relay::emit_turn("assistant", &reply).await;
+    }
+    Ok(reply)
 }
 
 /// Build the messages array for a fresh conversation.
@@ -266,6 +274,7 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         }
 
         let _ = rl.add_history_entry(&line);
+        relay::emit_turn("user", &line).await;
         messages.push(json!({ "role": "user", "content": line }));
         turn_count += 1;
 
@@ -280,6 +289,7 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         match stream_reply(client, opts, to_send).await {
             Ok(reply) => {
                 if !reply.trim().is_empty() {
+                    relay::emit_turn("assistant", &reply).await;
                     messages.push(json!({ "role": "assistant", "content": reply }));
                 }
             }

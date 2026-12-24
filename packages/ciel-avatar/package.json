@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test:e2e": "node scripts/e2e.mjs",
+    "test:chat": "node scripts/chat-e2e.mjs",
     "server": "node server/params.mjs"
   },
   "devDependencies": {

@@ -15,6 +15,7 @@ mod client;
 mod colors;
 mod config;
 mod hub;
+mod relay;
 
 use chat::ChatOptions;
 use client::Client;
