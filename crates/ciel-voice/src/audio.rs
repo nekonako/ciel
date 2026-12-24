@@ -319,7 +319,20 @@ struct PlayState {
 
 /// Pull queued TTS samples, resample them to the device rate, and fill `out`
 /// (zero-padded when the queue runs dry).
-fn fill_output(state: &Arc<Mutex<PlayState>>, queue: &PlaybackQueue, out: &mut [f32]) {
+///
+/// `channels` is the output stream's channel count: the TTS/queue side is
+/// always mono, so on a stereo (or wider) device each sample must be written
+/// to every channel slot of its frame. Writing consecutive mono samples into
+/// interleaved slots instead makes the device read two samples as one frame:
+/// audio plays `channels`x too fast with pitch shifted up (the "squeaky,
+/// rushed voice" bug on stereo Macs, while the browser avatar — which gets
+/// an explicit rate in the WAV header — stayed clear).
+fn fill_output(
+    state: &Arc<Mutex<PlayState>>,
+    queue: &PlaybackQueue,
+    channels: usize,
+    out: &mut [f32],
+) {
     let Ok(mut st) = state.lock() else {
         out.fill(0.0);
         return;
@@ -331,8 +344,20 @@ fn fill_output(state: &Arc<Mutex<PlayState>>, queue: &PlaybackQueue, out: &mut [
     let mut resampled = Vec::new();
     st.resampler.push(&src, &mut resampled);
     st.pending.extend(resampled);
-    for slot in out.iter_mut() {
-        *slot = st.pending.pop_front().unwrap_or(0.0);
+    if channels <= 1 {
+        for slot in out.iter_mut() {
+            *slot = st.pending.pop_front().unwrap_or(0.0);
+        }
+    } else {
+        // Interleaved multi-channel: repeat each mono sample across its frame.
+        let mut i = 0;
+        while i < out.len() {
+            let s = st.pending.pop_front().unwrap_or(0.0);
+            for slot in out[i..].iter_mut().take(channels) {
+                *slot = s;
+            }
+            i += channels;
+        }
     }
 }
 
@@ -375,6 +400,7 @@ impl Speaker {
             pending: VecDeque::new(),
         }));
         let err_fn = |err| tracing::error!(%err, "speaker stream error");
+        let channels = cfg.channels as usize;
         let stream = match default_cfg.sample_format() {
             cpal::SampleFormat::F32 => {
                 let st = Arc::clone(&state);
@@ -382,7 +408,7 @@ impl Speaker {
                 device.build_output_stream(
                     &cfg,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        fill_output(&st, &q, data);
+                        fill_output(&st, &q, channels, data);
                     },
                     err_fn,
                     None,
@@ -399,7 +425,7 @@ impl Speaker {
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                         tmp.clear();
                         tmp.resize(data.len(), 0.0);
-                        fill_output(&st, &q, &mut tmp);
+                        fill_output(&st, &q, channels, &mut tmp);
                         for (slot, s) in data.iter_mut().zip(tmp.iter()) {
                             *slot = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                         }
@@ -424,6 +450,37 @@ impl Speaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mono queue + stereo device: every frame must repeat the mono sample,
+    /// so N mono samples span N frames (2N slots) — not N slots read as N/2
+    /// frames (the 2x-speed chipmunk bug).
+    #[test]
+    fn fill_output_stereo_duplicates_mono_frames() {
+        let queue = PlaybackQueue::new();
+        let state = Arc::new(Mutex::new(PlayState {
+            resampler: Resampler::new(16000, 16000),
+            pending: VecDeque::new(),
+        }));
+        queue.push(&[1.0, -1.0, 0.5, -0.5]);
+        let mut out = [0.0f32; 8];
+        fill_output(&state, &queue, 2, &mut out);
+        // The resampler holds the newest sample until its successor arrives,
+        // so only 3 frames come out of this call; the rest zero-pads.
+        assert_eq!(out, [1.0, 1.0, -1.0, -1.0, 0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn fill_output_mono_is_unchanged() {
+        let queue = PlaybackQueue::new();
+        let state = Arc::new(Mutex::new(PlayState {
+            resampler: Resampler::new(16000, 16000),
+            pending: VecDeque::new(),
+        }));
+        queue.push(&[1.0, -1.0, 0.5, -0.5]);
+        let mut out = [0.0f32; 4];
+        fill_output(&state, &queue, 1, &mut out);
+        assert_eq!(out, [1.0, -1.0, 0.5, 0.0]);
+    }
 
     #[test]
     fn resample_44100_to_16000_length() {
