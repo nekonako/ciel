@@ -318,7 +318,9 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
         }
         println!("[ciel-voice] bridge: injected {}", path.display());
     } else {
-        Mic::start(device.as_deref(), 16000, tx, mic_gain)?;
+        // Keep the Mic alive: it owns the cpal stream. Dropping it here
+        // would stop capture immediately and silently kill the uplink.
+        let _mic = Mic::start(device.as_deref(), 16000, tx, mic_gain)?;
         println!("[ciel-voice] bridge: streaming mic to server");
     }
 
