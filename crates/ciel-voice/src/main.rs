@@ -21,6 +21,7 @@ use ciel_voice::audio::{Mic, PlaybackQueue, Resampler, Speaker};
 use ciel_voice::config::{ModelPaths, VoiceConfig};
 use ciel_voice::engine::VoiceEngine;
 use ciel_voice::events::Command;
+use ciel_voice::file_config::{self, VoiceSection};
 use ciel_voice::server::ServerBrain;
 use ciel_voice::stt::Asr;
 use ciel_voice::text;
@@ -33,6 +34,11 @@ use ciel_voice::tts::Tts;
     about = "Local voice pipeline: mic -> VAD -> wake word -> STT -> LLM -> TTS -> speaker"
 )]
 struct Cli {
+    /// Config file (default: ./ciel.toml, then ~/.config/ciel/config.toml).
+    /// Every setting below can live there instead of on the command line.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -61,17 +67,19 @@ enum Cmd {
 #[derive(clap::Args)]
 struct RunArgs {
     /// Directory containing vad/, asr/, tts/ model folders.
-    #[arg(long, default_value = "models/voice")]
-    models_dir: PathBuf,
+    /// Default: voice.models_dir in ciel.toml, else "models/voice".
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
     /// URL of the running ciel-server that provides the LLM brain
     /// (e.g. http://127.0.0.1:8080). Without it the daemon runs in
     /// transcripts-only mode.
     #[arg(long)]
     server_url: Option<String>,
     /// Conversation session id shared with the CLI and the avatar page.
-    #[arg(long, default_value = "ciel")]
-    session: String,
-    /// WebSocket control port.
+    /// Default: voice.session in ciel.toml, else "ciel".
+    #[arg(long)]
+    session: Option<String>,
+    /// WebSocket control port (default 8765).
     #[arg(long, default_value_t = 8765)]
     ws_port: u16,
     /// Microphone device name substring (default: system default).
@@ -103,12 +111,12 @@ struct RunArgs {
     /// hallucinations (Spanish/Cyrillic transcripts for English speech).
     #[arg(long, value_name = "LANG")]
     language: Option<String>,
-    /// Digital mic pre-amplification (1.0 = unchanged). If transcripts are
-    /// noise tags ("[Buzzing", "[Music") or nonsense, the input level is
-    /// likely too low — try 4-10. Check `heard utterance` rms_db in the log:
-    /// speech should sit above ~-40 dB.
-    #[arg(long, default_value_t = 1.0, value_name = "X")]
-    mic_gain: f32,
+    /// Digital mic pre-amplification (default: voice.mic_gain in ciel.toml,
+    /// else 1.0). If transcripts are noise tags ("[Buzzing", "[Music") or
+    /// nonsense, the input level is likely too low — try 4-10. Check
+    /// `heard utterance` rms_db in the log: speech should sit above ~-40 dB.
+    #[arg(long, value_name = "X")]
+    mic_gain: Option<f32>,
     /// Minimum KWS wake-word score (0-1). The streaming keyword-spotting
     /// model is far more reliable than scanning whisper transcripts, but on
     /// noisy mics a higher threshold (0.15-0.25) reduces false wake-ups;
@@ -121,8 +129,8 @@ struct RunArgs {
 struct SayArgs {
     /// Text to synthesize.
     text: String,
-    #[arg(long, default_value = "models/voice")]
-    models_dir: PathBuf,
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
     /// Write a wav file instead of playing.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -144,8 +152,8 @@ struct SayArgs {
 
 #[derive(clap::Args)]
 struct ListenArgs {
-    #[arg(long, default_value = "models/voice")]
-    models_dir: PathBuf,
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
     #[arg(long)]
     device: Option<String>,
     /// Stop after N seconds (0 = until Ctrl-C).
@@ -158,8 +166,8 @@ struct ListenArgs {
     #[arg(long, value_name = "LANG")]
     language: Option<String>,
     /// Digital mic pre-amplification (see `run --mic-gain`).
-    #[arg(long, default_value_t = 1.0, value_name = "X")]
-    mic_gain: f32,
+    #[arg(long, value_name = "X")]
+    mic_gain: Option<f32>,
     /// Minimum KWS wake-word score (see `run --kws-threshold`).
     #[arg(long, value_name = "F")]
     kws_threshold: Option<f32>,
@@ -167,21 +175,22 @@ struct ListenArgs {
 
 #[derive(clap::Args)]
 struct DoctorArgs {
-    #[arg(long, default_value = "models/voice")]
-    models_dir: PathBuf,
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
     /// ciel-server to check (health + one real chat round-trip). Omit to
     /// check only the local voice side.
     #[arg(long)]
     server_url: Option<String>,
-    /// Session id for the round-trip question.
-    #[arg(long, default_value = "ciel")]
-    session: String,
+    /// Session id for the round-trip question (default: voice.session in
+    /// ciel.toml, else "ciel").
+    #[arg(long)]
+    session: Option<String>,
 }
 
 #[derive(clap::Args)]
 struct SelftestArgs {
-    #[arg(long, default_value = "models/voice")]
-    models_dir: PathBuf,
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
     /// Wake word(s) to test, repeatable (same as `run --wake-word`).
     #[arg(long = "wake-word", value_name = "WORD")]
     wake_word: Vec<String>,
@@ -200,8 +209,9 @@ struct SelftestArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "http://127.0.0.1:8080")]
     server: Option<String>,
     /// Session id for the LLM loop (same session as voice/CLI/page).
-    #[arg(long, default_value = "ciel")]
-    session: String,
+    /// Default: voice.session in ciel.toml, else "ciel".
+    #[arg(long)]
+    session: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -212,27 +222,25 @@ struct StatusArgs {
 
 #[derive(clap::Args)]
 struct BridgeArgs {
-    /// Base URL of ciel-server (e.g. http://127.0.0.1:8080); /voice is derived
-    #[arg(long, default_value = "http://127.0.0.1:8080")]
-    server_url: String,
+    /// Base URL of ciel-server (e.g. http://127.0.0.1:8080); /voice is derived.
+    /// Default: voice.server_url in ciel.toml, else http://127.0.0.1:8080.
+    #[arg(long)]
+    server_url: Option<String>,
     /// Direct WebSocket URL of the /voice endpoint (overrides --server-url)
     #[arg(long)]
     ws_url: Option<String>,
-    /// Directory containing the tts/ model folder — the only model the bridge
-    /// needs locally (ears = server, mouth = local TTS)
-    #[arg(long, default_value = "models/voice")]
-    models_dir: PathBuf,
     /// Microphone device name substring (default: system default)
     #[arg(long)]
     device: Option<String>,
     /// Speaker device name substring (default: system default)
     #[arg(long)]
     speaker_device: Option<String>,
-    /// Digital mic pre-amplification (1.0 = unchanged)
-    #[arg(long, default_value_t = 1.0, value_name = "X")]
-    mic_gain: f32,
-    /// Do not play TTS locally (log replies only)
-    #[arg(long, default_value_t = false)]
+    /// Digital mic pre-amplification (default: voice.mic_gain in ciel.toml,
+    /// else 1.0)
+    #[arg(long, value_name = "X")]
+    mic_gain: Option<f32>,
+    /// Do not play locally (log replies only)
+    #[arg(long)]
     no_speaker: bool,
     /// Stream this wav file instead of the microphone (headless testing)
     #[arg(long, value_name = "WAV")]
@@ -241,77 +249,41 @@ struct BridgeArgs {
     /// relay. Bare flag defaults to ws://127.0.0.1:8790/.
     #[arg(long, num_args = 0..=1, default_missing_value = "ws://127.0.0.1:8790/")]
     avatar: Option<String>,
-    /// TTS voice id
-    #[arg(long, default_value_t = 0)]
-    sid: i32,
-    /// TTS speed
-    #[arg(long, default_value_t = 1.05)]
-    speed: f32,
 }
 
 // ---------- bridge ----------
 
-/// Thin daemon: the microphone streams raw 16 kHz PCM to the server's /voice
-/// endpoint, the server returns text (transcripts + LLM answers), and the
-/// local TTS model speaks them. Wake word, VAD and whisper all run server-side
-/// — this process needs no ASR model at all.
-async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
-    let cfg = base_config(&args.models_dir);
-    let tts = tokio::task::spawn_blocking(move || Tts::new(&cfg.models.tts_dir, 2))
-        .await
-        .map_err(|e| anyhow::anyhow!("tts task failed: {e}"))??;
+/// Dumb pipe: the microphone streams raw 16 kHz PCM to the server's /voice
+/// endpoint; the server runs everything (VAD, wake word, whisper, LLM, TTS)
+/// and streams synthesized speech back as binary frames. This process needs
+/// NO models at all — it only owns the microphone and the speaker.
+///
+/// Every setting resolves CLI flag -> ciel.toml [voice] -> built-in default,
+/// so `ciel-voice bridge` with no arguments at all just works.
+async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()> {
+    let server_url = args
+        .server_url
+        .take()
+        .or_else(|| file.server_url.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+    let ws_url = args.ws_url.take().or_else(|| file.ws_url.clone());
+    let device = args.device.take().or_else(|| file.device.clone());
+    let speaker_device = args.speaker_device.take().or_else(|| file.speaker_device.clone());
+    let mic_gain = args.mic_gain.or(file.mic_gain).unwrap_or(1.0);
+    let no_speaker = args.no_speaker || file.no_speaker.unwrap_or(false);
+    let avatar = args.avatar.take().or_else(|| file.avatar_url());
+    let inject = args.inject.take();
 
     let queue = PlaybackQueue::new();
-    if args.no_speaker {
-        println!("[ciel-voice] bridge: no local speaker (--no-speaker)");
-    } else {
-        Speaker::start(
-            args.speaker_device.as_deref(),
-            tts.sample_rate() as u32,
-            queue.clone(),
-        )?;
+    if no_speaker {
+        println!("[ciel-voice] bridge: no local speaker");
     }
-
-    // TTS worker: owns the engine, speaks replies sentence by sentence and
-    // mirrors the audio to the avatar relay (lip-sync) when one is attached.
-    let (say_tx, say_rx) = std::sync::mpsc::channel::<(String, Option<String>)>();
-    let queue_say = queue.clone();
-    let avatar_bridge = args
-        .avatar
+    let avatar_bridge = avatar
         .as_ref()
-        .map(|url| ciel_voice::avatar::spawn(url.clone(), !args.no_speaker));
-    let avatar_tx = avatar_bridge.as_ref().map(|b| b.sender());
-    let sid = args.sid;
-    let speed = args.speed;
-    let tts_worker = std::thread::Builder::new()
-        .name("ciel-voice-tts".into())
-        .spawn(move || {
-            for (spoken, expression) in say_rx {
-                for sentence in text::split_sentences(&spoken, 200) {
-                    match tts.synthesize(&sentence, sid, speed) {
-                        Ok((samples, rate)) => {
-                            eprintln!("[ciel-voice] speaking ({rate} Hz, {} samples): {sentence}", samples.len());
-                            if let Some(tx) = &avatar_tx {
-                                let _ = tx.send(ciel_voice::avatar::Outbox::Speech(
-                                    ciel_voice::avatar::AvatarJob {
-                                        samples: samples.clone(),
-                                        rate,
-                                        expression: expression.clone(),
-                                        activity: Some("speaking".into()),
-                                    },
-                                ));
-                            }
-                            queue_say.push(&samples);
-                        }
-                        Err(e) => eprintln!("[ciel-voice] tts failed: {e}"),
-                    }
-                }
-            }
-        })
-        .expect("spawn tts worker");
+        .map(|url| ciel_voice::avatar::spawn(url.clone(), !no_speaker));
 
-    let ws_url = args.ws_url.clone().unwrap_or_else(|| {
-        let base = args.server_url.trim_end_matches('/');
+    let ws_url = ws_url.unwrap_or_else(|| {
+        let base = server_url.trim_end_matches('/');
         let base = if let Some(rest) = base.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = base.strip_prefix("http://") {
@@ -329,7 +301,7 @@ async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
 
     // Upstream: mic (or injected wav) -> f32 PCM -> little-endian binary frames.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    if let Some(path) = &args.inject {
+    if let Some(path) = &inject {
         let wave = sherpa_onnx::Wave::read(&path.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("failed to read wav {}", path.display()))?;
         let mut mono = wave.samples().to_vec();
@@ -346,7 +318,7 @@ async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
         }
         println!("[ciel-voice] bridge: injected {}", path.display());
     } else {
-        Mic::start(args.device.as_deref(), 16000, tx, args.mic_gain)?;
+        Mic::start(device.as_deref(), 16000, tx, mic_gain)?;
         println!("[ciel-voice] bridge: streaming mic to server");
     }
 
@@ -374,11 +346,37 @@ async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
         }
     });
 
-    // Downstream: server events -> logs, avatar transcripts, spoken replies.
+    // Downstream: server events -> logs, avatar transcripts; binary frames
+    // are server-synthesized speech (f32 LE) -> speaker. The server announces
+    // the sample rate in its first "audio" event, and the speaker opens then
+    // (it resamples to the device clock internally).
+    let mut audio_rate = 16_000u32;
+    let mut speaker_started = false;
     while let Some(msg) = source.next().await {
         let text = match msg {
             Ok(Message::Text(t)) => t,
-            Ok(Message::Binary(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+            Ok(Message::Binary(bytes)) => {
+                if no_speaker {
+                    continue;
+                }
+                let samples: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                if let Some(b) = &avatar_bridge {
+                    let _ = b.sender().send(ciel_voice::avatar::Outbox::Speech(
+                        ciel_voice::avatar::AvatarJob {
+                            samples: samples.clone(),
+                            rate: audio_rate as i32,
+                            expression: None,
+                            activity: Some("speaking".into()),
+                        },
+                    ));
+                }
+                queue.push(&samples);
+                continue;
+            }
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => continue,
         };
@@ -388,9 +386,18 @@ async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
         };
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("ready") => println!(
-                "[ciel-voice] server ready (wake-gated: {}, asr: {})",
-                value["wake_gated"], value["asr"]
+                "[ciel-voice] server ready (wake-gated: {}, asr: {}, tts: {})",
+                value["wake_gated"], value["asr"], value["tts"]
             ),
+            Some("audio") => {
+                audio_rate = value["rate"].as_u64().unwrap_or(16_000) as u32;
+                if !speaker_started && !no_speaker {
+                    Speaker::start(speaker_device.as_deref(), audio_rate, queue.clone())?;
+                    speaker_started = true;
+                    println!("[ciel-voice] speaker open @ {audio_rate} Hz");
+                }
+            }
+            Some("audio_end") => {}
             Some("transcript") => {
                 let t = value["text"].as_str().unwrap_or("");
                 if t.is_empty() {
@@ -410,8 +417,6 @@ async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
                 if let Some(b) = &avatar_bridge {
                     let _ = b.sender().send(ciel_voice::avatar::Outbox::transcript("voice", "assistant", t));
                 }
-                let (expression, spoken) = text::strip_emotion_tag(t);
-                let _ = say_tx.send((spoken, expression));
             }
             Some("state") => {}
             Some("error") => eprintln!(
@@ -422,8 +427,6 @@ async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
         }
     }
 
-    drop(say_tx); // TTS worker drains and exits
-    let _ = tts_worker.join();
     if let Some(b) = avatar_bridge {
         b.finish();
     }
@@ -448,13 +451,14 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let file_cfg = file_config::load(cli.config.as_deref());
     match cli.cmd {
-        Cmd::Run(args) => run(args).await?,
-        Cmd::Bridge(args) => bridge(args).await?,
-        Cmd::Say(args) => say(args)?,
-        Cmd::Listen(args) => listen(args)?,
-        Cmd::Doctor(args) => doctor(args).await?,
-        Cmd::Selftest(args) => selftest(args)?,
+        Cmd::Run(args) => run(args, &file_cfg.voice).await?,
+        Cmd::Bridge(args) => bridge(args, &file_cfg.voice).await?,
+        Cmd::Say(args) => say(args, &file_cfg.voice)?,
+        Cmd::Listen(args) => listen(args, &file_cfg.voice)?,
+        Cmd::Doctor(args) => doctor(args, &file_cfg.voice).await?,
+        Cmd::Selftest(args) => selftest(args, &file_cfg.voice)?,
         Cmd::Status(args) => status(args).await?,
     }
     Ok(())
@@ -462,30 +466,54 @@ async fn main() -> anyhow::Result<()> {
 
 // ---------- run ----------
 
-async fn run(args: RunArgs) -> anyhow::Result<()> {
-    let mut cfg = base_config(&args.models_dir);
-    cfg.mic_device = args.device;
-    cfg.speaker_device = args.speaker_device;
-    cfg.speaker = !args.no_speaker;
-    cfg.avatar_relay = args.avatar;
+async fn run(mut args: RunArgs, file: &VoiceSection) -> anyhow::Result<()> {
+    let models_dir = args
+        .models_dir
+        .take()
+        .or_else(|| file.models_dir.clone())
+        .unwrap_or_else(|| "models/voice".into());
+    let device = args.device.take().or_else(|| file.device.clone());
+    let speaker_device = args.speaker_device.take().or_else(|| file.speaker_device.clone());
+    let no_speaker = args.no_speaker || file.no_speaker.unwrap_or(false);
+    let avatar = args.avatar.take().or_else(|| file.avatar_url());
+    let system_prompt = args.system_prompt.take().or_else(|| file.system_prompt.clone());
+    let mut wake_word = std::mem::take(&mut args.wake_word);
+    if wake_word.is_empty() {
+        wake_word = file.wake_words.clone();
+    }
+    let language = args.language.take().or_else(|| file.language.clone());
+    let kws_threshold = args.kws_threshold.or(file.kws_threshold);
+    let mic_gain = args.mic_gain.or(file.mic_gain).unwrap_or(1.0);
+    let session = args
+        .session
+        .take()
+        .or_else(|| file.session.clone())
+        .unwrap_or_else(|| "ciel".into());
+    let server_url = args.server_url.take().or_else(|| file.server_url.clone());
+
+    let mut cfg = base_config(&models_dir);
+    cfg.mic_device = device;
+    cfg.speaker_device = speaker_device;
+    cfg.speaker = !no_speaker;
+    cfg.avatar_relay = avatar;
     // Guard AFTER the assignment: base_config() leaves avatar_relay empty,
     // so checking before the assignment always tripped the bail.
     if !cfg.speaker && cfg.avatar_relay.is_none() {
         anyhow::bail!("backend mode (--no-speaker) needs --avatar <relay-url>: the page would have nothing to play");
     }
-    if let Some(p) = args.system_prompt {
+    if let Some(p) = system_prompt {
         cfg.system_prompt = p;
     }
-    if !args.wake_word.is_empty() {
-        cfg.wake_words = args.wake_word;
+    if !wake_word.is_empty() {
+        cfg.wake_words = wake_word;
     }
-    if let Some(l) = args.language {
+    if let Some(l) = language {
         cfg.asr_language = Some(l);
     }
-    if let Some(t) = args.kws_threshold {
+    if let Some(t) = kws_threshold {
         cfg.kws_threshold = t;
     }
-    cfg.mic_gain = args.mic_gain;
+    cfg.mic_gain = mic_gain;
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
     println!(
         "[ciel-voice] asr: {} (language: {}, mic gain: x{})",
@@ -494,9 +522,9 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         cfg.mic_gain
     );
 
-    let brain = match &args.server_url {
+    let brain = match &server_url {
         Some(url) => {
-            let b = ServerBrain::new(url, &args.session)?;
+            let b = ServerBrain::new(url, &session)?;
             match b.health().await {
                 Ok(Some(model)) => {
                     println!("[ciel-voice] LLM server ready: {model} @ {url}")
@@ -511,7 +539,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
             Some(b)
         }
         None => {
-            println!("[ciel-voice] running WITHOUT LLM (transcripts only; pass --server-url to enable answers)");
+            println!("[ciel-voice] running WITHOUT LLM (transcripts only; set voice.server_url in ciel.toml or pass --server-url)");
             None
         }
     };
@@ -537,13 +565,20 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
 
 // ---------- say ----------
 
-fn say(args: SayArgs) -> anyhow::Result<()> {
-    let cfg = base_config(&args.models_dir);
+fn say(mut args: SayArgs, file: &VoiceSection) -> anyhow::Result<()> {
+    let models_dir = args
+        .models_dir
+        .take()
+        .or_else(|| file.models_dir.clone())
+        .unwrap_or_else(|| "models/voice".into());
+    let speaker_device = args.speaker_device.take().or_else(|| file.speaker_device.clone());
+    let avatar = args.avatar.take().or_else(|| file.avatar_url());
+    let cfg = base_config(&models_dir);
     let tts = Tts::new(&cfg.models.tts_dir, 2)?;
     let (samples, rate) = tts.synthesize(&args.text, args.sid, args.speed)?;
     // Optional: forward the synthesized wav to the avatar relay and wait for
     // delivery before exiting (headless-friendly avatar demo path).
-    if let Some(relay) = &args.avatar {
+    if let Some(relay) = &avatar {
         // `say` always plays locally, so the page stays a silent analyser.
         let bridge = ciel_voice::avatar::spawn(relay.clone(), true);
         let tx = bridge.sender();
@@ -581,11 +616,7 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
         );
     } else {
         let queue = PlaybackQueue::new();
-        let _speaker = Speaker::start(
-            args.speaker_device.as_deref(),
-            rate as u32,
-            Arc::clone(&queue),
-        )?;
+        let _speaker = Speaker::start(speaker_device.as_deref(), rate as u32, Arc::clone(&queue))?;
         queue.push(&samples);
         while !queue.is_empty() {
             std::thread::sleep(Duration::from_millis(100));
@@ -597,18 +628,32 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
 
 // ---------- listen ----------
 
-fn listen(args: ListenArgs) -> anyhow::Result<()> {
-    let mut cfg = base_config(&args.models_dir);
-    if !args.wake_word.is_empty() {
-        cfg.wake_words = args.wake_word;
+fn listen(mut args: ListenArgs, file: &VoiceSection) -> anyhow::Result<()> {
+    let models_dir = args
+        .models_dir
+        .take()
+        .or_else(|| file.models_dir.clone())
+        .unwrap_or_else(|| "models/voice".into());
+    let device = args.device.take().or_else(|| file.device.clone());
+    let mut wake_word = std::mem::take(&mut args.wake_word);
+    if wake_word.is_empty() {
+        wake_word = file.wake_words.clone();
     }
-    if let Some(l) = args.language {
+    let language = args.language.take().or_else(|| file.language.clone());
+    let kws_threshold = args.kws_threshold.or(file.kws_threshold);
+    let mic_gain = args.mic_gain.or(file.mic_gain).unwrap_or(1.0);
+
+    let mut cfg = base_config(&models_dir);
+    if !wake_word.is_empty() {
+        cfg.wake_words = wake_word;
+    }
+    if let Some(l) = language {
         cfg.asr_language = Some(l);
     }
-    if let Some(t) = args.kws_threshold {
+    if let Some(t) = kws_threshold {
         cfg.kws_threshold = t;
     }
-    cfg.mic_gain = args.mic_gain;
+    cfg.mic_gain = mic_gain;
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
     println!(
         "[ciel-voice] asr: {} (language: {}, mic gain: x{})",
@@ -639,7 +684,7 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
     };
     let mut kws_stream = kws.as_ref().map(|k| k.stream());
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    let mic = Mic::start(args.device.as_deref(), cfg.target_sample_rate, mic_tx, cfg.mic_gain)?;
+    let mic = Mic::start(device.as_deref(), cfg.target_sample_rate, mic_tx, cfg.mic_gain)?;
 
     let deadline = if args.duration > 0 {
         Some(Instant::now() + Duration::from_secs(args.duration))
@@ -696,12 +741,24 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
 /// One-stop check for split setups (voice/avatar on one machine, server on
 /// another): voice assets exist, audio devices are visible, and — when a
 /// server URL is given — the tunnel actually delivers a chat answer.
-async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
+async fn doctor(mut args: DoctorArgs, file: &VoiceSection) -> anyhow::Result<()> {
     use cpal::traits::{DeviceTrait, HostTrait};
     use std::path::Path;
 
+    let models_dir = args
+        .models_dir
+        .take()
+        .or_else(|| file.models_dir.clone())
+        .unwrap_or_else(|| "models/voice".into());
+    let server_url = args.server_url.take().or_else(|| file.server_url.clone());
+    let session = args
+        .session
+        .take()
+        .or_else(|| file.session.clone())
+        .unwrap_or_else(|| "ciel".into());
+
     let mut problems = 0;
-    let cfg = base_config(&args.models_dir);
+    let cfg = base_config(&models_dir);
     println!("== ciel-voice doctor ==");
 
     // 1. voice assets
@@ -810,9 +867,9 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
 
     // 4. server reachability + a real round-trip through whatever path the
     //    user takes (localhost, LAN or SSH tunnel)
-    match &args.server_url {
+    match &server_url {
         Some(url) => {
-            let brain = ServerBrain::new(url, &args.session)?;
+            let brain = ServerBrain::new(url, &session)?;
             let model = match brain.health().await {
                 Ok(Some(model)) => {
                     println!("[server] reachable, model loaded: {model}");
@@ -856,12 +913,27 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
 
 // ---------- selftest ----------
 
-fn selftest(args: SelftestArgs) -> anyhow::Result<()> {
-    let mut cfg = base_config(&args.models_dir);
-    if !args.wake_word.is_empty() {
-        cfg.wake_words = args.wake_word;
+fn selftest(mut args: SelftestArgs, file: &VoiceSection) -> anyhow::Result<()> {
+    let models_dir = args
+        .models_dir
+        .take()
+        .or_else(|| file.models_dir.clone())
+        .unwrap_or_else(|| "models/voice".into());
+    let mut wake_word = std::mem::take(&mut args.wake_word);
+    if wake_word.is_empty() {
+        wake_word = file.wake_words.clone();
     }
-    if let Some(t) = args.kws_threshold {
+    let kws_threshold = args.kws_threshold.or(file.kws_threshold);
+    let session = args
+        .session
+        .take()
+        .or_else(|| file.session.clone())
+        .unwrap_or_else(|| "ciel".into());
+    let mut cfg = base_config(&models_dir);
+    if !wake_word.is_empty() {
+        cfg.wake_words = wake_word;
+    }
+    if let Some(t) = kws_threshold {
         cfg.kws_threshold = t;
     }
     println!("== ciel-voice selftest ==");
@@ -958,7 +1030,7 @@ fn selftest(args: SelftestArgs) -> anyhow::Result<()> {
     //    -> TTS -> second wav)
     if let Some(url) = &args.server {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let brain = ServerBrain::new(url, &args.session)?;
+        let brain = ServerBrain::new(url, &session)?;
         match rt.block_on(brain.health()) {
             Ok(Some(model)) => println!("[server] model: {model}"),
             Ok(None) => anyhow::bail!("{url} has no model loaded"),

@@ -9,6 +9,7 @@ pub mod config;
 pub mod daemon;
 pub mod engine;
 pub mod events;
+pub mod file_config;
 pub mod kws;
 pub mod server;
 pub mod stt;

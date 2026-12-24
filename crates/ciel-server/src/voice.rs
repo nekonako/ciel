@@ -1,9 +1,9 @@
 //! Server-side voice perception behind the `/voice` WebSocket.
 //!
-//! Architecture: the `ciel-voice` daemon runs as a thin bridge — it streams
-//! raw 16 kHz mono PCM (little-endian f32 binary frames) here and plays the
-//! text replies with its local TTS model. Every perception stage runs in this
-//! module, inside the server process:
+//! Architecture: the `ciel-voice` daemon runs as a dumb pipe — it streams
+//! raw 16 kHz mono PCM (little-endian f32 binary frames) here and plays back
+//! whatever audio comes back. Every stage runs in this module, inside the
+//! server process, TTS included — the client needs no models at all:
 //!
 //!   - Silero VAD delimits utterances (code shared with the daemon crate),
 //!   - a streaming keyword-spotter wakes the pipeline on the wake word
@@ -11,14 +11,19 @@
 //!   - whisper (offline ASR) transcribes each VAD segment,
 //!   - the answer is generated through the SAME shared-session engine path
 //!     the HTTP chat uses, so the voice conversation shares memory with the
-//!     CLI and the avatar page.
+//!     CLI and the avatar page,
+//!   - the answer is synthesized with the VITS TTS model (optional: without
+//!     one the endpoint still answers in text).
 //!
 //! Wire protocol (client = bridge daemon):
 //!   client -> server: binary frames of 16 kHz mono f32 LE PCM
-//!   server -> client: one JSON object per line/event:
-//!     {"type":"ready","wake":[...],"wake_gated":bool,"asr":"whisper-tiny-int8"}
+//!   server -> client: JSON events + binary speech frames, in order:
+//!     {"type":"ready","wake":[...],"wake_gated":bool,"asr":"...","tts":bool}
 //!     {"type":"transcript","text":"..."}          (user utterance, wake stripped)
 //!     {"type":"reply","text":"..."}               (assistant answer)
+//!     {"type":"audio","rate":22050}              (speech frames follow)
+//!     <binary frames: f32 LE PCM at `rate`>
+//!     {"type":"audio_end"}
 //!     {"type":"state","phase":"idle|listening"}
 //!     {"type":"error","message":"..."}
 //!
@@ -41,7 +46,8 @@ use ciel_core::types::{ChatMessage, GenEvent, GenerationParams, Role};
 use ciel_voice::config::{ModelPaths, VoiceConfig};
 use ciel_voice::kws::KwsWake;
 use ciel_voice::stt::Asr;
-use ciel_voice::text::strip_wake_words;
+use ciel_voice::text::{split_sentences, strip_emotion_tag, strip_wake_words};
+use ciel_voice::tts::Tts;
 
 use crate::api::SharedState;
 use crate::sessions::SessionTurn;
@@ -65,6 +71,10 @@ pub struct VoiceSettings {
     pub system_prompt: Option<String>,
     /// Cap on answer length (spoken answers should stay short).
     pub max_answer_tokens: usize,
+    /// TTS speaker id and speed (VITS defaults; TTS lives here now, not on
+    /// the bridge).
+    pub tts_sid: i32,
+    pub tts_speed: f32,
 }
 
 impl Default for VoiceSettings {
@@ -77,6 +87,8 @@ impl Default for VoiceSettings {
             session: "ciel".into(),
             system_prompt: None,
             max_answer_tokens: 256,
+            tts_sid: 0,
+            tts_speed: 1.05,
         }
     }
 }
@@ -84,6 +96,14 @@ impl Default for VoiceSettings {
 /// One message from the WebSocket task into the perception pipeline thread.
 enum PipelineIn {
     Samples(Vec<f32>),
+}
+
+/// One message from the pipeline thread out to the WebSocket client. JSON
+/// events and synthesized speech share one channel so their on-wire order is
+/// always preserved.
+enum Out {
+    Event(String),
+    Audio(Vec<u8>),
 }
 
 
@@ -106,7 +126,7 @@ async fn voice_ws(
 
 async fn voice_socket(socket: WebSocket, state: SharedState, settings: Arc<VoiceSettings>) {
     let (audio_tx, audio_rx) = mpsc::channel::<PipelineIn>();
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
 
     std::thread::Builder::new()
         .name("voice-pipeline".into())
@@ -116,10 +136,15 @@ async fn voice_socket(socket: WebSocket, state: SharedState, settings: Arc<Voice
     let (mut sink, mut source) = socket.split();
     loop {
         tokio::select! {
-            // Pipeline events (ready/transcript/reply/state/error) -> client.
+            // Pipeline events (ready/transcript/reply/audio/state/error) -> client.
             ev = event_rx.recv() => match ev {
-                Some(json) => {
+                Some(Out::Event(json)) => {
                     if sink.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Out::Audio(pcm)) => {
+                    if sink.send(Message::Binary(pcm.into())).await.is_err() {
                         break;
                     }
                 }
@@ -163,13 +188,16 @@ fn run_pipeline(
     state: SharedState,
     settings: Arc<VoiceSettings>,
     audio_rx: mpsc::Receiver<PipelineIn>,
-    event_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<Out>,
 ) {
     let emit = |value: serde_json::Value| {
-        let _ = event_tx.send(value.to_string());
+        let _ = event_tx.send(Out::Event(value.to_string()));
+    };
+    let emit_audio = |pcm: Vec<u8>| {
+        let _ = event_tx.send(Out::Audio(pcm));
     };
 
-    if let Err(err) = pipeline_loop(&state, &settings, audio_rx, &emit) {
+    if let Err(err) = pipeline_loop(&state, &settings, audio_rx, &emit, &emit_audio) {
         tracing::error!(%err, "voice pipeline failed");
         emit(serde_json::json!({ "type": "error", "message": err.to_string() }));
     }
@@ -182,6 +210,7 @@ fn pipeline_loop(
     settings: &VoiceSettings,
     audio_rx: mpsc::Receiver<PipelineIn>,
     emit: &dyn Fn(serde_json::Value),
+    emit_audio: &dyn Fn(Vec<u8>),
 ) -> anyhow::Result<()> {
     let mut cfg = VoiceConfig::default();
     cfg.models = ModelPaths::standard(&settings.models_dir);
@@ -203,6 +232,19 @@ fn pipeline_loop(
 
     let vad = ciel_voice::engine::make_vad(&cfg)?;
     let asr = Asr::new(&cfg.models.asr_dir, cfg.asr_language.as_deref(), 4)?;
+    // TTS is optional: without a model under <models_dir>/tts the endpoint
+    // still perceives and answers, just text-only.
+    let tts = match Tts::new(&cfg.models.tts_dir, 2) {
+        Ok(t) => Some(t),
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                dir = %cfg.models.tts_dir.display(),
+                "no TTS model — voice replies will be text-only"
+            );
+            None
+        }
+    };
     let mut kws = if cfg.wake_words.is_empty() {
         None
     } else {
@@ -230,6 +272,7 @@ fn pipeline_loop(
         "wake": cfg.wake_words,
         "wake_gated": wake_gated,
         "asr": cfg.models.asr_dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "tts": tts.is_some(),
         "session": cfg.session_id,
     }));
     if wake_gated {
@@ -313,6 +356,9 @@ fn pipeline_loop(
                     Ok(answer) if !answer.is_empty() => {
                         tracing::info!(%answer, "reply");
                         emit(serde_json::json!({ "type": "reply", "text": answer }));
+                        if let Some(tts) = &tts {
+                            speak(&answer, tts, settings, emit, emit_audio);
+                        }
                     }
                     Ok(_) => {
                         emit(serde_json::json!({ "type": "error", "message": "empty answer" }));
@@ -404,6 +450,36 @@ fn generate_answer(
         .record(&answer);
     }
     Ok(answer)
+}
+
+/// Synthesize the answer sentence by sentence and stream the samples to the
+/// client as binary f32-LE frames, framed by `audio`/`audio_end` events so the
+/// bridge knows the sample rate before the first byte arrives.
+fn speak(
+    answer: &str,
+    tts: &Tts,
+    settings: &VoiceSettings,
+    emit: &dyn Fn(serde_json::Value),
+    emit_audio: &dyn Fn(Vec<u8>),
+) {
+    let (_, spoken) = strip_emotion_tag(answer);
+    let mut announced = false;
+    for sentence in split_sentences(&spoken, 200) {
+        match tts.synthesize(&sentence, settings.tts_sid, settings.tts_speed) {
+            Ok((samples, rate)) => {
+                if !announced {
+                    emit(serde_json::json!({ "type": "audio", "rate": rate }));
+                    announced = true;
+                }
+                tracing::info!(rate, samples = samples.len(), %sentence, "tts sentence");
+                emit_audio(f32_to_pcm(&samples));
+            }
+            Err(err) => tracing::warn!(%err, %sentence, "tts failed"),
+        }
+    }
+    if announced {
+        emit(serde_json::json!({ "type": "audio_end" }));
+    }
 }
 
 /// Rough level probe for logs (speech should sit above ~-40 dB).

@@ -42,6 +42,19 @@ r = client.chat.completions.create(model="local", messages=[{"role": "user", "co
 print(r.choices[0].message.content)
 ```
 
+## Single config file
+
+Everything lives in one `ciel.toml` (see the commented template in the repo
+root). Search order: `--config <path>` → `./ciel.toml` →
+`~/.config/ciel/config.toml`. Precedence for every setting:
+**CLI flag → ciel.toml → built-in default**, so with a filled-in `ciel.toml`
+both binaries need no arguments at all:
+
+```bash
+ciel-server          # model, port, voice settings — all from [server]
+ciel-voice bridge    # server URL, devices, wake word — all from [voice]
+```
+
 ## Terminal client (`ciel-cli`)
 
 The `ciel` binary is a native chat client for the server — or for any
