@@ -24,10 +24,14 @@ pub fn strip_wake_words(text: &str, wake_words: &[String]) -> (String, bool) {
     let wake: Vec<String> = wake_words.iter().map(|w| normalize(w)).collect();
 
     // Find the last occurrence of the wake sequence (user may re-say it).
+    // Only scan when the transcript is at least as long as the wake sequence;
+    // indexing tokens[start..start + wake.len()] panics on shorter input.
     let mut found: Option<usize> = None;
-    for start in 0..=tokens.len().saturating_sub(wake.len()) {
-        if tokens[start..start + wake.len()].iter().eq(wake.iter()) {
-            found = Some(start);
+    if tokens.len() >= wake.len() {
+        for start in 0..=tokens.len() - wake.len() {
+            if tokens[start..start + wake.len()].iter().eq(wake.iter()) {
+                found = Some(start);
+            }
         }
     }
     match found {
@@ -235,6 +239,14 @@ mod tests {
             (String::new(), true),
             "bare wake word -> empty remainder"
         );
+    }
+
+    #[test]
+    fn short_transcript_with_multiword_wake_does_not_panic() {
+        let wake = vec!["ciel".to_string(), "ciel".to_string()];
+        // Regression: a one-token transcript used to panic on tokens[0..2].
+        assert_eq!(strip_wake_words("ciel", &wake), ("ciel".into(), false));
+        assert_eq!(strip_wake_words("\u{30b7}\u{30fc}\u{30eb}", &wake), ("\u{30b7}\u{30fc}\u{30eb}".into(), false));
     }
 
     #[test]
