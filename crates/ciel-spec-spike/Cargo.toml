@@ -7,5 +7,6 @@ publish = false
 
 [dependencies]
 llama-cpp-2.workspace = true
+llama-cpp-sys-2.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

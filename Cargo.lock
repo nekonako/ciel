@@ -376,6 +376,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciel-spec-spike"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "llama-cpp-2",
+ "llama-cpp-sys-2",
+]
+
+[[package]]
 name = "ciel-voice"
 version = "0.1.0"
 dependencies = [

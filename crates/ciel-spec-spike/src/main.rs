@@ -4,14 +4,16 @@
 //! speculative loop against a plain baseline decode byte-for-byte. That
 //! self-check is what turns position-accounting guesses into a test.
 //!
-//! Position scheme (matches the common_speculative_* contract):
-//! * prefill decodes the whole prompt into the target ctx, every ubatch goes
-//!   through `spec.process()` (MTP requires the hook on every prefill batch);
-//! * each iteration decodes `[id_last, d0..dm]` at positions `[p, p+1..p+m]`
-//!   and verifies greedily; rejected suffixes are removed from the target KV
-//!   with `kv_cache_seq_rm` (checkpoint fallback for SSM models is TODO #2);
-//! * `id_last` for the next iteration is the first rejected sample (or the
-//!   sample after the last accepted draft), decoded at the next free position.
+//! Position scheme (mirrors speculative-simple.cpp verbatim):
+//! * prefill decodes `prompt[0..N-1]` (last token kept separate as `id_last`),
+//!   every ubatch goes through `spec.process()` (MTP requires the hook);
+//! * each round decodes `[id_last, d0..dm]` at `[n_past, n_past+1..]` and
+//!   verifies greedily (sample-and-accept-n: row 0 -> first new token, rows
+//!   1..=m match the draft);
+//! * this model (qwen4exp hybrid attention+SSM) cannot do partial seq_rm, so
+//!   the reference's checkpoint path is used: target/draft states are saved
+//!   with `llama_state_seq_*_ext(PARTIAL_ONLY)` before drafting/verify and
+//!   restored on partial acceptance (accepted tokens become the next draft).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -143,7 +145,7 @@ fn main() -> Result<()> {
         };
 
         let t1 = Instant::now();
-        let (tokens, tps, n_drafted, n_acc) = run_spec(&mut spec, &model, &prompt_tokens, args.max_tokens)?;
+        let (tokens, tps, n_drafted, n_acc) = run_spec(&mut spec, &model, &prompt_tokens, args.max_tokens, args.n_ctx)?;
         let secs = t1.elapsed().as_secs_f64();
         println!(
             "[spec]     {} tokens @ {:.2} t/s (drafted {} tokens, accepted {} = {:.0}%)",
@@ -229,45 +231,116 @@ fn run_baseline(
     (out, n as f64 / secs.max(1e-9))
 }
 
+/// llama.h: `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` = 1 (sequence state only).
+const LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY: u32 = 1;
+
+/// Save a context's sequence state in memory.
+/// Reference: `common_prompt_checkpoint::update_tgt` / `update_dft`.
+fn save_ctx_state(ctx: &mut LlamaContext<'_>) -> Result<Vec<u8>> {
+    let ptr = ctx.as_mut_ptr();
+    let size = unsafe {
+        llama_cpp_sys_2::llama_state_seq_get_size_ext(ptr, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+    };
+    let mut buf = vec![0u8; size];
+    let n = unsafe {
+        llama_cpp_sys_2::llama_state_seq_get_data_ext(
+            ptr,
+            buf.as_mut_ptr(),
+            size,
+            0,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY,
+        )
+    };
+    anyhow::ensure!(n == size, "state save size mismatch: expected {size}, got {n}");
+    Ok(buf)
+}
+
+/// Restore a context's sequence state in memory.
+/// Reference: `common_prompt_checkpoint::load_tgt` / `load_dft`.
+fn load_ctx_state(ctx: &mut LlamaContext<'_>, data: &[u8]) -> Result<()> {
+    let ptr = ctx.as_mut_ptr();
+    let n = unsafe {
+        llama_cpp_sys_2::llama_state_seq_set_data_ext(
+            ptr,
+            data.as_ptr(),
+            data.len(),
+            0,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY,
+        )
+    };
+    anyhow::ensure!(n == data.len(), "state restore mismatch: expected {}, got {n}", data.len());
+    Ok(())
+}
+
 /// MTP speculative generation (greedy). Returns (tokens, tps, n_drafted, n_accepted).
 fn run_spec(
     spec: &mut MtpSpeculative<'_>,
     model: &LlamaModel,
     prompt: &[LlamaToken],
     max_tokens: usize,
+    n_ctx: u32,
 ) -> Result<(Vec<LlamaToken>, f64, usize, usize)> {
     let mut sampler = LlamaSampler::greedy();
     let n_batch = (prompt.len() as usize).max(1);
     let mut batch = LlamaBatch::new(n_batch + spec_n_max(spec) as usize, 1);
 
     let t0 = Instant::now();
-    spec.begin(prompt).context("spec begin")?;
 
-    // prefill: every ubatch through spec.process (MTP requires the hook).
+    // Reference protocol (speculative-simple.cpp): prompt_tgt EXCLUDES the last token.
+    let mut prompt_spec: Vec<LlamaToken> = prompt[..prompt.len() - 1].to_vec();
+    spec.begin(&prompt_spec).context("spec begin")?;
+
+    // Prefill: all tokens except the last, no logits rows (same as reference).
     let mut pos = 0_i32;
-    let last_pos = prompt.len() as i32 - 1;
-    for chunk in prompt.chunks(n_batch) {
+    for chunk in prompt_spec.chunks(n_batch) {
         batch.clear();
         for (i, tok) in chunk.iter().enumerate() {
-            let p = pos + i as i32;
-            batch.add(*tok, p, &[0], p == last_pos).context("batch add")?;
+            batch.add(*tok, pos + i as i32, &[0], false).context("batch add")?;
         }
         spec.target_context_mut().decode(&mut batch).context("prefill decode")?;
         spec.process(&batch).context("spec process (prefill)")?;
         pos += chunk.len() as i32;
     }
 
-    // First token comes from the last prefill logits row.
-    let mut id_last = sampler.sample(spec.target_context(), batch.n_tokens() - 1);
-    // Position of id_last in the target ctx = number of tokens prefilled.
-    let mut n_past = prompt.len() as i32;
+    // "note: keep the last token separate!" — reference protocol.
+    let mut id_last = *prompt.last().context("empty prompt")?;
+    let mut n_past = (prompt.len() - 1) as i32;
+    let _ = n_ctx; // draft budget cap (n_ctx - n_past - 2) not enforced; shim uses n_max
 
     let mut out = Vec::new();
     let mut n_drafted = 0usize;
     let mut n_acc = 0usize;
 
-    while out.len() < max_tokens {
-        let draft = spec.draft(n_past, id_last, prompt).context("spec draft")?;
+    // Checkpoint state (reference: common_prompt_checkpoint). qwen4exp cannot
+    // do partial seq_rm, so restore-by-state replaces every truncation.
+    let mut ckpt_tgt: Vec<u8> = Vec::new();
+    let mut ckpt_dft: Vec<u8> = Vec::new();
+    let mut ckpt_n_tokens = 0usize;
+    let mut draft: Vec<LlamaToken> = Vec::new();
+    let mut eog = false;
+
+    while out.len() < max_tokens && !eog {
+        if draft.is_empty() {
+            // update_pos: remember the target's committed token count.
+            ckpt_n_tokens = prompt_spec.len();
+
+            // update_dft: draft ctx state before the draft implementation runs.
+            ckpt_dft = save_ctx_state(spec.draft_context_mut()).context("save draft state")?;
+
+            let new_draft = spec.draft(n_past, id_last, &prompt_spec).context("spec draft")?;
+            if !new_draft.is_empty() {
+                // update_tgt: target state before verify (unchanged since last commit).
+                ckpt_tgt = save_ctx_state(spec.target_context_mut()).context("save target state")?;
+            }
+            draft = new_draft;
+
+            // load_dft: restore the draft ctx to its pre-draft state. This is the
+            // rewind the reference does (seq_rm on capable models); here it must
+            // be a full state restore because partial seq_rm is unsupported.
+            load_ctx_state(spec.draft_context_mut(), &ckpt_dft)
+                .context("restore draft ctx before verify")?;
+        }
+
         let m = draft.len();
         n_drafted += m;
 
@@ -275,44 +348,61 @@ fn run_spec(
         batch
             .add(id_last, n_past, &[0], true)
             .context("batch add id_last")?;
+        n_past += 1;
         for (i, d) in draft.iter().enumerate() {
-            batch.add(*d, n_past + 1 + i as i32, &[0], true).context("batch add draft")?;
+            batch.add(*d, n_past + i as i32, &[0], true).context("batch add draft")?;
         }
+
         spec.target_context_mut().decode(&mut batch).context("verify decode")?;
         spec.process(&batch).context("spec process (verify)")?;
 
-        // Greedy verification over the draft rows (batch index 1..=m).
-        let mut accepted = 0usize;
-        let mut next = None;
+        // Greedy sample-and-accept-n (reference: common_sampler_sample_and_accept_n).
+        // Row 0 = id_last row -> first new token; rows 1..=m verify the draft.
+        let mut ids = vec![sampler.sample(spec.target_context(), 0)];
         for i in 0..m {
-            let s = sampler.sample(spec.target_context(), 1 + i as i32);
+            let s = sampler.sample(spec.target_context(), (i + 1) as i32);
             if s == draft[i] {
-                accepted += 1;
+                ids.push(draft[i]);
             } else {
-                next = Some(s);
                 break;
             }
         }
-        let next = next.unwrap_or_else(|| sampler.sample(spec.target_context(), m as i32));
+        let accepted = ids.len() - 1;
 
+        // Partial acceptance (reference): restore both contexts to the checkpoint
+        // and make the accepted tokens the next round's draft.
+        if accepted < m {
+            draft = ids;
+            load_ctx_state(spec.target_context_mut(), &ckpt_tgt)
+                .context("restore target ctx (partial)")?;
+            load_ctx_state(spec.draft_context_mut(), &ckpt_dft)
+                .context("restore draft ctx (partial)")?;
+            prompt_spec.truncate(ckpt_n_tokens);
+            n_past = prompt_spec.len() as i32;
+            continue;
+        }
+
+        // Full acceptance: commit.
         if m > 0 {
             spec.accept(accepted as u16).context("spec accept")?;
         }
         n_acc += accepted;
+        n_past += accepted as i32;
 
-        // Target KV: keep [0, n_past + 1 + accepted), drop the rejected suffix.
-        let keep_upto = n_past + 1 + accepted as i32;
-        if accepted < m {
-            spec.target_context_mut()
-                .kv_cache_seq_rm(0, Some(keep_upto as u32), None).ok();
+        for id in &ids {
+            prompt_spec.push(id_last);
+            id_last = *id;
+            out.push(*id);
+            if model.vocab().is_eog(*id) {
+                eog = true;
+                break;
+            }
         }
+        draft.clear();
 
-        out.push(next);
-        if model.vocab().is_eog(next) {
-            break;
-        }
-        id_last = next;
-        n_past = keep_upto;
+        // The reference also truncates both ctxs here (seq_rm n_past, -1); after
+        // full acceptance the processed positions end exactly at n_past - 1, so
+        // that range is always empty (and partial seq_rm is unsupported anyway).
     }
 
     let secs = t0.elapsed().as_secs_f64();
