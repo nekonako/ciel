@@ -1,4 +1,5 @@
-// Lip-sync audio sources: played TTS wav (takes priority) and live mic.
+// Lip-sync audio sources: relayed TTS wav (silent analysis; the audible copy
+// plays through the local speaker) and live mic.
 // Each exposes a smoothed mouth envelope in 0..1; null means "no source active"
 // so the expression value stays in control of the mouth.
 
@@ -59,7 +60,12 @@ export class LipSync {
     if (!this.ttsAnalyser) {
       this.ttsAnalyser = ctx.createAnalyser();
       this.ttsAnalyser.fftSize = 2048;
-      this.ttsAnalyser.connect(ctx.destination);
+      // Analysis only: the audible copy plays through the local speaker
+      // (ciel-voice/cpal). Playing it here too doubled every reply.
+      const silent = ctx.createGain();
+      silent.gain.value = 0;
+      this.ttsAnalyser.connect(silent);
+      silent.connect(ctx.destination);
     }
     const src = ctx.createBufferSource();
     src.buffer = audio;
