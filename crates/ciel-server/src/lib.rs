@@ -4,3 +4,4 @@
 pub mod api;
 pub mod openai;
 pub mod sessions;
+pub mod voice;

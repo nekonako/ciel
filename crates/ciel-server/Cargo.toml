@@ -19,7 +19,12 @@ path = "src/bin/ciel-get.rs"
 
 [dependencies]
 ciel-core = { path = "../ciel-core" }
-axum = "0.8"
+# Shared perception code (VAD/whisper/KWS model loading + text helpers) for
+# the server-side /voice endpoint. The `ciel-voice` daemon depends on the
+# other direction being free: voice must never depend on the server.
+ciel-voice = { path = "../ciel-voice" }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 futures-util = "0.3"

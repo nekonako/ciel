@@ -2,6 +2,8 @@
 //!
 //! Subcommands:
 //!   run       full daemon (mic + speaker + WebSocket control)
+//!   bridge    thin daemon: mic -> server /voice WS, server text -> TTS -> speaker
+//!              (no local VAD/wake/whisper — perception lives in ciel-server)
 //!   say       text-to-speech (play or write wav)
 //!   listen    one-shot transcript printing (no TTS/LLM)
 //!   selftest  headless pipeline test: TTS -> wav -> VAD -> ASR
@@ -13,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
 
 use ciel_voice::audio::{Mic, PlaybackQueue, Resampler, Speaker};
 use ciel_voice::config::{ModelPaths, VoiceConfig};
@@ -38,6 +41,10 @@ struct Cli {
 enum Cmd {
     /// Run the full pipeline as a daemon (mic + speaker + WebSocket control).
     Run(RunArgs),
+    /// Thin bridge daemon: mic -> server /voice WebSocket, server text -> TTS
+    /// -> speaker. All perception (VAD/wake word/whisper) runs server-side;
+    /// this only needs the local TTS model.
+    Bridge(BridgeArgs),
     /// Synthesize text to speech: play it or write a wav file.
     Say(SayArgs),
     /// One-shot listen: print transcripts (and wake-word hits) until stopped.
@@ -203,6 +210,227 @@ struct StatusArgs {
     ws_port: u16,
 }
 
+#[derive(clap::Args)]
+struct BridgeArgs {
+    /// Base URL of ciel-server (e.g. http://127.0.0.1:8080); /voice is derived
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    server_url: String,
+    /// Direct WebSocket URL of the /voice endpoint (overrides --server-url)
+    #[arg(long)]
+    ws_url: Option<String>,
+    /// Directory containing the tts/ model folder — the only model the bridge
+    /// needs locally (ears = server, mouth = local TTS)
+    #[arg(long, default_value = "models/voice")]
+    models_dir: PathBuf,
+    /// Microphone device name substring (default: system default)
+    #[arg(long)]
+    device: Option<String>,
+    /// Speaker device name substring (default: system default)
+    #[arg(long)]
+    speaker_device: Option<String>,
+    /// Digital mic pre-amplification (1.0 = unchanged)
+    #[arg(long, default_value_t = 1.0, value_name = "X")]
+    mic_gain: f32,
+    /// Do not play TTS locally (log replies only)
+    #[arg(long, default_value_t = false)]
+    no_speaker: bool,
+    /// Stream this wav file instead of the microphone (headless testing)
+    #[arg(long, value_name = "WAV")]
+    inject: Option<PathBuf>,
+    /// Forward transcripts + synthesized speech to a running ciel-avatar
+    /// relay. Bare flag defaults to ws://127.0.0.1:8790/.
+    #[arg(long, num_args = 0..=1, default_missing_value = "ws://127.0.0.1:8790/")]
+    avatar: Option<String>,
+    /// TTS voice id
+    #[arg(long, default_value_t = 0)]
+    sid: i32,
+    /// TTS speed
+    #[arg(long, default_value_t = 1.05)]
+    speed: f32,
+}
+
+// ---------- bridge ----------
+
+/// Thin daemon: the microphone streams raw 16 kHz PCM to the server's /voice
+/// endpoint, the server returns text (transcripts + LLM answers), and the
+/// local TTS model speaks them. Wake word, VAD and whisper all run server-side
+/// — this process needs no ASR model at all.
+async fn bridge(args: BridgeArgs) -> anyhow::Result<()> {
+    let cfg = base_config(&args.models_dir);
+    let tts = tokio::task::spawn_blocking(move || Tts::new(&cfg.models.tts_dir, 2))
+        .await
+        .map_err(|e| anyhow::anyhow!("tts task failed: {e}"))??;
+
+    let queue = PlaybackQueue::new();
+    if args.no_speaker {
+        println!("[ciel-voice] bridge: no local speaker (--no-speaker)");
+    } else {
+        Speaker::start(
+            args.speaker_device.as_deref(),
+            tts.sample_rate() as u32,
+            queue.clone(),
+        )?;
+    }
+
+    // TTS worker: owns the engine, speaks replies sentence by sentence and
+    // mirrors the audio to the avatar relay (lip-sync) when one is attached.
+    let (say_tx, say_rx) = std::sync::mpsc::channel::<(String, Option<String>)>();
+    let queue_say = queue.clone();
+    let avatar_bridge = args
+        .avatar
+        .as_ref()
+        .map(|url| ciel_voice::avatar::spawn(url.clone(), !args.no_speaker));
+    let avatar_tx = avatar_bridge.as_ref().map(|b| b.sender());
+    let sid = args.sid;
+    let speed = args.speed;
+    let tts_worker = std::thread::Builder::new()
+        .name("ciel-voice-tts".into())
+        .spawn(move || {
+            for (spoken, expression) in say_rx {
+                for sentence in text::split_sentences(&spoken, 200) {
+                    match tts.synthesize(&sentence, sid, speed) {
+                        Ok((samples, rate)) => {
+                            eprintln!("[ciel-voice] speaking ({rate} Hz, {} samples): {sentence}", samples.len());
+                            if let Some(tx) = &avatar_tx {
+                                let _ = tx.send(ciel_voice::avatar::Outbox::Speech(
+                                    ciel_voice::avatar::AvatarJob {
+                                        samples: samples.clone(),
+                                        rate,
+                                        expression: expression.clone(),
+                                        activity: Some("speaking".into()),
+                                    },
+                                ));
+                            }
+                            queue_say.push(&samples);
+                        }
+                        Err(e) => eprintln!("[ciel-voice] tts failed: {e}"),
+                    }
+                }
+            }
+        })
+        .expect("spawn tts worker");
+
+    let ws_url = args.ws_url.clone().unwrap_or_else(|| {
+        let base = args.server_url.trim_end_matches('/');
+        let base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            base.to_string()
+        };
+        format!("{base}/voice")
+    });
+    let (ws_stream, _response) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot reach voice endpoint {ws_url}: {e}"))?;
+    let (mut sink, mut source) = ws_stream.split();
+    println!("[ciel-voice] bridge connected: {ws_url}");
+
+    // Upstream: mic (or injected wav) -> f32 PCM -> little-endian binary frames.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    if let Some(path) = &args.inject {
+        let wave = sherpa_onnx::Wave::read(&path.to_string_lossy())
+            .ok_or_else(|| anyhow::anyhow!("failed to read wav {}", path.display()))?;
+        let mut mono = wave.samples().to_vec();
+        if wave.sample_rate() != 16000 {
+            let mut resampler = Resampler::new(wave.sample_rate() as u32, 16000);
+            let mut out = Vec::new();
+            resampler.push(&mono, &mut out);
+            mono = out;
+        }
+        // Trailing silence so VAD can finalize the utterance naturally.
+        mono.extend(std::iter::repeat(0.0f32).take(16000 / 2));
+        for block in mono.chunks(16000) {
+            let _ = tx.send(block.to_vec());
+        }
+        println!("[ciel-voice] bridge: injected {}", path.display());
+    } else {
+        Mic::start(args.device.as_deref(), 16000, tx, args.mic_gain)?;
+        println!("[ciel-voice] bridge: streaming mic to server");
+    }
+
+    // std mpsc recv would block the async runtime, so a small thread converts
+    // samples to bytes; the echo guard drops mic audio while TTS is playing
+    // (the server then hears nothing of our own voice).
+    let (byte_tx, mut byte_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let queue_up = queue.clone();
+    std::thread::spawn(move || {
+        for chunk in rx {
+            while !queue_up.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+            if byte_tx.send(bytes).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(bytes) = byte_rx.recv().await {
+            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Downstream: server events -> logs, avatar transcripts, spoken replies.
+    while let Some(msg) = source.next().await {
+        let text = match msg {
+            Ok(Message::Text(t)) => t,
+            Ok(Message::Binary(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => continue,
+        };
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("ready") => println!(
+                "[ciel-voice] server ready (wake-gated: {}, asr: {})",
+                value["wake_gated"], value["asr"]
+            ),
+            Some("transcript") => {
+                let t = value["text"].as_str().unwrap_or("");
+                if t.is_empty() {
+                    continue;
+                }
+                println!("[ciel-voice] heard: {t}");
+                if let Some(b) = &avatar_bridge {
+                    let _ = b.sender().send(ciel_voice::avatar::Outbox::transcript("voice", "user", t));
+                }
+            }
+            Some("reply") => {
+                let t = value["text"].as_str().unwrap_or("");
+                if t.is_empty() {
+                    continue;
+                }
+                println!("[ciel-voice] reply: {t}");
+                if let Some(b) = &avatar_bridge {
+                    let _ = b.sender().send(ciel_voice::avatar::Outbox::transcript("voice", "assistant", t));
+                }
+                let (expression, spoken) = text::strip_emotion_tag(t);
+                let _ = say_tx.send((spoken, expression));
+            }
+            Some("state") => {}
+            Some("error") => eprintln!(
+                "[ciel-voice] server error: {}",
+                value["message"].as_str().unwrap_or("?")
+            ),
+            _ => {}
+        }
+    }
+
+    drop(say_tx); // TTS worker drains and exits
+    let _ = tts_worker.join();
+    if let Some(b) = avatar_bridge {
+        b.finish();
+    }
+    println!("[ciel-voice] bridge stopped");
+    Ok(())
+}
+
 fn base_config(models_dir: &Path) -> VoiceConfig {
     VoiceConfig {
         models: ModelPaths::standard(models_dir),
@@ -222,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Run(args) => run(args).await?,
+        Cmd::Bridge(args) => bridge(args).await?,
         Cmd::Say(args) => say(args)?,
         Cmd::Listen(args) => listen(args)?,
         Cmd::Doctor(args) => doctor(args).await?,

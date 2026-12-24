@@ -304,6 +304,15 @@ VOICE_EXTRA ?= --server-url $(URL) --avatar
 voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server; ASR_SIZE/VOICE_LANG/MIC_GAIN also apply)
 	$(ASR_ENV) ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN) $(VOICE_EXTRA)
 
+# Thin daemon: NO local whisper/VAD/KWS — the server's /voice endpoint owns
+# perception (models live on the SERVER machine: make voice-models there).
+# The daemon needs only the local TTS model: mic -> server, text -> TTS ->
+# speaker. BRAIN_URL may point at a remote server (e.g. over an SSH tunnel).
+BRAIN_URL ?= $(URL)
+BRIDGE_EXTRA ?= --avatar
+voice-bridge: voice ## Thin bridge: mic -> server /voice, server text -> TTS -> speaker (no local ASR)
+	./target/debug/ciel-voice bridge --models-dir $(VOICE_MODELS) --server-url $(BRAIN_URL) --mic-gain $(MIC_GAIN) $(if $(strip $(BRIDGE_EXTRA)),$(BRIDGE_EXTRA),--no-speaker)
+
 # Backend mode: no local speaker — the avatar page (fed by the relay) plays
 # every reply, so voice+page never double up and split setups can put all
 # audio on one machine. Default relay is ws://127.0.0.1:8790/; override with

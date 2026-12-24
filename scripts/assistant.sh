@@ -141,9 +141,11 @@ fi
 if ! alive server; then
   stop server
   if [ "$GPU" = 0 ]; then
-    start server env CUDA_VISIBLE_DEVICES= ./target/release/ciel-server --model "$MODEL" --port "$PORT"
+    start server env CUDA_VISIBLE_DEVICES= ./target/release/ciel-server --model "$MODEL" --port "$PORT" \
+      --voice-models "$VOICE_MODELS" --voice-session "$SESSION"
   else
-    start server ./target/release/ciel-server --model "$MODEL" --port "$PORT"
+    start server ./target/release/ciel-server --model "$MODEL" --port "$PORT" \
+      --voice-models "$VOICE_MODELS" --voice-session "$SESSION"
   fi
   wait_http "http://127.0.0.1:$PORT/health" 360 || {
     tail -n 20 "$RUN_DIR/server.log" >&2 || true
@@ -153,19 +155,19 @@ if ! alive server; then
   log "server healthy on http://127.0.0.1:$PORT"
 fi
 
-# 2) voice daemon — same brain, same shared session, events to the relay
-start voice ./target/debug/ciel-voice run \
+# 2) voice bridge — thin daemon: mic -> server /voice (perception lives in the
+# server), server text -> local TTS -> speaker; transcripts+speech to the relay
+start voice ./target/debug/ciel-voice bridge \
   --models-dir "$VOICE_MODELS" \
   --server-url "http://127.0.0.1:$PORT" \
-  --session "$SESSION" \
-  --ws-port "$VOICE_WS_PORT" \
   --avatar "ws://127.0.0.1:$RELAY_PORT/"
-wait_port "$VOICE_WS_PORT" 60 || {
+sleep 1
+if ! pgrep -f "ciel-voice bridge" >/dev/null; then
   tail -n 20 "$RUN_DIR/voice.log" >&2 || true
   stop voice
-  fail "voice daemon did not open its WebSocket on :$VOICE_WS_PORT"
-}
-log "voice daemon up (ws://127.0.0.1:$VOICE_WS_PORT)"
+  fail "voice bridge died at startup — is ciel-server up with /voice?"
+fi
+log "voice bridge up (server /voice on :$PORT)"
 
 # 3) avatar relay — param + transcript event hub
 (cd packages/ciel-avatar && [ -d node_modules ] || npm install >/dev/null 2>&1) \
@@ -192,7 +194,7 @@ cat <<EOF
 
 [assistant] stack is up:
   server   http://127.0.0.1:$PORT          (brain, shared session "$SESSION", GPU $([ "$GPU" = 0 ] && echo hidden || echo visible))
-  voice    ws://127.0.0.1:$VOICE_WS_PORT   (mic daemon, wake word "ciel")
+  voice    (bridge daemon: mic -> server /voice, wake word "ciel")
   relay    ws://127.0.0.1:$RELAY_PORT
   page     http://localhost:$PAGE_PORT/    (avatar + chat panel)
 
