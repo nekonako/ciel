@@ -52,6 +52,9 @@ pub struct PlaybackQueue {
     consumed: std::sync::atomic::AtomicU64,
     /// Largest absolute amplitude seen in the queue, f32 bits (diagnostics).
     peak_bits: std::sync::atomic::AtomicU32,
+    /// Number of times the speaker callback has called `drain_f32`
+    /// (diagnostics: ticks grow => callback alive; 0 => stream never fires).
+    ticks: std::sync::atomic::AtomicU64,
 }
 
 impl PlaybackQueue {
@@ -61,6 +64,7 @@ impl PlaybackQueue {
             pushed: std::sync::atomic::AtomicU64::new(0),
             consumed: std::sync::atomic::AtomicU64::new(0),
             peak_bits: std::sync::atomic::AtomicU32::new(0),
+            ticks: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -69,6 +73,10 @@ impl PlaybackQueue {
     }
     pub fn consumed(&self) -> u64 {
         self.consumed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// How many times the speaker callback drained the queue.
+    pub fn ticks(&self) -> u64 {
+        self.ticks.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Largest amplitude the queue has ever carried, as f32.
     pub fn peak(&self) -> f32 {
@@ -101,6 +109,7 @@ impl PlaybackQueue {
     /// Pop up to `cap` queued samples into `out` (clear it first). Used by the
     /// speaker callback (with resampling) and by backend mode's virtual drain.
     pub fn drain_f32(&self, out: &mut Vec<f32>, cap: usize) {
+        self.ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut q) = self.inner.lock() {
             for _ in 0..cap {
                 match q.pop_front() {

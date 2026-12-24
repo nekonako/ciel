@@ -360,6 +360,7 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
     // (it resamples to the device clock internally).
     let mut audio_rate = 16_000u32;
     let mut speaker_started = false;
+    let mut audio_frames: u64 = 0;
     while let Some(msg) = source.next().await {
         let text = match msg {
             Ok(Message::Text(t)) => t,
@@ -371,6 +372,18 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
+                // First-frame receipt proof: without this, a client that never
+                // receives speech frames is indistinguishable from one that
+                // receives them and fails at the speaker.
+                if audio_frames == 0 {
+                    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+                    println!(
+                        "[ciel-voice] audio frame #1 received: {} samples, peak {:.2}",
+                        samples.len(),
+                        peak
+                    );
+                }
+                audio_frames += 1;
                 if let Some(b) = &avatar_bridge {
                     let _ = b.sender().send(ciel_voice::avatar::Outbox::Speech(
                         ciel_voice::avatar::AvatarJob {
@@ -418,22 +431,24 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
                     Speaker::start(speaker_device.as_deref(), audio_rate, queue.clone())?;
                     speaker_started = true;
                     println!("[ciel-voice] speaker open @ {audio_rate} Hz");
-                    // Playback vitals: prove samples are flowing (and loud)
-                    // instead of leaving "no sound" reports guessing.
+                    // Playback vitals, printed every 3 s whether or not
+                    // anything moves, so a stalled path is visible:
+                    //  frames 0        -> server speech never arrived
+                    //  frames N, pushed 0 -> frames arrived but not queued
+                    //  pushed > 0, ticks 0 -> cpal callback never fires
+                    //  ticks grow, consumed 0 -> drain blocked
                     let q = queue.clone();
                     tokio::spawn(async move {
-                        let mut last = 0u64;
                         loop {
                             tokio::time::sleep(Duration::from_secs(3)).await;
-                            let c = q.consumed();
-                            if c != last {
-                                println!(
-                                    "[ciel-voice] playback: {c} samples played, peak {:.2}, queue {} pending",
-                                    q.peak(),
-                                    q.len()
-                                );
-                                last = c;
-                            }
+                            println!(
+                                "[ciel-voice] playback: pushed {} | consumed {} (ticks {}) | peak {:.2} | queue {} pending",
+                                q.pushed(),
+                                q.consumed(),
+                                q.ticks(),
+                                q.peak(),
+                                q.len()
+                            );
                         }
                     });
                 }
