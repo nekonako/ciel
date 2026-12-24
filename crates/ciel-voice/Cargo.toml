@@ -18,21 +18,6 @@ path = "src/main.rs"
 # (The in-process ciel-core engine is gone — one shared model instance for
 # voice, CLI and the avatar page.)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-# NOTE: use the `shared` link mode, not `static` (the default).
-# Reason: on Linux the prebuilt static sherpa-onnx/ONNX Runtime libs are
-# compiled with _GLIBCXX_USE_CXX11_ABI=0 (COW strings, GCC 11), while
-# llama.cpp is compiled with the new ABI (GCC 16). std::regex templates
-# (_Scanner<char>, _Compiler<char>, etc.) have IDENTICAL mangled names across
-# ABIs (the string type does not appear in their signatures), so the linker
-# merges weak symbols inconsistently: the constructor writes the 8-byte COW
-# layout while assignment code reads the 32-byte SSO layout -> std::bad_alloc
-# of ~94TB on the first regex compilation (json-schema-to-grammar.cpp).
-# With shared linking, sherpa's C++ code lives inside its own .so
-# (self-consistent) and no longer competes for symbols with llama.cpp in the
-# executable. macOS (libc++) and Windows (MSVC) are unaffected by this ABI
-# issue, but shared mode stays safe and consistent on every platform
-# (android/ios are always shared anyway).
-sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
 cpal = "0.15"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
@@ -47,3 +32,27 @@ futures-util = "0.3"
 bytes = "1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+# sherpa-onnx link mode, per platform:
+# - Linux: `shared`. The prebuilt static sherpa-onnx/ONNX Runtime libs are
+#   compiled with _GLIBCXX_USE_CXX11_ABI=0 (COW strings, GCC 11), while
+#   llama.cpp is compiled with the new ABI (GCC 16). std::regex templates
+#   (_Scanner<char>, _Compiler<char>, etc.) have IDENTICAL mangled names across
+#   ABIs (the string type does not appear in their signatures), so the linker
+#   merges weak symbols inconsistently: the constructor writes the 8-byte COW
+#   layout while assignment code reads the 32-byte SSO layout -> std::bad_alloc
+#   of ~94TB on the first regex compilation (json-schema-to-grammar.cpp).
+#   With shared linking, sherpa's C++ code lives inside its own .so
+#   (self-consistent) and no longer competes for symbols with llama.cpp in
+#   the executable.
+# - macOS/Windows: `static` (the crate default). Unaffected by the ABI issue
+#   above, and shared mode there additionally depends on a
+#   libsherpa-onnx-c-api.dylib whose rpath cargo/ld does not reliably embed
+#   ("dyld: Library not loaded ... no LC_RPATH's found"). Static gives a
+#   self-contained binary with no dylib at runtime.
+# (android/ios are always shared per the crate's own rules.)
+[target.'cfg(target_os = "linux")'.dependencies]
+sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sherpa-onnx = { version = "2.0.4", default-features = false }
