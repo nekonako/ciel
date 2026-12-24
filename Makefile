@@ -141,8 +141,18 @@ doctor: ## Show the pinned build environment + cache stats (wiring self-check)
 	@if command -v ccache >/dev/null; then ccache -s | grep -E "Cacheable|Hits:|Misses:|Cache size"; else echo "ccache: not installed"; fi
 	@if command -v sccache >/dev/null; then timeout 5 sccache --show-stats 2>/dev/null | grep -E "Compile requests executed|Cache hits |Cache misses |hits rate" || echo "sccache: server not running"; else echo "sccache: not installed"; fi
 
-test: ## Unit + integration tests (model-gated tests skip)
-	cargo test --workspace
+# `make test` hides the GPU by default: the unit/integration tests never need
+# a device, and a test process that initializes the CUDA driver intermittently
+# SIGSEGVs during driver teardown *after* every test passed (ggml-cuda shutdown
+# racing process exit — "CUDA error: driver shutting down"). Set TEST_GPU=1 to
+# run them with the GPU visible (e.g. CIEL_TEST_MODEL=... make test TEST_GPU=1).
+TEST_GPU ?= 0
+test: ## Unit + integration tests (model-gated tests skip; CPU-only unless TEST_GPU=1)
+	@if [ "$(TEST_GPU)" = "1" ]; then \
+	  cargo test --workspace; \
+	else \
+	  CUDA_VISIBLE_DEVICES= cargo test --workspace; \
+	fi
 
 check: ## cargo check across the workspace (all targets)
 	cargo check --workspace --all-targets
