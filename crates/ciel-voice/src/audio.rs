@@ -95,7 +95,8 @@ impl PlaybackQueue {
             q.extend(samples.iter().copied());
         }
         self.note_peak(samples);
-        self.pushed.fetch_add(samples.len() as u64, Ordering::Relaxed);
+        self.pushed
+            .fetch_add(samples.len() as u64, Ordering::Relaxed);
     }
 
     pub fn len(&self) -> usize {
@@ -109,7 +110,8 @@ impl PlaybackQueue {
     /// Pop up to `cap` queued samples into `out` (clear it first). Used by the
     /// speaker callback (with resampling) and by backend mode's virtual drain.
     pub fn drain_f32(&self, out: &mut Vec<f32>, cap: usize) {
-        self.ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ticks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut q) = self.inner.lock() {
             for _ in 0..cap {
                 match q.pop_front() {
@@ -273,7 +275,11 @@ fn feed(state: &Arc<Mutex<CaptureState>>, mono: &[f32], tx: &std::sync::mpsc::Se
     let Ok(mut st) = state.lock() else {
         return;
     };
-    let CaptureState { resampler, pending, gain } = &mut *st;
+    let CaptureState {
+        resampler,
+        pending,
+        gain,
+    } = &mut *st;
     let samples: Vec<f32> = if (*gain - 1.0).abs() > f32::EPSILON {
         mono.iter().map(|&s| (s * *gain).clamp(-1.0, 1.0)).collect()
     } else {

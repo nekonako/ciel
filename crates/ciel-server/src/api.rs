@@ -359,15 +359,25 @@ pub async fn chat_completions(
                 let history = state.sessions.history(id, budget);
                 let mut msgs: Vec<ChatMessage> = Vec::new();
                 if let Some(sys) = state.sessions.get(id).and_then(|s| s.system) {
-                    msgs.push(ChatMessage { role: Role::System, content: sys });
+                    msgs.push(ChatMessage {
+                        role: Role::System,
+                        content: sys,
+                    });
                 }
                 for m in history {
                     msgs.push(ChatMessage {
-                        role: if m.role == "assistant" { Role::Assistant } else { Role::User },
+                        role: if m.role == "assistant" {
+                            Role::Assistant
+                        } else {
+                            Role::User
+                        },
                         content: m.content,
                     });
                 }
-                msgs.push(ChatMessage { role: Role::User, content: user.clone() });
+                msgs.push(ChatMessage {
+                    role: Role::User,
+                    content: user.clone(),
+                });
                 messages = msgs;
                 Some(SessionTurn {
                     store: state.sessions.clone(),
@@ -1150,8 +1160,10 @@ pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Byt
     // Resolve the request against what is actually on disk: the exact path,
     // a `models/`-prefixed copy of it, an owner-omitted suffix, or a bare
     // file name all work, so any path `ciel ls` or `ciel pull` prints loads.
-    let candidates: Vec<String> =
-        collect_local_files(&state.models_dir).into_iter().map(|f| f.path).collect();
+    let candidates: Vec<String> = collect_local_files(&state.models_dir)
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
     let rel = match match_rel_path(&candidates, &req.file) {
         PathMatch::Exact(rel) | PathMatch::Unique(rel) => rel,
         PathMatch::Ambiguous(mut cands) => {
@@ -1240,7 +1252,10 @@ fn walk_gguf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<LocalF
         let Ok(meta) = entry.metadata() else { continue };
         if path.is_dir() {
             walk_gguf(root, &path, out);
-        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -1253,7 +1268,11 @@ fn walk_gguf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<LocalF
                 size: meta.len(),
                 modified: meta
                     .modified()
-                    .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+                    .map(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0)
+                    })
                     .unwrap_or(0),
             });
         }
@@ -1383,7 +1402,9 @@ async fn run_download(
 ) {
     let _guard = guard;
     let result: Result<(), String> = async {
-        let repo = repo.trim_start_matches("https://huggingface.co/").trim_matches('/');
+        let repo = repo
+            .trim_start_matches("https://huggingface.co/")
+            .trim_matches('/');
         let url = format!("https://huggingface.co/{}/resolve/main/{}", repo, file);
         // One subdirectory per repo so identical file names from different
         // repos never overwrite each other.
@@ -1396,7 +1417,9 @@ async fn run_download(
             .error_for_status()
             .map_err(|e| e.to_string())?;
         let total = resp.content_length().unwrap_or(0);
-        let mut f = tokio::fs::File::create(&out).await.map_err(|e| e.to_string())?;
+        let mut f = tokio::fs::File::create(&out)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut downloaded: u64 = 0;
         let mut last_sent: u64 = 0;
         let mut bytes = resp.bytes_stream();
@@ -1412,7 +1435,8 @@ async fn run_download(
                 let pct = (downloaded * 100)
                     .checked_div(total)
                     .map_or(0, |v| v.min(100));
-                let event = serde_json::json!({ "downloaded": downloaded, "total": total, "pct": pct });
+                let event =
+                    serde_json::json!({ "downloaded": downloaded, "total": total, "pct": pct });
                 let _ = tx.send(format!("event: progress\ndata: {event}\n\n")).await;
                 last_sent = downloaded;
             }
@@ -1452,11 +1476,7 @@ pub async fn download_model(
 ) -> Response {
     let repo = req.repo.trim().to_string();
     let file = req.file.trim().to_string();
-    if repo.is_empty()
-        || repo.starts_with('/')
-        || repo.contains("..")
-        || !valid_model_file(&file)
-    {
+    if repo.is_empty() || repo.starts_with('/') || repo.contains("..") || !valid_model_file(&file) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "repo required; file must be a .gguf file name" })),
@@ -1483,7 +1503,10 @@ pub async fn download_model(
         ReceiverStream::new(rx).map(|line| Ok::<_, std::io::Error>(axum::body::Bytes::from(line))),
     );
     (
-        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
         body,
     )
         .into_response()
@@ -1563,7 +1586,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/load", post(load_model))
         .route("/api/unload", post(unload_model))
         .route("/api/sessions", get(list_sessions))
-        .route("/api/sessions/{id}", get(get_session).delete(delete_session))
+        .route(
+            "/api/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
         .route("/api/sessions/{id}/clear", post(clear_session))
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -1666,7 +1692,10 @@ mod tests {
         ));
         // `models/` prefix from copy-pasted hints is tolerated
         assert!(matches!(
-            match_rel_path(&cands, "models/LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"),
+            match_rel_path(
+                &cands,
+                "models/LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"
+            ),
             PathMatch::Exact(_)
         ));
         // owner segment omitted
@@ -1680,7 +1709,10 @@ mod tests {
             PathMatch::Exact(_)
         ));
         // nothing
-        assert!(matches!(match_rel_path(&cands, "nope.gguf"), PathMatch::NotFound));
+        assert!(matches!(
+            match_rel_path(&cands, "nope.gguf"),
+            PathMatch::NotFound
+        ));
         assert!(matches!(match_rel_path(&cands, ""), PathMatch::NotFound));
     }
 

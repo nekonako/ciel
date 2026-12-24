@@ -10,7 +10,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let wav = std::env::args().nth(1).expect("usage: voice_probe <wav-16k> [url]");
+    let wav = std::env::args()
+        .nth(1)
+        .expect("usage: voice_probe <wav-16k> [url]");
     let url = std::env::args()
         .nth(2)
         .unwrap_or_else(|| "ws://127.0.0.1:8080/voice".into());
@@ -24,7 +26,11 @@ async fn main() -> anyhow::Result<()> {
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
         .collect();
-    println!("[probe] wav: {} samples ({:.2}s)", samples.len(), samples.len() as f64 / 16000.0);
+    println!(
+        "[probe] wav: {} samples ({:.2}s)",
+        samples.len(),
+        samples.len() as f64 / 16000.0
+    );
 
     let (ws, _) = connect_async(&url).await?;
     let (mut sink, mut stream) = ws.split();
@@ -88,7 +94,11 @@ async fn main() -> anyhow::Result<()> {
     if rate == 0 {
         rate = 22050;
     }
-    let rms = if audio_samples > 0 { (energy / audio_samples as f64).sqrt() } else { 0.0 };
+    let rms = if audio_samples > 0 {
+        (energy / audio_samples as f64).sqrt()
+    } else {
+        0.0
+    };
     println!(
         "[probe] RESULT audio_end={} frames={} samples={} @{}Hz dur={:.2}s rms_dB={:.1} peak={:.3}",
         saw_audio_end,

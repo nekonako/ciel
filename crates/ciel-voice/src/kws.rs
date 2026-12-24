@@ -17,8 +17,8 @@
 use std::path::Path;
 
 use sherpa_onnx::{
-    KeywordResult, KeywordSpotter, KeywordSpotterConfig, OnlineModelConfig,
-    OnlineStream, OnlineTransducerModelConfig,
+    KeywordResult, KeywordSpotter, KeywordSpotterConfig, OnlineModelConfig, OnlineStream,
+    OnlineTransducerModelConfig,
 };
 
 /// Default keyword-score threshold (sherpa's own default is 0.25 — too
@@ -59,7 +59,11 @@ impl KwsWake {
                 kws_dir.display()
             );
         }
-        let encoder = pick(kws_dir, "encoder-int8.onnx", &["encoder", "int8", "chunk-16"]);
+        let encoder = pick(
+            kws_dir,
+            "encoder-int8.onnx",
+            &["encoder", "int8", "chunk-16"],
+        );
         let decoder = pick(kws_dir, "decoder.onnx", &["decoder", "chunk-16"]);
         let joiner = pick(kws_dir, "joiner-int8.onnx", &["joiner", "int8", "chunk-16"]);
         let (Some(encoder), Some(decoder), Some(joiner)) = (encoder, decoder, joiner) else {
@@ -89,8 +93,9 @@ impl KwsWake {
         };
         config.keywords_buf = Some(keywords_buf);
         config.keywords_threshold = threshold;
-        let spotter = KeywordSpotter::create(&config)
-            .ok_or_else(|| anyhow::anyhow!("failed to create keyword spotter (check {kws_dir:?})"))?;
+        let spotter = KeywordSpotter::create(&config).ok_or_else(|| {
+            anyhow::anyhow!("failed to create keyword spotter (check {kws_dir:?})")
+        })?;
         Ok(Some(Self {
             spotter,
             keywords: wake_words.to_vec(),
@@ -117,6 +122,14 @@ impl KwsWake {
         while self.spotter.is_ready(stream) {
             self.spotter.decode(stream);
         }
+    }
+
+    /// Forget the dedupe record so the *next* detection of the same keyword
+    /// reports again. Callers must also drop and recreate the decoding
+    /// stream (see the /voice loop), otherwise sherpa keeps replaying the
+    /// old result.
+    pub fn reset(&mut self) {
+        self.last_hit = None;
     }
 
     /// Newest undelivered wake hit, or `None`.
@@ -153,10 +166,11 @@ fn pick(dir: &Path, want: &str, fragments: &[&str]) -> Option<std::path::PathBuf
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.extension().is_some_and(|x| x.eq_ignore_ascii_case("onnx"))
-                && fragments.iter().all(|f| {
-                    p.to_string_lossy().to_ascii_lowercase().contains(f)
-                })
+            p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("onnx"))
+                && fragments
+                    .iter()
+                    .all(|f| p.to_string_lossy().to_ascii_lowercase().contains(f))
         })
         .collect();
     found.sort();
@@ -188,7 +202,11 @@ fn levenshtein(a: &str, b: &str) -> usize {
     for (i, ca) in a.chars().enumerate() {
         let mut cur = vec![i + 1];
         for j in 0..b.len() {
-            cur.push((prev[j] + usize::from(ca != b[j])).min(cur[j] + 1).min(prev[j + 1] + 1));
+            cur.push(
+                (prev[j] + usize::from(ca != b[j]))
+                    .min(cur[j] + 1)
+                    .min(prev[j + 1] + 1),
+            );
         }
         prev = cur;
     }
@@ -248,11 +266,7 @@ pub fn build_keywords(
 /// Convenience: feed a whole buffer through a fresh stream and report the
 /// first wake hit, if any. Used by the selftest to check the detector
 /// against real synthesized audio.
-pub fn scan_buffer(
-    kws: &mut KwsWake,
-    samples: &[f32],
-    sample_rate: u32,
-) -> Option<KeywordResult> {
+pub fn scan_buffer(kws: &mut KwsWake, samples: &[f32], sample_rate: u32) -> Option<KeywordResult> {
     let stream = kws.stream();
     for chunk in samples.chunks(512) {
         stream.accept_waveform(sample_rate as i32, chunk);
@@ -272,10 +286,16 @@ mod tests {
 
     fn lex() -> Vec<(String, Vec<String>)> {
         vec![
-            ("test".into(), vec!["T".into(), "EH1".into(), "S".into(), "T".into()]),
+            (
+                "test".into(),
+                vec!["T".into(), "EH1".into(), "S".into(), "T".into()],
+            ),
             ("ciel".into(), vec!["S".into(), "IY1".into(), "L".into()]),
             ("cel".into(), vec!["S".into(), "EH1".into(), "L".into()]),
-            ("hello".into(), vec!["HH".into(), "AH0".into(), "L".into(), "OW1".into()]),
+            (
+                "hello".into(),
+                vec!["HH".into(), "AH0".into(), "L".into(), "OW1".into()],
+            ),
         ]
     }
 
@@ -283,7 +303,12 @@ mod tests {
     fn exact_word_resolves() {
         assert_eq!(
             resolve_word(&lex(), "test"),
-            Some(vec!["T".to_string(), "EH1".to_string(), "S".to_string(), "T".to_string()])
+            Some(vec![
+                "T".to_string(),
+                "EH1".to_string(),
+                "S".to_string(),
+                "T".to_string()
+            ])
         );
     }
 

@@ -47,7 +47,10 @@ fn resolve_asr_dir(base: &Path) -> PathBuf {
     // ("whisper-tiny" sorts before "whisper-turbo"), so rank by name instead.
     // Unknown names rank below the known ones and tie-break alphabetically.
     fn rank(p: &std::path::Path) -> (u8, bool, String) {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let quality: u8 = if name.contains("large") {
             0
         } else if name.contains("turbo") {

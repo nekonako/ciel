@@ -106,7 +106,6 @@ enum Out {
     Audio(Vec<u8>),
 }
 
-
 /// Build the `/voice` router. Merge it onto the main API router:
 /// `api::router(state).merge(voice::voice_router(state, settings))`.
 pub fn voice_router(state: SharedState, settings: VoiceSettings) -> Router {
@@ -182,7 +181,6 @@ async fn voice_socket(socket: WebSocket, state: SharedState, settings: Arc<Voice
     drop(audio_tx);
 }
 
-
 /// Little-endian f32 PCM bytes -> samples (the daemon sends 16 kHz mono).
 pub fn pcm_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
@@ -193,10 +191,7 @@ pub fn pcm_to_f32(bytes: &[u8]) -> Vec<f32> {
 
 /// Samples -> little-endian f32 PCM bytes.
 pub fn f32_to_pcm(samples: &[f32]) -> Vec<u8> {
-    samples
-        .iter()
-        .flat_map(|s| s.to_le_bytes())
-        .collect()
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
 }
 
 fn run_pipeline(
@@ -267,6 +262,9 @@ fn pipeline_loop(
     };
     let wake_gated = kws.is_some();
     let mut kws_stream = kws.as_ref().map(|k| k.stream());
+    // While TTS is speaking, the mic hears the assistant's own voice; wake
+    // hits from that echo must not open the gate (self-wake loop).
+    let mut tts_busy = false;
     let mut window: Vec<f32> = Vec::new();
     // Freshness of the last wake-word hit: a completed VAD segment is only
     // transcribed when a wake word fired within active_timeout_secs before it.
@@ -325,9 +323,20 @@ fn pipeline_loop(
                 s.accept_waveform(cfg.target_sample_rate as i32, &win);
                 k.decode_ready(s);
                 if let Some(res) = k.poll(s) {
-                    let now = Instant::now();
-                    tracing::info!(keyword = %res.keyword, json = %res.json, "kws wake hit");
-                    wake_recent = Some(now);
+                    if tts_busy {
+                        tracing::debug!(keyword = %res.keyword, "kws wake ignored (assistant speaking)");
+                    } else {
+                        let now = Instant::now();
+                        tracing::info!(keyword = %res.keyword, json = %res.json, "kws wake hit");
+                        wake_recent = Some(now);
+                        // Dedupe is per-detection, not per-keyword: sherpa
+                        // replays the same (keyword, tokens) result until the
+                        // stream is recreated, and KwsWake drops identical
+                        // tuples. Without this reset the wake word only ever
+                        // fires ONCE per connection.
+                        k.reset();
+                        kws_stream = Some(k.stream());
+                    }
                     if !was_listening {
                         was_listening = true;
                         emit(serde_json::json!({ "type": "state", "phase": "listening" }));
@@ -346,10 +355,7 @@ fn pipeline_loop(
                         .unwrap_or(false);
                     if !fresh {
                         let rms = rms_db(&utterance);
-                        tracing::info!(
-                            rms_db = rms,
-                            "segment ignored (no recent wake word)"
-                        );
+                        tracing::info!(rms_db = rms, "segment ignored (no recent wake word)");
                         // Tell the client when an audible segment was dropped
                         // for lack of a wake word, so the mute is diagnosable.
                         if rms > -45.0 {
@@ -380,9 +386,11 @@ fn pipeline_loop(
                     Ok(answer) if !answer.is_empty() => {
                         tracing::info!(%answer, "reply");
                         emit(serde_json::json!({ "type": "reply", "text": answer }));
+                        tts_busy = true;
                         if let Some(tts) = &tts {
                             speak(&answer, tts, settings, emit, emit_audio);
                         }
+                        tts_busy = false;
                     }
                     Ok(_) => {
                         emit(serde_json::json!({ "type": "error", "message": "empty answer" }));
@@ -420,7 +428,9 @@ fn generate_answer(
     }
 
     let sid = settings.session.clone();
-    state.sessions.set_system(&sid, settings.system_prompt.clone());
+    state
+        .sessions
+        .set_system(&sid, settings.system_prompt.clone());
     let budget = (state.n_ctx / 2).max(512) as usize;
     let history = state.sessions.history(&sid, budget);
     let mut messages: Vec<ChatMessage> = history

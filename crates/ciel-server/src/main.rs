@@ -136,7 +136,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         args.voice_wake.clone()
     };
-    let voice_wake = if voice_wake.is_empty() { vec!["ciel".to_string()] } else { voice_wake };
+    let voice_wake = if voice_wake.is_empty() {
+        vec!["ciel".to_string()]
+    } else {
+        voice_wake
+    };
     let voice_lang = args.voice_lang.or_else(|| fs.voice_lang.clone());
     let voice_session = args
         .voice_session
@@ -186,17 +190,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let kws_threshold = args.kws_threshold.or(fs.kws_threshold);
     let voice_settings = ciel_server::voice::VoiceSettings {
         models_dir: voice_models,
-        wake_words: if no_voice_wake { Vec::new() } else { voice_wake.clone() },
+        wake_words: if no_voice_wake {
+            Vec::new()
+        } else {
+            voice_wake.clone()
+        },
         kws_threshold,
         language: voice_lang,
         session: voice_session,
         ..Default::default()
     };
     let addr = format!("{host}:{port}");
-    let app = api::router(state.clone()).merge(ciel_server::voice::voice_router(
-        state,
-        voice_settings,
-    ));
+    let app =
+        api::router(state.clone()).merge(ciel_server::voice::voice_router(state, voice_settings));
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("[ciel] OpenAI-compatible API ready at http://{addr}/v1");

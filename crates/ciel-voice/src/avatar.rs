@@ -93,11 +93,17 @@ pub fn spawn(relay_url: String, local_speaker: bool) -> Bridge {
         .name("ciel-avatar-bridge".into())
         .spawn(move || bridge_main(relay_url, local_speaker, rx))
         .expect("spawn avatar bridge thread");
-    Bridge { tx, join: Some(join) }
+    Bridge {
+        tx,
+        join: Some(join),
+    }
 }
 
 fn bridge_main(relay_url: String, local_speaker: bool, rx: mpsc::Receiver<Outbox>) {
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             tracing::warn!(%e, "avatar bridge: tokio runtime failed, bridge disabled");
@@ -127,7 +133,9 @@ fn bridge_main(relay_url: String, local_speaker: bool, rx: mpsc::Receiver<Outbox
 /// instead of failing once per TTS job.
 struct RelayState {
     stream: Option<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
     >,
     failures: u32,
     next_attempt: Option<std::time::Instant>,
@@ -135,7 +143,11 @@ struct RelayState {
 
 impl RelayState {
     fn new() -> Self {
-        Self { stream: None, failures: 0, next_attempt: None }
+        Self {
+            stream: None,
+            failures: 0,
+            next_attempt: None,
+        }
     }
 
     /// True when we should try (re)connecting now; false while backing off.
@@ -170,7 +182,9 @@ fn deliver(
     state: &mut RelayState,
     job: &Outbox,
 ) {
-    let Some(msg) = build_outbox(job, local_speaker) else { return }; // empty audio: nothing to send
+    let Some(msg) = build_outbox(job, local_speaker) else {
+        return;
+    }; // empty audio: nothing to send
     let mut sent = false;
     while !sent {
         if state.stream.is_none() {
@@ -190,7 +204,9 @@ fn deliver(
                 }
             }
         }
-        let Some(ws) = state.stream.as_mut() else { return };
+        let Some(ws) = state.stream.as_mut() else {
+            return;
+        };
         match rt.block_on(ws.send(Message::text(msg.clone()))) {
             Ok(()) => sent = true,
             Err(e) => {
@@ -203,7 +219,9 @@ fn deliver(
 
 async fn connect(
     url: &str,
-) -> anyhow::Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+) -> anyhow::Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
     let (ws, _) = tokio_tungstenite::connect_async(url).await?;
     Ok(ws)
 }
@@ -225,16 +243,20 @@ fn build_message(job: &AvatarJob, local_speaker: bool) -> Option<String> {
     let wav = encode_wav(&job.samples, job.rate);
     let mut map = serde_json::Map::new();
     if let Some(expression) = &job.expression {
-        map.insert("expression".into(), serde_json::Value::String(expression.clone()));
+        map.insert(
+            "expression".into(),
+            serde_json::Value::String(expression.clone()),
+        );
     }
     if let Some(activity) = &job.activity {
-        map.insert("activity".into(), serde_json::Value::String(activity.clone()));
+        map.insert(
+            "activity".into(),
+            serde_json::Value::String(activity.clone()),
+        );
     }
     map.insert(
         "playback".into(),
-        serde_json::Value::String(
-            if local_speaker { "local" } else { "remote" }.into(),
-        ),
+        serde_json::Value::String(if local_speaker { "local" } else { "remote" }.into()),
     );
     map.insert(
         "tts".into(),
@@ -325,7 +347,8 @@ mod tests {
             expression: None,
             activity: None,
         };
-        let v: serde_json::Value = serde_json::from_str(&build_message(&job, true).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&build_message(&job, true).unwrap()).unwrap();
         assert!(v.get("expression").is_none());
         assert!(v.get("activity").is_none());
         assert_eq!(v["playback"], "local");

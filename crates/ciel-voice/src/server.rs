@@ -42,7 +42,11 @@ impl ServerBrain {
             .read_timeout(Duration::from_secs(120))
             .build()
             .context("building HTTP client")?;
-        Ok(Self { http, url, session: session.to_string() })
+        Ok(Self {
+            http,
+            url,
+            session: session.to_string(),
+        })
     }
 
     pub fn url(&self) -> &str {
@@ -63,8 +67,7 @@ impl ServerBrain {
             .await
             .with_context(|| format!("cannot reach ciel-server at {}", self.url))?;
         let v: Value = resp.json().await.context("reading /health")?;
-        Ok(v
-            .get("model")
+        Ok(v.get("model")
             .and_then(Value::as_str)
             .map(str::to_string)
             .filter(|m| !m.is_empty()))
@@ -101,7 +104,11 @@ impl ServerBrain {
             return Err(anyhow!("server returned {status}: {}", text.trim()));
         }
         let stream: BoxStream = Box::pin(resp.bytes_stream());
-        Ok(SseStream { stream: Some(stream), buf: Vec::new(), done: false })
+        Ok(SseStream {
+            stream: Some(stream),
+            buf: Vec::new(),
+            done: false,
+        })
     }
 
     /// One-shot question (no streaming) — used by `ciel-voice selftest`.
@@ -126,7 +133,9 @@ impl ServerBrain {
         if !status.is_success() {
             return Err(anyhow!(
                 "server returned {status}: {}",
-                v.pointer("/error/message").and_then(Value::as_str).unwrap_or("?")
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
             ));
         }
         v.pointer("/choices/0/message/content")
@@ -136,9 +145,8 @@ impl ServerBrain {
     }
 }
 
-type BoxStream = std::pin::Pin<
-    Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin + Send>,
->;
+type BoxStream =
+    std::pin::Pin<Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin + Send>>;
 
 /// Incremental SSE reader over a streaming chat response.
 pub struct SseStream {
@@ -264,6 +272,9 @@ mod tests {
         // A truncated (mid-JSON) event is dropped, never passed through raw:
         // next_piece flushes on stream close, and echoing garbage to the TTS
         // would be worse than losing the tail of a cut-off response.
-        assert_eq!(flush_content(b"data: {\"choices\":[{\"delta\":{\"cont"), None);
+        assert_eq!(
+            flush_content(b"data: {\"choices\":[{\"delta\":{\"cont"),
+            None
+        );
     }
 }

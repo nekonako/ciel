@@ -328,7 +328,10 @@ mod tests {
         let wake = vec!["ciel".to_string(), "ciel".to_string()];
         // Regression: a one-token transcript used to panic on tokens[0..2].
         assert_eq!(strip_wake_words("ciel", &wake), ("ciel".into(), false));
-        assert_eq!(strip_wake_words("\u{30b7}\u{30fc}\u{30eb}", &wake), ("\u{30b7}\u{30fc}\u{30eb}".into(), false));
+        assert_eq!(
+            strip_wake_words("\u{30b7}\u{30fc}\u{30eb}", &wake),
+            ("\u{30b7}\u{30fc}\u{30eb}".into(), false)
+        );
     }
 
     #[test]

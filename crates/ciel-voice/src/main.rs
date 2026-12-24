@@ -268,7 +268,10 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
     let ws_url = args.ws_url.take().or_else(|| file.ws_url.clone());
     let device = args.device.take().or_else(|| file.device.clone());
-    let speaker_device = args.speaker_device.take().or_else(|| file.speaker_device.clone());
+    let speaker_device = args
+        .speaker_device
+        .take()
+        .or_else(|| file.speaker_device.clone());
     let mic_gain = args.mic_gain.or(file.mic_gain).unwrap_or(1.0);
     let no_speaker = args.no_speaker || file.no_speaker.unwrap_or(false);
     let avatar = args.avatar.take().or_else(|| file.avatar_url());
@@ -538,10 +541,16 @@ async fn run(mut args: RunArgs, file: &VoiceSection) -> anyhow::Result<()> {
         .or_else(|| file.models_dir.clone())
         .unwrap_or_else(|| "models/voice".into());
     let device = args.device.take().or_else(|| file.device.clone());
-    let speaker_device = args.speaker_device.take().or_else(|| file.speaker_device.clone());
+    let speaker_device = args
+        .speaker_device
+        .take()
+        .or_else(|| file.speaker_device.clone());
     let no_speaker = args.no_speaker || file.no_speaker.unwrap_or(false);
     let avatar = args.avatar.take().or_else(|| file.avatar_url());
-    let system_prompt = args.system_prompt.take().or_else(|| file.system_prompt.clone());
+    let system_prompt = args
+        .system_prompt
+        .take()
+        .or_else(|| file.system_prompt.clone());
     let mut wake_word = std::mem::take(&mut args.wake_word);
     if wake_word.is_empty() {
         wake_word = file.wake_words.clone();
@@ -636,7 +645,10 @@ fn say(mut args: SayArgs, file: &VoiceSection) -> anyhow::Result<()> {
         .take()
         .or_else(|| file.models_dir.clone())
         .unwrap_or_else(|| "models/voice".into());
-    let speaker_device = args.speaker_device.take().or_else(|| file.speaker_device.clone());
+    let speaker_device = args
+        .speaker_device
+        .take()
+        .or_else(|| file.speaker_device.clone());
     let avatar = args.avatar.take().or_else(|| file.avatar_url());
     let cfg = base_config(&models_dir);
     let tts = Tts::new(&cfg.models.tts_dir, 2)?;
@@ -739,7 +751,9 @@ fn listen(mut args: ListenArgs, file: &VoiceSection) -> anyhow::Result<()> {
             Some(k)
         }
         Ok(None) => {
-            println!("[ciel-voice] kws: not installed (make voice-models) — using whisper wake scan");
+            println!(
+                "[ciel-voice] kws: not installed (make voice-models) — using whisper wake scan"
+            );
             None
         }
         Err(e) => {
@@ -749,7 +763,12 @@ fn listen(mut args: ListenArgs, file: &VoiceSection) -> anyhow::Result<()> {
     };
     let mut kws_stream = kws.as_ref().map(|k| k.stream());
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    let mic = Mic::start(device.as_deref(), cfg.target_sample_rate, mic_tx, cfg.mic_gain)?;
+    let mic = Mic::start(
+        device.as_deref(),
+        cfg.target_sample_rate,
+        mic_tx,
+        cfg.mic_gain,
+    )?;
 
     let deadline = if args.duration > 0 {
         Some(Instant::now() + Duration::from_secs(args.duration))
@@ -832,7 +851,10 @@ async fn doctor(mut args: DoctorArgs, file: &VoiceSection) -> anyhow::Result<()>
             println!("[models] {what}: ok");
         } else {
             *problems += 1;
-            println!("[models] {what}: MISSING ({}) — run: make voice-models", p.display());
+            println!(
+                "[models] {what}: MISSING ({}) — run: make voice-models",
+                p.display()
+            );
         }
     }
     let m = &cfg.models;
@@ -849,34 +871,55 @@ async fn doctor(mut args: DoctorArgs, file: &VoiceSection) -> anyhow::Result<()>
             .find(|p| p.is_file())
             .unwrap_or_else(|| m.asr_dir.join(names[0]))
     };
-    ok("asr encoder", &pick(&["encoder-int8.onnx", "encoder.onnx"]), &mut problems);
-    ok("asr decoder", &pick(&["decoder-int8.onnx", "decoder.onnx"]), &mut problems);
-    ok("asr tokens.txt", &m.asr_dir.join("tokens.txt"), &mut problems);
+    ok(
+        "asr encoder",
+        &pick(&["encoder-int8.onnx", "encoder.onnx"]),
+        &mut problems,
+    );
+    ok(
+        "asr decoder",
+        &pick(&["decoder-int8.onnx", "decoder.onnx"]),
+        &mut problems,
+    );
+    ok(
+        "asr tokens.txt",
+        &m.asr_dir.join("tokens.txt"),
+        &mut problems,
+    );
     // Tts::new prefers model.onnx but falls back to any .onnx in the dir
     // (e.g. a raw vits-ljs.onnx drop), so doctor must accept the same set.
     let model_onnx = m.tts_dir.join("model.onnx");
     if model_onnx.is_file() {
         ok("tts model", &model_onnx, &mut problems);
     } else {
-        let any_onnx = std::fs::read_dir(&m.tts_dir)
-            .ok()
-            .and_then(|rd| {
-                rd.filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("onnx")))
-            });
+        let any_onnx = std::fs::read_dir(&m.tts_dir).ok().and_then(|rd| {
+            rd.filter_map(Result::ok).map(|e| e.path()).find(|p| {
+                p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("onnx"))
+            })
+        });
         match any_onnx {
             Some(p) => println!("[models] tts model: ok ({})", p.display()),
             None => {
                 problems += 1;
-                println!("[models] tts model: no .onnx found in {}", m.tts_dir.display());
+                println!(
+                    "[models] tts model: no .onnx found in {}",
+                    m.tts_dir.display()
+                );
             }
         }
     }
-    ok("tts tokens.txt", &m.tts_dir.join("tokens.txt"), &mut problems);
+    ok(
+        "tts tokens.txt",
+        &m.tts_dir.join("tokens.txt"),
+        &mut problems,
+    );
 
     // 2. wake words currently in effect
-    println!("[wake] active wake words: {:?} (override with --wake-word on run/listen)", cfg.wake_words);
+    println!(
+        "[wake] active wake words: {:?} (override with --wake-word on run/listen)",
+        cfg.wake_words
+    );
     let kws_dir = m.kws_dir();
     match ciel_voice::kws::KwsWake::load(&kws_dir, &cfg.wake_words, cfg.kws_threshold) {
         Ok(Some(_)) => println!("[kws] streaming wake-word detector: ok ({})", kws_dir.display()),
@@ -890,18 +933,29 @@ async fn doctor(mut args: DoctorArgs, file: &VoiceSection) -> anyhow::Result<()>
     //    silence — the classic macOS microphone-permission trap)
     let host = cpal::default_host();
     match host.default_input_device() {
-        Some(d) => println!("[audio] default input: {}", d.name().unwrap_or_else(|_| "?".into())),
+        Some(d) => println!(
+            "[audio] default input: {}",
+            d.name().unwrap_or_else(|_| "?".into())
+        ),
         None => println!("[audio] default input: NONE — no microphone visible to this machine"),
     }
     match host.default_output_device() {
-        Some(d) => println!("[audio] default output: {}", d.name().unwrap_or_else(|_| "?".into())),
+        Some(d) => println!(
+            "[audio] default output: {}",
+            d.name().unwrap_or_else(|_| "?".into())
+        ),
         None => {
             problems += 1;
             println!("[audio] default output: NONE — TTS would have nowhere to play");
         }
     }
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    match Mic::start(cfg.mic_device.as_deref(), cfg.target_sample_rate, mic_tx, 1.0) {
+    match Mic::start(
+        cfg.mic_device.as_deref(),
+        cfg.target_sample_rate,
+        mic_tx,
+        1.0,
+    ) {
         Ok(_mic) => {
             let deadline = Instant::now() + Duration::from_millis(1500);
             let (mut n, mut sum) = (0usize, 0f64);
@@ -915,7 +969,9 @@ async fn doctor(mut args: DoctorArgs, file: &VoiceSection) -> anyhow::Result<()>
             }
             let rms = if n > 0 { (sum / n as f64).sqrt() } else { 0.0 };
             if n == 0 {
-                println!("[mic] probe: no samples in 1.5s — the input device opens but stays silent");
+                println!(
+                    "[mic] probe: no samples in 1.5s — the input device opens but stays silent"
+                );
             } else if rms < 1e-4 {
                 problems += 1;
                 println!("[mic] probe: device delivers SILENCE (rms {rms:.6}) — on macOS grant microphone permission to the terminal (System Settings > Privacy & Security > Microphone), or pick another device with --device");
@@ -1074,7 +1130,8 @@ fn selftest(mut args: SelftestArgs, file: &VoiceSection) -> anyhow::Result<()> {
     //     detector the daemon actually uses when models/voice/kws exists).
     //     Feeds chunk-by-chunk and polls after every batch, exactly like the
     //     live loop, so a mid-buffer hit is caught.
-    match ciel_voice::kws::KwsWake::load(&cfg.models.kws_dir(), &cfg.wake_words, cfg.kws_threshold) {
+    match ciel_voice::kws::KwsWake::load(&cfg.models.kws_dir(), &cfg.wake_words, cfg.kws_threshold)
+    {
         Ok(Some(mut kws)) => {
             let t0 = Instant::now();
             match ciel_voice::kws::scan_buffer(&mut kws, &speech, cfg.target_sample_rate) {
@@ -1084,7 +1141,10 @@ fn selftest(mut args: SelftestArgs, file: &VoiceSection) -> anyhow::Result<()> {
                     res.json,
                     t0.elapsed()
                 ),
-                None => println!("[kws] NO wake hit on synthesized audio — wake detection would fail ({:?})", t0.elapsed()),
+                None => println!(
+                    "[kws] NO wake hit on synthesized audio — wake detection would fail ({:?})",
+                    t0.elapsed()
+                ),
             }
         }
         Ok(None) => println!("[kws] skipped — no kws model (run: make voice-models)"),
@@ -1094,7 +1154,9 @@ fn selftest(mut args: SelftestArgs, file: &VoiceSection) -> anyhow::Result<()> {
     // 6. optional full loop against a running ciel-server (question -> answer
     //    -> TTS -> second wav)
     if let Some(url) = &args.server {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let brain = ServerBrain::new(url, &session)?;
         match rt.block_on(brain.health()) {
             Ok(Some(model)) => println!("[server] model: {model}"),
@@ -1107,11 +1169,8 @@ fn selftest(mut args: SelftestArgs, file: &VoiceSection) -> anyhow::Result<()> {
         } else {
             transcript.clone()
         };
-        let answer = rt.block_on(brain.ask(
-            &cfg.system_prompt,
-            &question,
-            cfg.max_answer_tokens,
-        ))?;
+        let answer =
+            rt.block_on(brain.ask(&cfg.system_prompt, &question, cfg.max_answer_tokens))?;
         println!("[server] answer: {answer:?}");
 
         let (samples2, rate2) = tts.synthesize(answer.trim(), cfg.tts_sid, cfg.tts_speed)?;

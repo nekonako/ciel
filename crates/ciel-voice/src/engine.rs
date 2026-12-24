@@ -292,7 +292,10 @@ fn pipeline_main(
         .expect("spawn tts thread");
 
     // ---- Server-bridge runtime (HTTP streaming to ciel-server) --------------
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             emit(
@@ -321,7 +324,9 @@ fn pipeline_main(
             Some(k)
         }
         Ok(None) => {
-            tracing::info!("kws model not installed — wake word relies on the whisper transcript scan");
+            tracing::info!(
+                "kws model not installed — wake word relies on the whisper transcript scan"
+            );
             None
         }
         Err(e) => {
@@ -447,8 +452,15 @@ fn pipeline_main(
                                 let utterance = seg.samples().to_vec();
                                 vad.pop();
                                 handle_utterance(
-                                    &utterance, &cfg, &asr, &mut state, &tts_tx, &rt,
-                                    &brain, &events, avatar_tx.as_ref(),
+                                    &utterance,
+                                    &cfg,
+                                    &asr,
+                                    &mut state,
+                                    &tts_tx,
+                                    &rt,
+                                    &brain,
+                                    &events,
+                                    avatar_tx.as_ref(),
                                 );
                             }
                         }
@@ -595,28 +607,26 @@ fn think_and_speak(
         let _ = tx.send(Outbox::activity("voice", "thinking"));
     }
 
-    let mut stream = match rt.block_on(brain.start_stream(
-        &cfg.system_prompt,
-        &question,
-        cfg.max_answer_tokens,
-    )) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(error = %e, "chat request to ciel-server failed");
-            emit(
-                events,
-                VoiceEvent::Error {
-                    message: format!("server: {e}"),
-                },
-            );
-            state.phase = Phase::Idle;
-            emit(events, VoiceEvent::State { phase: state.phase });
-            if let Some(tx) = avatar_tx {
-                let _ = tx.send(Outbox::activity("voice", "idle"));
+    let mut stream =
+        match rt.block_on(brain.start_stream(&cfg.system_prompt, &question, cfg.max_answer_tokens))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "chat request to ciel-server failed");
+                emit(
+                    events,
+                    VoiceEvent::Error {
+                        message: format!("server: {e}"),
+                    },
+                );
+                state.phase = Phase::Idle;
+                emit(events, VoiceEvent::State { phase: state.phase });
+                if let Some(tx) = avatar_tx {
+                    let _ = tx.send(Outbox::activity("voice", "idle"));
+                }
+                return;
             }
-            return;
-        }
-    };
+        };
 
     let mut buf = String::new();
     let mut spoken_any = false;
