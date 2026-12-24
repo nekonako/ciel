@@ -28,5 +28,8 @@ Thumbs.db
 # Logs
 *.log
 
+# Assistant stack runtime (pid + log files)
+run/
+
 # Local agent rule set (kept out of the repo on purpose)
 .clanker/

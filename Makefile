@@ -21,6 +21,11 @@
 #   make avatar-e2e      headless avatar e2e (spawns its own dev server)
 #   make say SAY="..."   synthesize text; AVATAR=1 to also drive the relay
 #
+# Unified assistant (one command):
+#   make assistant        boot server + voice daemon + avatar relay + page
+#   make assistant-stop   stop the whole stack (pid/log files in run/assistant/)
+#   make assistant-status show what is running
+#
 
 MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 PORT ?= 8080
@@ -121,7 +126,8 @@ endif
 
 .PHONY: help doctor test check e2e smoke verify release serve get cli run \
        voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run say \
-       avatar-install avatar-server avatar-dev avatar-e2e
+       avatar-install avatar-server avatar-dev avatar-e2e \
+       assistant assistant-stop assistant-status
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*?## "}; /^[a-zA-Z_-]+:.*?## /{printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST) | sort
@@ -236,8 +242,21 @@ voice-status: voice ## Query a running voice daemon over its WebSocket
 voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop, 0 = until Ctrl-C)
 	./target/debug/ciel-voice listen --models-dir $(VOICE_MODELS) --duration $(LISTEN_SECS)
 
-voice-run: voice ## Full voice daemon: mic + speaker + wake word (VOICE_EXTRA="--avatar" etc.)
-	./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) --model $(MODEL) $(VOICE_EXTRA)
+# The daemon's brain is the server (one model instance, shared "ciel"
+# session): --server-url wires it in. Override with e.g.
+# VOICE_EXTRA="--server-url http://127.0.0.1:9090 --ws-port 8770".
+VOICE_EXTRA ?= --server-url $(URL) --avatar
+voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server)
+	./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(VOICE_EXTRA)
+
+# ---------- unified assistant ----------
+
+assistant: release voice avatar-install ## Boot the whole stack: server + voice + avatar relay + page (ASSISTANT_GPU=0/1 overrides GPU auto-detect)
+	@GPU=$(ASSISTANT_GPU) MODEL=$(MODEL) PORT=$(PORT) VOICE_MODELS=$(VOICE_MODELS) scripts/assistant.sh
+assistant-stop: ## Stop everything `make assistant` started
+	@scripts/assistant-stop.sh
+assistant-status: ## Show the assistant stack status
+	@scripts/assistant.sh --status
 
 say: voice ## Synthesize text: make say SAY="halo dunia" [SAY_OUT=x.wav] [AVATAR=1]
 	./target/debug/ciel-voice say "$(SAY)" --models-dir $(VOICE_MODELS) \
