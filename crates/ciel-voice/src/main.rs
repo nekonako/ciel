@@ -102,6 +102,12 @@ struct RunArgs {
     /// speech should sit above ~-40 dB.
     #[arg(long, default_value_t = 1.0, value_name = "X")]
     mic_gain: f32,
+    /// Minimum KWS wake-word score (0-1). The streaming keyword-spotting
+    /// model is far more reliable than scanning whisper transcripts, but on
+    /// noisy mics a higher threshold (0.15-0.25) reduces false wake-ups;
+    /// lower it (0.01) if a quiet mic never wakes. Default 0.05.
+    #[arg(long, value_name = "F")]
+    kws_threshold: Option<f32>,
 }
 
 #[derive(clap::Args)]
@@ -147,6 +153,9 @@ struct ListenArgs {
     /// Digital mic pre-amplification (see `run --mic-gain`).
     #[arg(long, default_value_t = 1.0, value_name = "X")]
     mic_gain: f32,
+    /// Minimum KWS wake-word score (see `run --kws-threshold`).
+    #[arg(long, value_name = "F")]
+    kws_threshold: Option<f32>,
 }
 
 #[derive(clap::Args)]
@@ -166,6 +175,13 @@ struct DoctorArgs {
 struct SelftestArgs {
     #[arg(long, default_value = "models/voice")]
     models_dir: PathBuf,
+    /// Wake word(s) to test, repeatable (same as `run --wake-word`).
+    #[arg(long = "wake-word", value_name = "WORD")]
+    wake_word: Vec<String>,
+    /// Minimum KWS wake score (same as `run --kws-threshold`). Lower it to
+    /// see whether a miss is borderline (score just under the default 0.25).
+    #[arg(long, value_name = "F")]
+    kws_threshold: Option<f32>,
     /// Text synthesized in step 1 (contains the wake words).
     #[arg(long, default_value = "ciel ciel this is a voice test")]
     text: String,
@@ -236,6 +252,9 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     }
     if let Some(l) = args.language {
         cfg.asr_language = Some(l);
+    }
+    if let Some(t) = args.kws_threshold {
+        cfg.kws_threshold = t;
     }
     cfg.mic_gain = args.mic_gain;
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
@@ -357,6 +376,9 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
     if let Some(l) = args.language {
         cfg.asr_language = Some(l);
     }
+    if let Some(t) = args.kws_threshold {
+        cfg.kws_threshold = t;
+    }
     cfg.mic_gain = args.mic_gain;
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
     println!(
@@ -367,6 +389,26 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
     );
     let vad = ciel_voice::engine::make_vad(&cfg)?;
     let asr = Asr::new(&cfg.models.asr_dir, cfg.asr_language.as_deref(), 2)?;
+    // Streaming wake-word detector (optional; falls back to the whisper scan).
+    let mut kws = match ciel_voice::kws::KwsWake::load(
+        &cfg.models.kws_dir(),
+        &cfg.wake_words,
+        cfg.kws_threshold,
+    ) {
+        Ok(Some(k)) => {
+            println!("[ciel-voice] kws: loaded (threshold {})", cfg.kws_threshold);
+            Some(k)
+        }
+        Ok(None) => {
+            println!("[ciel-voice] kws: not installed (make voice-models) — using whisper wake scan");
+            None
+        }
+        Err(e) => {
+            println!("[ciel-voice] kws: load failed ({e}) — using whisper wake scan");
+            None
+        }
+    };
+    let mut kws_stream = kws.as_ref().map(|k| k.stream());
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
     let mic = Mic::start(args.device.as_deref(), cfg.target_sample_rate, mic_tx, cfg.mic_gain)?;
 
@@ -388,6 +430,14 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
                 while window.len() >= 512 {
                     let win: Vec<f32> = window.drain(..512).collect();
                     vad.accept_waveform(&win);
+                    // Streaming KWS: report wake hits as soon as they happen.
+                    if let (Some(k), Some(s)) = (&mut kws, kws_stream.as_mut()) {
+                        s.accept_waveform(cfg.target_sample_rate as i32, &win);
+                        k.decode_ready(s);
+                        if let Some(res) = k.poll(s) {
+                            println!(">>> [KWS WAKE] {}  ({})", res.keyword, res.json);
+                        }
+                    }
                     while let Some(seg) = vad.front() {
                         let speech = seg.samples().to_vec();
                         vad.pop();
@@ -476,6 +526,14 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
 
     // 2. wake words currently in effect
     println!("[wake] active wake words: {:?} (override with --wake-word on run/listen)", cfg.wake_words);
+    let kws_dir = m.kws_dir();
+    match ciel_voice::kws::KwsWake::load(&kws_dir, &cfg.wake_words, cfg.kws_threshold) {
+        Ok(Some(_)) => println!("[kws] streaming wake-word detector: ok ({})", kws_dir.display()),
+        Ok(None) => println!(
+            "[kws] streaming wake-word detector: NOT INSTALLED — wake matching falls back to whisper transcripts (run: make voice-models)"
+        ),
+        Err(e) => println!("[kws] streaming wake-word detector: BROKEN ({e})"),
+    }
 
     // 3. audio devices + a live mic level probe (a device can open yet deliver
     //    silence — the classic macOS microphone-permission trap)
@@ -570,7 +628,13 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
 // ---------- selftest ----------
 
 fn selftest(args: SelftestArgs) -> anyhow::Result<()> {
-    let cfg = base_config(&args.models_dir);
+    let mut cfg = base_config(&args.models_dir);
+    if !args.wake_word.is_empty() {
+        cfg.wake_words = args.wake_word;
+    }
+    if let Some(t) = args.kws_threshold {
+        cfg.kws_threshold = t;
+    }
     println!("== ciel-voice selftest ==");
 
     // 1. TTS: text -> wav
@@ -639,6 +703,27 @@ fn selftest(args: SelftestArgs) -> anyhow::Result<()> {
     // 5. wake word
     let (remainder, matched) = text::strip_wake_words(&transcript, &cfg.wake_words);
     println!("[wake] matched={matched} remainder={remainder:?}");
+
+    // 5b. streaming KWS wake detection on the same synthesized audio (the
+    //     detector the daemon actually uses when models/voice/kws exists).
+    //     Feeds chunk-by-chunk and polls after every batch, exactly like the
+    //     live loop, so a mid-buffer hit is caught.
+    match ciel_voice::kws::KwsWake::load(&cfg.models.kws_dir(), &cfg.wake_words, cfg.kws_threshold) {
+        Ok(Some(mut kws)) => {
+            let t0 = Instant::now();
+            match ciel_voice::kws::scan_buffer(&mut kws, &speech, cfg.target_sample_rate) {
+                Some(res) => println!(
+                    "[kws] wake hit on synthesized audio: keyword={:?} score_json={} in {:?}",
+                    res.keyword,
+                    res.json,
+                    t0.elapsed()
+                ),
+                None => println!("[kws] NO wake hit on synthesized audio — wake detection would fail ({:?})", t0.elapsed()),
+            }
+        }
+        Ok(None) => println!("[kws] skipped — no kws model (run: make voice-models)"),
+        Err(e) => println!("[kws] skipped — load failed: {e}"),
+    }
 
     // 6. optional full loop against a running ciel-server (question -> answer
     //    -> TTS -> second wav)

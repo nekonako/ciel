@@ -16,6 +16,7 @@ use crate::audio::{Mic, PlaybackQueue, Speaker};
 use crate::avatar::{self, AvatarJob, Outbox};
 use crate::config::VoiceConfig;
 use crate::events::{Command, Phase, VoiceEvent};
+use crate::kws::KwsWake;
 use crate::server::ServerBrain;
 use crate::stt::Asr;
 use crate::text;
@@ -117,6 +118,10 @@ enum TtsJob {
 struct State {
     phase: Phase,
     active_deadline: Option<Instant>,
+    /// Set when the streaming keyword spotter just fired; consumed by the
+    /// next utterance so a wake word and the following command (even in
+    /// separate VAD segments) are treated as one exchange.
+    kws_hit: Option<Instant>,
 }
 
 fn emit(events: &broadcast::Sender<VoiceEvent>, ev: VoiceEvent) {
@@ -301,9 +306,35 @@ fn pipeline_main(
     };
 
     // ---- main loop -----------------------------------------------------------
+    // ---- Wake-word keyword spotter (optional) -------------------------------
+    // When models/voice/kws is installed, a small streaming KWS model detects
+    // the wake word directly from the audio in real time. The whisper-based
+    // transcript scan stays as a fallback (and for the command that follows
+    // the wake), but it is no longer the primary wake detector: whisper
+    // routinely mishears short words, which made wake detection flaky.
+    let mut kws = match KwsWake::load(&cfg.models.kws_dir(), &cfg.wake_words, cfg.kws_threshold) {
+        Ok(Some(k)) => {
+            tracing::info!(
+                threshold = cfg.kws_threshold,
+                "kws wake-word detector loaded"
+            );
+            Some(k)
+        }
+        Ok(None) => {
+            tracing::info!("kws model not installed — wake word relies on the whisper transcript scan");
+            None
+        }
+        Err(e) => {
+            tracing::error!(%e, "kws failed to load — falling back to the whisper transcript scan");
+            None
+        }
+    };
+    let mut kws_stream: Option<sherpa_onnx::OnlineStream> = kws.as_ref().map(|k| k.stream());
+
     let mut state = State {
         phase: Phase::Idle,
         active_deadline: None,
+        kws_hit: None,
     };
     emit(&events, VoiceEvent::State { phase: state.phase });
     let mut vad_window: Vec<f32> = Vec::new();
@@ -363,6 +394,12 @@ fn pipeline_main(
                     while mic_rx.try_recv().is_ok() {}
                     vad_window.clear();
                     vad.clear();
+                    // Fresh KWS stream: the tail of the assistant's own voice
+                    // (or anything buffered before the gate) must not be able
+                    // to trigger a false wake.
+                    if let Some(k) = &kws {
+                        kws_stream = Some(k.stream());
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -382,6 +419,30 @@ fn pipeline_main(
                         while vad_window.len() >= 512 {
                             let win: Vec<f32> = vad_window.drain(..512).collect();
                             vad.accept_waveform(&win);
+                            // Streaming wake detection on the same frames.
+                            if let (Some(k), Some(s)) = (&mut kws, kws_stream.as_mut()) {
+                                s.accept_waveform(cfg.target_sample_rate as i32, &win);
+                                k.decode_ready(s);
+                                if let Some(res) = k.poll(s) {
+                                    let now = Instant::now();
+                                    tracing::info!(
+                                        keyword = %res.keyword,
+                                        json = %res.json,
+                                        "kws wake hit"
+                                    );
+                                    state.kws_hit = Some(now);
+                                    if matches!(state.phase, Phase::Idle | Phase::Active) {
+                                        state.phase = Phase::Active;
+                                        state.active_deadline = Some(
+                                            now + Duration::from_secs(cfg.active_timeout_secs),
+                                        );
+                                        emit(&events, VoiceEvent::State { phase: state.phase });
+                                        tracing::info!(
+                                            "wake word detected (kws) — active window armed, speak your command"
+                                        );
+                                    }
+                                }
+                            }
                             while let Some(seg) = vad.front() {
                                 let utterance = seg.samples().to_vec();
                                 vad.pop();
@@ -453,9 +514,17 @@ fn handle_utterance(
     );
 
     let (remainder, matched) = text::strip_wake_words(&transcript, &cfg.wake_words);
-    tracing::debug!(matched, remainder = %remainder, "wake-word scan");
+    // A streaming KWS hit arms the active window the moment the wake word is
+    // spoken; this flag means "the hit that armed this window belongs to the
+    // utterance we just heard". Consume it either way.
+    let kws_recent = state.kws_hit.take().is_some();
+    let word_count = transcript.split_whitespace().count();
+    // A short utterance right after a KWS hit is the wake word itself (the
+    // wake phrase and the command usually arrive as separate VAD segments).
+    let bare_wake = matched || (kws_recent && word_count <= 2);
+    tracing::debug!(matched, kws_recent, remainder = %remainder, "wake scan");
     let command = match state.phase {
-        Phase::Idle if matched => {
+        Phase::Idle if matched || kws_recent => {
             if remainder.is_empty() {
                 // bare wake word: arm the active window
                 state.phase = Phase::Active;
@@ -471,8 +540,15 @@ fn handle_utterance(
             remainder
         }
         Phase::Active => {
-            if matched && !remainder.is_empty() {
+            if !remainder.is_empty() {
+                // wake phrase inside this utterance -> everything after it
                 remainder
+            } else if bare_wake {
+                // bare wake word while already active: (re-)arm and wait
+                state.active_deadline =
+                    Some(Instant::now() + Duration::from_secs(cfg.active_timeout_secs));
+                tracing::info!("bare wake word — still listening, speak your command");
+                return;
             } else {
                 transcript.clone()
             }

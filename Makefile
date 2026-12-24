@@ -51,6 +51,9 @@ VOICE_LANG ?=
 # Digital mic pre-amplification; raise (e.g. 6) if transcripts are noise tags.
 MIC_GAIN ?= 1
 TTS_DIR ?= $(VOICE_MODELS)/tts/default
+KWS_DIR ?= $(VOICE_MODELS)/kws
+# Streaming wake-word (keyword spotting) model: zipformer zh-en 3M, ~5 MB int8.
+KWS_URL ?= https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2
 VITS_BASE ?= https://huggingface.co/csukuangfj/vits-ljs/resolve/main
 AVATAR_DIR ?= packages/ciel-avatar
 RELAY_URL ?= ws://127.0.0.1:8790/
@@ -145,7 +148,7 @@ export CUDA_VISIBLE_DEVICES :=
 endif
 
 .PHONY: help doctor test check e2e smoke verify release serve get cli run \
-       voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run voice-backend voice-doctor say \
+       voice voice-selftest voice-selftest-llm voice-models kws-models voice-status voice-listen voice-run voice-backend voice-doctor say \
        avatar-install avatar-server avatar-dev avatar-e2e \
        assistant assistant-stop assistant-status
 
@@ -251,14 +254,38 @@ voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium|large-
 	  curl -L --retry 3 -o $(TTS_DIR)/tokens.txt $(VITS_BASE)/tokens.txt; \
 	  curl -L --retry 3 -o $(TTS_DIR)/lexicon.txt $(VITS_BASE)/lexicon.txt; \
 	fi
-	@echo "[voice-models] done: vad + asr + tts under $(VOICE_MODELS)/"
+	@if [ ! -f $(KWS_DIR)/tokens.txt ]; then \
+	  echo "[voice-models] installing kws wake-word model (zipformer zh-en 3M)"; \
+	  $(MAKE) --no-print-directory kws-models; \
+	fi
+	@echo "[voice-models] done: vad + asr + tts + kws under $(VOICE_MODELS)/"
+
+kws-models: ## Install the streaming wake-word (KWS) model under $(KWS_DIR)
+	@mkdir -p $(KWS_DIR)
+	@tmp=$(KWS_DIR).dl-tmp; rm -rf "$$tmp"; mkdir -p "$$tmp"; \
+	echo "[kws-models] downloading $(KWS_URL)"; \
+	curl -L --retry 3 -o "$$tmp/kws.tar.bz2" $(KWS_URL); \
+	tar -xjf "$$tmp/kws.tar.bz2" -C "$$tmp"; \
+	src=$$(find "$$tmp" -type d -name 'sherpa-onnx-kws-*' | head -1); \
+	enc=$$(find "$$src" -name 'encoder*chunk-16*int8*.onnx' | head -1); \
+	dec=$$(find "$$src" -name 'decoder*chunk-16*.onnx' | head -1); \
+	jo=$$(find "$$src" -name 'joiner*chunk-16*int8*.onnx' | head -1); \
+	{ [ -n "$$enc" ] && [ -n "$$dec" ] && [ -n "$$jo" ] && [ -f "$$src/tokens.txt" ] && [ -f "$$src/en.phone" ]; } || { echo "[kws-models] unexpected tarball layout under $$src"; rm -rf "$$tmp"; exit 1; }; \
+	cp "$$enc" $(KWS_DIR)/encoder-int8.onnx; \
+	cp "$$dec" $(KWS_DIR)/decoder.onnx; \
+	cp "$$jo" $(KWS_DIR)/joiner-int8.onnx; \
+	cp "$$src/tokens.txt" $(KWS_DIR)/tokens.txt; \
+	cp "$$src/en.phone" $(KWS_DIR)/en.phone; \
+	rm -rf "$$tmp"; \
+	echo "[kws-models] installed: encoder-int8.onnx decoder.onnx joiner-int8.onnx tokens.txt en.phone -> $(KWS_DIR)/"
+
 
 voice-selftest: voice ## Headless pipeline test: TTS -> wav -> VAD -> ASR (no mic)
 	@for f in $(VOICE_MODELS)/vad/silero_vad.onnx $(ASR_SEL_DIR)/encoder-int8.onnx $(ASR_SEL_DIR)/tokens.txt $(VOICE_MODELS)/tts/default/tokens.txt; do \
 	  [ -f $$f ] || { echo "missing $$f — run: make voice-models (and check tts/default)"; exit 1; }; \
 	done; \
 	ls $(VOICE_MODELS)/tts/default/*.onnx >/dev/null 2>&1 || { echo "no .onnx model in $(VOICE_MODELS)/tts/default"; exit 1; }
-	./target/debug/ciel-voice selftest --models-dir $(VOICE_MODELS)
+	./target/debug/ciel-voice selftest --models-dir $(VOICE_MODELS) $(if $(WAKE_WORD),--wake-word $(WAKE_WORD))
 
 voice-selftest-llm: voice ## Selftest plus the full loop: LLM answer -> TTS (MODEL=...)
 	@test -f $(MODEL) || { echo "missing model: $(MODEL)"; exit 1; }

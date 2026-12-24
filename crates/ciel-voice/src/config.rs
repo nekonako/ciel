@@ -5,12 +5,21 @@ use std::path::{Path, PathBuf};
 /// Where the voice models live.
 #[derive(Debug, Clone)]
 pub struct ModelPaths {
+    /// Base directory holding vad/, asr/, tts/ and kws/.
+    pub base: PathBuf,
     /// Silero VAD onnx model.
     pub vad: PathBuf,
     /// Offline ASR model directory (e.g. whisper int8): needs encoder/decoder/tokens.
     pub asr_dir: PathBuf,
     /// TTS model directory (VITS/Piper style): needs model.onnx, tokens.txt, ...
     pub tts_dir: PathBuf,
+}
+
+impl ModelPaths {
+    /// Optional streaming wake-word (keyword spotting) model directory.
+    pub fn kws_dir(&self) -> PathBuf {
+        self.base.join("kws")
+    }
 }
 
 /// Pick the ASR model directory under `<base>/asr/`:
@@ -50,6 +59,7 @@ impl ModelPaths {
     pub fn standard(base: impl AsRef<Path>) -> Self {
         let base = base.as_ref();
         Self {
+            base: base.to_path_buf(),
             vad: base.join("vad").join("silero_vad.onnx"),
             asr_dir: resolve_asr_dir(base),
             tts_dir: base.join("tts").join("default"),
@@ -117,6 +127,9 @@ pub struct VoiceConfig {
     /// Digital mic pre-amplification (1.0 = unchanged). Raise it when the
     /// input level is too low and whisper hallucinates noise tags.
     pub mic_gain: f32,
+    /// Minimum score for a streaming keyword-spotter wake hit (0..1).
+    /// Only used when the optional kws model is installed.
+    pub kws_threshold: f32,
 }
 
 impl Default for VoiceConfig {
@@ -144,6 +157,7 @@ impl Default for VoiceConfig {
             server_url: None,
             session_id: "ciel".into(),
             mic_gain: 1.0,
+            kws_threshold: crate::kws::DEFAULT_THRESHOLD,
         }
     }
 }
