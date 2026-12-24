@@ -360,6 +360,11 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
     // (it resamples to the device clock internally).
     let mut audio_rate = 16_000u32;
     let mut speaker_started = false;
+    // The cpal output stream must stay owned for the whole bridge lifetime:
+    // dropping it tears down the CoreAudio output unit (callback stops ->
+    // ticks stay 0 -> silence). `say` keeps it in scope, which is why only
+    // the bridge was silent.
+    let mut _speaker: Option<Speaker> = None;
     let mut audio_frames: u64 = 0;
     while let Some(msg) = source.next().await {
         let text = match msg {
@@ -428,7 +433,11 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
             Some("audio") => {
                 audio_rate = value["rate"].as_u64().unwrap_or(16_000) as u32;
                 if !speaker_started && !no_speaker {
-                    Speaker::start(speaker_device.as_deref(), audio_rate, queue.clone())?;
+                    _speaker = Some(Speaker::start(
+                        speaker_device.as_deref(),
+                        audio_rate,
+                        queue.clone(),
+                    )?);
                     speaker_started = true;
                     println!("[ciel-voice] speaker open @ {audio_rate} Hz");
                     // Playback vitals, printed every 3 s whether or not
