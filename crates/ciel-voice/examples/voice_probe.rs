@@ -40,13 +40,17 @@ async fn main() -> anyhow::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     tokio::spawn(async move {
         let mut up = samples.chunks(1600);
+        let mut sent = 0u64;
         while let Some(chunk) = up.next() {
             let payload: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
             if tx.send(Message::Binary(payload.into())).is_err() {
+                eprintln!("[probe] uplink send failed at chunk {sent}");
                 break;
             }
+            sent += 1;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        println!("[probe] uplink done: {sent} chunks sent");
         // Trailing silence so VAD finalizes.
         let silence = vec![0u8; 8000 * (16000 / 20) * 4 / 16];
         for _ in 0..3 {
@@ -71,7 +75,16 @@ async fn main() -> anyhow::Result<()> {
     while start.elapsed() < Duration::from_secs(90) {
         let msg = tokio::select! {
             m = stream.next() => match m { Some(m) => m?, None => break },
-            m = rx.recv() => match m { Some(m) => m, None => continue },
+            m = rx.recv() => match m {
+                // Uplink frames from the sender task -> write them to the socket.
+                Some(m) => {
+                    if sink.send(m).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                None => continue,
+            },
         };
         match msg {
             Message::Text(t) => {

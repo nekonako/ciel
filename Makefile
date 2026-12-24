@@ -274,6 +274,10 @@ voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium|large-
 	  mkdir -p $(KOKORO_DIR)/dict; \
 	  curl -L --retry 3 -o $(KOKORO_DIR)/dict/lexicon-us-en.txt $(KOKORO_LEXICON_URL); \
 	fi
+	# "ciel" (pronounced /siːl/) is OOV in the stock lexicon, so kokoro skips it
+	# and she can never say her own name. Alias it to the "seel" pronunciation.
+	@grep -q '^ciel ' $(KOKORO_DIR)/dict/lexicon-us-en.txt 2>/dev/null || \
+	  printf 'ciel s ˈ i ᵊ l\n' >> $(KOKORO_DIR)/dict/lexicon-us-en.txt
 	@if [ ! -f $(KWS_DIR)/tokens.txt ]; then \
 	  echo "[voice-models] installing kws wake-word model (zipformer zh-en 3M)"; \
 	  $(MAKE) --no-print-directory kws-models; \

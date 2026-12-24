@@ -158,9 +158,8 @@ fi
 # 2) voice bridge — thin daemon: mic -> server /voice (perception lives in the
 # server), server text -> local TTS -> speaker; transcripts+speech to the relay
 start voice ./target/debug/ciel-voice bridge \
-  --models-dir "$VOICE_MODELS" \
   --server-url "http://127.0.0.1:$PORT" \
-  --avatar "ws://127.0.0.1:$RELAY_PORT/"
+  --avatar="ws://127.0.0.1:$RELAY_PORT/"
 sleep 1
 if ! pgrep -f "ciel-voice bridge" >/dev/null; then
   tail -n 20 "$RUN_DIR/voice.log" >&2 || true
