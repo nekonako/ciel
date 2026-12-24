@@ -4,7 +4,11 @@
 //! that feed the avatar page's chat panel.
 //!
 //! Wire protocol (controller side of the relay; one JSON message per job):
-//!   speech:   {"expression": "joy", "activity": "speaking", "tts": {"data": "<base64 wav>"}}
+//!   speech:   {"expression": "joy", "activity": "speaking", "playback": "local",
+//!              "tts": {"data": "<base64 wav>"}}
+//! `playback` tells the page who owns the audible output: "local" (voice
+//! daemon plays on its speakers — page stays a silent lip-sync analyser)
+//! or "remote" (backend mode `--no-speaker` — the page must play the wav).
 //!   event:    {"event": {"channel": "voice", "role": "user", "text": "..."}}
 //!             {"event": {"channel": "voice", "activity": "thinking"}}
 //! `expression` is omitted when the LLM emitted no emotion tag; `activity`
@@ -83,16 +87,16 @@ impl Bridge {
 
 /// Spawn the bridge thread. Dropping every sender makes the thread drain its
 /// channel and exit.
-pub fn spawn(relay_url: String) -> Bridge {
+pub fn spawn(relay_url: String, local_speaker: bool) -> Bridge {
     let (tx, rx) = mpsc::channel::<Outbox>();
     let join = std::thread::Builder::new()
         .name("ciel-avatar-bridge".into())
-        .spawn(move || bridge_main(relay_url, rx))
+        .spawn(move || bridge_main(relay_url, local_speaker, rx))
         .expect("spawn avatar bridge thread");
     Bridge { tx, join: Some(join) }
 }
 
-fn bridge_main(relay_url: String, rx: mpsc::Receiver<Outbox>) {
+fn bridge_main(relay_url: String, local_speaker: bool, rx: mpsc::Receiver<Outbox>) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -112,12 +116,12 @@ fn bridge_main(relay_url: String, rx: mpsc::Receiver<Outbox>) {
             Err(RecvTimeoutError::Disconnected) => {
                 // Drain whatever is still queued so the last sentence lands.
                 while let Ok(job) = rx.try_recv() {
-                    deliver(&rt, &relay_url, &mut stream, &job);
+                    deliver(&rt, &relay_url, local_speaker, &mut stream, &job);
                 }
                 break;
             }
         };
-        deliver(&rt, &relay_url, &mut stream, &job);
+        deliver(&rt, &relay_url, local_speaker, &mut stream, &job);
     }
 }
 
@@ -126,12 +130,13 @@ fn bridge_main(relay_url: String, rx: mpsc::Receiver<Outbox>) {
 fn deliver(
     rt: &tokio::runtime::Runtime,
     relay_url: &str,
+    local_speaker: bool,
     stream: &mut Option<
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     >,
     job: &Outbox,
 ) {
-    let Some(msg) = build_outbox(job) else { return }; // empty audio: nothing to send
+    let Some(msg) = build_outbox(job, local_speaker) else { return }; // empty audio: nothing to send
     let mut sent = false;
     while !sent {
         if stream.is_none() {
@@ -165,15 +170,16 @@ async fn connect(
 }
 
 /// Build the relay JSON for one outbox item.
-fn build_outbox(job: &Outbox) -> Option<String> {
+fn build_outbox(job: &Outbox, local_speaker: bool) -> Option<String> {
     match job {
-        Outbox::Speech(job) => build_message(job),
+        Outbox::Speech(job) => build_message(job, local_speaker),
         Outbox::Event(v) => serde_json::to_string(v).ok(),
     }
 }
 
-/// Build the relay JSON for one speech job: `{"expression"?, "activity"?, "tts": {"data"}}`.
-fn build_message(job: &AvatarJob) -> Option<String> {
+/// Build the relay JSON for one speech job:
+/// `{"expression"?, "activity"?, "playback": "local"|"remote", "tts": {"data"}}`.
+fn build_message(job: &AvatarJob, local_speaker: bool) -> Option<String> {
     if job.samples.is_empty() {
         return None;
     }
@@ -185,6 +191,12 @@ fn build_message(job: &AvatarJob) -> Option<String> {
     if let Some(activity) = &job.activity {
         map.insert("activity".into(), serde_json::Value::String(activity.clone()));
     }
+    map.insert(
+        "playback".into(),
+        serde_json::Value::String(
+            if local_speaker { "local" } else { "remote" }.into(),
+        ),
+    );
     map.insert(
         "tts".into(),
         serde_json::json!({ "data": BASE64_STANDARD.encode(wav) }),
@@ -251,10 +263,15 @@ mod tests {
             expression: Some("joy".into()),
             activity: Some("speaking".into()),
         };
-        let msg = build_message(&job).unwrap();
+        let msg = build_message(&job, true).unwrap();
         let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert_eq!(v["expression"], "joy");
         assert_eq!(v["activity"], "speaking");
+        assert_eq!(v["playback"], "local");
+        // Backend mode flips the flag so the page takes over playback.
+        let v2: serde_json::Value =
+            serde_json::from_str(&build_message(&job, false).unwrap()).unwrap();
+        assert_eq!(v2["playback"], "remote");
         let data = v["tts"]["data"].as_str().unwrap();
         let wav = BASE64_STANDARD.decode(data).unwrap();
         assert_eq!(&wav[0..4], b"RIFF");
@@ -269,9 +286,10 @@ mod tests {
             expression: None,
             activity: None,
         };
-        let v: serde_json::Value = serde_json::from_str(&build_message(&job).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&build_message(&job, true).unwrap()).unwrap();
         assert!(v.get("expression").is_none());
         assert!(v.get("activity").is_none());
+        assert_eq!(v["playback"], "local");
         assert!(v["tts"]["data"].is_string());
     }
 
@@ -283,6 +301,6 @@ mod tests {
             expression: None,
             activity: None,
         };
-        assert!(build_message(&job).is_none());
+        assert!(build_message(&job, false).is_none());
     }
 }

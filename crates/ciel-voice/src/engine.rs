@@ -177,21 +177,44 @@ fn pipeline_main(
     // The main loop reads the same queue to know when TTS audio is still on
     // its way to the speakers (echo gate — see below).
     let queue_main = Arc::clone(&queue);
-    let speaker = match Speaker::start(
-        cfg.speaker_device.as_deref(),
-        tts.sample_rate() as u32,
-        Arc::clone(&queue),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            emit(
-                &events,
-                VoiceEvent::Error {
-                    message: format!("speaker: {e}"),
-                },
-            );
-            return;
+    // Standalone mode plays TTS on the local speakers; backend mode
+    // (--no-speaker) hands playback to the avatar page and drains the queue
+    // in real time so the echo gate still knows when Ciel is "talking".
+    let local_speaker = cfg.speaker;
+    let speaker = if local_speaker {
+        match Speaker::start(
+            cfg.speaker_device.as_deref(),
+            tts.sample_rate() as u32,
+            Arc::clone(&queue),
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                emit(
+                    &events,
+                    VoiceEvent::Error {
+                        message: format!("speaker: {e}"),
+                    },
+                );
+                return;
+            }
         }
+    } else {
+        // Virtual speaker: consume the queue at real-time rate without
+        // playing anything, keeping queue length (echo gate) honest.
+        let q = Arc::clone(&queue);
+        let rate = tts.sample_rate() as usize;
+        std::thread::Builder::new()
+            .name("ciel-virtual-speaker".into())
+            .spawn(move || {
+                let mut buf = Vec::with_capacity(rate / 10);
+                loop {
+                    std::thread::sleep(Duration::from_millis(20));
+                    buf.clear();
+                    q.drain_f32(&mut buf, rate / 50); // ~20 ms of audio per tick
+                }
+            })
+            .expect("spawn virtual speaker thread");
+        None
     };
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<f32>>();
     let mic = match Mic::start(
@@ -216,8 +239,10 @@ fn pipeline_main(
     // Forwards every synthesized sentence to the ciel-avatar parameter relay
     // so a rendered avatar can lip-sync and emote. Disabled when no relay URL
     // is configured; the pipeline never blocks on avatar delivery.
-    let avatar_bridge: Option<avatar::Bridge> =
-        cfg.avatar_relay.clone().map(|url| avatar::spawn(url));
+    let avatar_bridge: Option<avatar::Bridge> = cfg
+        .avatar_relay
+        .clone()
+        .map(|url| avatar::spawn(url, local_speaker));
     let avatar_tx: Option<Sender<Outbox>> = avatar_bridge.as_ref().map(|b| b.sender());
     // The worker and the main loop both talk to the bridge (speech from the
     // TTS worker, transcripts/lifecycle from the pipeline itself).
@@ -235,7 +260,11 @@ fn pipeline_main(
                     TtsJob::Sentence { text, expression } => {
                         match tts.synthesize(&text, cfg.tts_sid, cfg.tts_speed) {
                             Ok((samples, rate)) => {
-                                tts_queue.push(&samples);
+                                // Backend mode: the page plays the audio, the
+                                // queue only feeds the virtual drain/echo gate.
+                                if local_speaker {
+                                    tts_queue.push(&samples);
+                                }
                                 if let Some(tx) = &avatar_tx_tts {
                                     let _ = tx.send(Outbox::Speech(AvatarJob {
                                         samples,

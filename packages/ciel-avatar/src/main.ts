@@ -240,6 +240,7 @@ async function boot(): Promise<void> {
           expression?: string;
           activity?: string;
           tts?: { data: string };
+          playback?: string;
           event?: RelayEvent;
         };
         if (msg.activity) {
@@ -252,7 +253,9 @@ async function boot(): Promise<void> {
           applyExpression(msg.expression);
         }
         if (msg.tts && typeof msg.tts.data === "string") {
-          void lip.playWav(msg.tts.data);
+          // "remote" = voice daemon runs with --no-speaker; the page is the
+          // audible output. Anything else = standalone, page stays silent.
+          void lip.playWav(msg.tts.data, msg.playback === "remote");
         }
         if (msg.event) {
           handleRelayEvent(msg.event);

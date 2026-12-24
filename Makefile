@@ -14,6 +14,8 @@
 #   make voice-selftest  headless pipeline test (TTS -> wav -> VAD -> ASR)
 #   make voice-listen    one-shot mic transcript (LISTEN_SECS=10 to auto-stop)
 #   make voice-run       full daemon (mic + speaker + wake word)
+#   make voice-backend   daemon in backend mode: no local speaker, the
+#                        avatar page is the audible output
 #
 # Avatar (packages/ciel-avatar):
 #   make avatar-server   param relay on ws://127.0.0.1:8790 (foreground)
@@ -143,7 +145,7 @@ export CUDA_VISIBLE_DEVICES :=
 endif
 
 .PHONY: help doctor test check e2e smoke verify release serve get cli run \
-       voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run voice-doctor say \
+       voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run voice-backend voice-doctor say \
        avatar-install avatar-server avatar-dev avatar-e2e \
        assistant assistant-stop assistant-status
 
@@ -274,6 +276,13 @@ voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop; ASR_
 VOICE_EXTRA ?= --server-url $(URL) --avatar
 voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server; ASR_SIZE/VOICE_LANG/MIC_GAIN also apply)
 	$(ASR_ENV) ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN) $(VOICE_EXTRA)
+
+# Backend mode: no local speaker — the avatar page (fed by the relay) plays
+# every reply, so voice+page never double up and split setups can put all
+# audio on one machine. Default relay is ws://127.0.0.1:8790/; override with
+# e.g. VOICE_EXTRA="--avatar ws://192.168.1.10:8790/".
+voice-backend: voice ## Voice daemon, backend mode: no local speaker, the avatar page plays audio
+	$(ASR_ENV) ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN) --no-speaker $(if $(strip $(VOICE_EXTRA)),$(VOICE_EXTRA),--avatar)
 
 # Doctor for split setups (voice/avatar on one machine, server on another,
 # e.g. over an SSH tunnel): checks voice assets + mic/speaker devices (with a

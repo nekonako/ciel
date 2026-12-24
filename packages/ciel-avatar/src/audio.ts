@@ -18,6 +18,7 @@ export class LipSync {
   private micStream: MediaStream | null = null;
   private micAnalyser: AnalyserNode | null = null;
   private ttsAnalyser: AnalyserNode | null = null;
+  private ttsGain: GainNode | null = null;
   private ttsPlaying = false;
   private micLevel = 0;
   private ttsLevel = 0;
@@ -50,8 +51,14 @@ export class LipSync {
     this.micLevel = 0;
   }
 
-  /** Play a base64 wav (16-bit PCM) and let its envelope drive the mouth. */
-  async playWav(b64: string): Promise<void> {
+  /**
+   * Play a base64 wav (16-bit PCM) and let its envelope drive the mouth.
+   * `audible` decides who owns the sound: in standalone mode the voice
+   * daemon plays on its local speakers, so the page copy stays silent and
+   * only drives lip-sync; in backend mode (--no-speaker) the page is the
+   * speaker and must play it.
+   */
+  async playWav(b64: string, audible: boolean): Promise<void> {
     const ctx = this.ensureCtx();
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
@@ -60,13 +67,14 @@ export class LipSync {
     if (!this.ttsAnalyser) {
       this.ttsAnalyser = ctx.createAnalyser();
       this.ttsAnalyser.fftSize = 2048;
-      // Analysis only: the audible copy plays through the local speaker
-      // (ciel-voice/cpal). Playing it here too doubled every reply.
-      const silent = ctx.createGain();
-      silent.gain.value = 0;
-      this.ttsAnalyser.connect(silent);
-      silent.connect(ctx.destination);
+      // The analyser always sees the signal (lip-sync); the gain node
+      // decides audibility per message (see playWav docs).
+      this.ttsGain = ctx.createGain();
+      this.ttsGain.gain.value = 0;
+      this.ttsAnalyser.connect(this.ttsGain);
+      this.ttsGain.connect(ctx.destination);
     }
+    if (this.ttsGain) this.ttsGain.gain.value = audible ? 1 : 0;
     const src = ctx.createBufferSource();
     src.buffer = audio;
     src.connect(this.ttsAnalyser);

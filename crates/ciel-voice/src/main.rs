@@ -73,6 +73,10 @@ struct RunArgs {
     /// Speaker device name substring (default: system default).
     #[arg(long)]
     speaker_device: Option<String>,
+    /// Backend mode: no local speaker — the avatar page (fed by --avatar)
+    /// becomes the audible output. Requires --avatar.
+    #[arg(long = "no-speaker")]
+    no_speaker: bool,
     /// System prompt for spoken answers.
     #[arg(long)]
     system_prompt: Option<String>,
@@ -217,6 +221,10 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     let mut cfg = base_config(&args.models_dir);
     cfg.mic_device = args.device;
     cfg.speaker_device = args.speaker_device;
+    cfg.speaker = !args.no_speaker;
+    if !cfg.speaker && cfg.avatar_relay.is_none() {
+        anyhow::bail!("backend mode (--no-speaker) needs --avatar <relay-url>: the page would have nothing to play");
+    }
     if let Some(p) = args.system_prompt {
         cfg.system_prompt = p;
     }
@@ -286,7 +294,8 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
     // Optional: forward the synthesized wav to the avatar relay and wait for
     // delivery before exiting (headless-friendly avatar demo path).
     if let Some(relay) = &args.avatar {
-        let bridge = ciel_voice::avatar::spawn(relay.clone());
+        // `say` always plays locally, so the page stays a silent analyser.
+        let bridge = ciel_voice::avatar::spawn(relay.clone(), true);
         let tx = bridge.sender();
         let expression = args.expression.as_deref().and_then(|e| {
             let e = e.trim().to_ascii_lowercase();

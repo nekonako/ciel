@@ -68,26 +68,16 @@ impl PlaybackQueue {
         self.len() == 0
     }
 
-    fn take_f32(&self, out: &mut [f32]) {
-        match self.inner.lock() {
-            Ok(mut q) => {
-                for slot in out.iter_mut() {
-                    *slot = q.pop_front().unwrap_or(0.0);
+    /// Pop up to `cap` queued samples into `out` (clear it first). Used by the
+    /// speaker callback (with resampling) and by backend mode's virtual drain.
+    pub fn drain_f32(&self, out: &mut Vec<f32>, cap: usize) {
+        if let Ok(mut q) = self.inner.lock() {
+            for _ in 0..cap {
+                match q.pop_front() {
+                    Some(s) => out.push(s),
+                    None => break,
                 }
             }
-            Err(_) => out.fill(0.0),
-        }
-    }
-
-    fn take_i16(&self, out: &mut [i16]) {
-        match self.inner.lock() {
-            Ok(mut q) => {
-                for slot in out.iter_mut() {
-                    let s = q.pop_front().unwrap_or(0.0);
-                    *slot = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                }
-            }
-            Err(_) => out.fill(0),
         }
     }
 }
@@ -260,17 +250,50 @@ fn feed(state: &Arc<Mutex<CaptureState>>, mono: &[f32], tx: &std::sync::mpsc::Se
     }
 }
 
-/// Speaker playback: opens an output device at the TTS sample rate and plays
-/// whatever [`PlaybackQueue`] contains (silence when empty).
+/// Speaker playback: opens the output device at its *native* clock and plays
+/// whatever [`PlaybackQueue`] contains (silence when empty). TTS samples
+/// (22.05 kHz) are linearly resampled to the device rate on the fly.
+///
+/// Forcing the stream to the TTS rate instead is what made local playback
+/// sound chipmunk-fast and crackly: macOS CoreAudio keeps the hardware clock
+/// (44.1/48 kHz on built-in devices) no matter what rate a stream config asks
+/// for, so 22.05 kHz samples get consumed ~2.2x too fast. The avatar page
+/// played the same audio correctly because a WAV header carries its rate.
 pub struct Speaker {
     #[allow(dead_code)]
     stream: cpal::Stream,
 }
 
+/// Streaming resampler state shared across speaker callbacks.
+struct PlayState {
+    resampler: Resampler,
+    /// Resampled samples the callback has not consumed yet.
+    pending: VecDeque<f32>,
+}
+
+/// Pull queued TTS samples, resample them to the device rate, and fill `out`
+/// (zero-padded when the queue runs dry).
+fn fill_output(state: &Arc<Mutex<PlayState>>, queue: &PlaybackQueue, out: &mut [f32]) {
+    let Ok(mut st) = state.lock() else {
+        out.fill(0.0);
+        return;
+    };
+    let mut src = Vec::with_capacity(out.len() + 16);
+    // Up to 4x the callback length in source samples: enough headroom for the
+    // resampler without letting a backlog build up behind the speaker.
+    queue.drain_f32(&mut src, out.len() * 4 + 64);
+    let mut resampled = Vec::new();
+    st.resampler.push(&src, &mut resampled);
+    st.pending.extend(resampled);
+    for slot in out.iter_mut() {
+        *slot = st.pending.pop_front().unwrap_or(0.0);
+    }
+}
+
 impl Speaker {
     pub fn start(
         device_hint: Option<&str>,
-        sample_rate: u32,
+        tts_rate: u32,
         queue: Arc<PlaybackQueue>,
     ) -> anyhow::Result<Self> {
         let host = cpal::default_host();
@@ -291,34 +314,49 @@ impl Speaker {
         };
 
         let default_cfg = device.default_output_config()?;
-        // Keep the device's channel count / buffer size, force the TTS rate.
-        // The sample format is chosen by the callback type below.
+        let device_rate = default_cfg.sample_rate().0;
+        // Keep the device's own clock, channels and buffer size — never force
+        // a foreign sample rate (see the type docs above).
         let base = default_cfg.config();
         let cfg = cpal::StreamConfig {
             channels: base.channels,
-            sample_rate: cpal::SampleRate(sample_rate),
+            sample_rate: cpal::SampleRate(device_rate),
             buffer_size: base.buffer_size,
         };
 
+        let state = Arc::new(Mutex::new(PlayState {
+            resampler: Resampler::new(tts_rate, device_rate),
+            pending: VecDeque::new(),
+        }));
         let err_fn = |err| tracing::error!(%err, "speaker stream error");
         let stream = match default_cfg.sample_format() {
             cpal::SampleFormat::F32 => {
+                let st = Arc::clone(&state);
                 let q = Arc::clone(&queue);
                 device.build_output_stream(
                     &cfg,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        q.take_f32(data);
+                        fill_output(&st, &q, data);
                     },
                     err_fn,
                     None,
                 )?
             }
             cpal::SampleFormat::I16 => {
+                let st = Arc::clone(&state);
                 let q = Arc::clone(&queue);
+                // Scratch buffer kept inside the (FnMut) callback: no
+                // per-block allocation on the audio thread.
+                let mut tmp: Vec<f32> = Vec::new();
                 device.build_output_stream(
                     &cfg,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        q.take_i16(data);
+                        tmp.clear();
+                        tmp.resize(data.len(), 0.0);
+                        fill_output(&st, &q, &mut tmp);
+                        for (slot, s) in data.iter_mut().zip(tmp.iter()) {
+                            *slot = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        }
                     },
                     err_fn,
                     None,
@@ -329,7 +367,8 @@ impl Speaker {
         stream.play()?;
         tracing::info!(
             device = %device.name().unwrap_or_default(),
-            rate = cfg.sample_rate.0,
+            tts_rate,
+            device_rate,
             "speaker playback started"
         );
         Ok(Self { stream })

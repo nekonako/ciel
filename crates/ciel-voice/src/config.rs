@@ -95,6 +95,11 @@ pub struct VoiceConfig {
     /// Optional device name substrings (default devices when None).
     pub mic_device: Option<String>,
     pub speaker_device: Option<String>,
+    pub speaker: bool,
+    /// Local speaker playback. `true` (default, "standalone") plays TTS on
+    /// this machine; `false` ("backend", `--no-speaker`) keeps the local
+    /// speaker off and lets the avatar page be the audible output (requires
+    /// `avatar_relay`).
     /// TTS voice id (multi-speaker models) and speed.
     pub tts_sid: i32,
     pub tts_speed: f32,
@@ -132,6 +137,7 @@ impl Default for VoiceConfig {
             asr_language: None,
             mic_device: None,
             speaker_device: None,
+            speaker: true,
             tts_sid: 0,
             tts_speed: 1.05,
             avatar_relay: None,
