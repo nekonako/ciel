@@ -46,7 +46,7 @@ use ciel_core::types::{ChatMessage, GenEvent, GenerationParams, Role};
 use ciel_voice::config::{ModelPaths, VoiceConfig};
 use ciel_voice::kws::KwsWake;
 use ciel_voice::stt::Asr;
-use ciel_voice::text::{split_sentences, strip_emotion_tag, strip_wake_words};
+use ciel_voice::text::{fix_leading_wake, split_sentences, strip_emotion_tag, strip_wake_words};
 use ciel_voice::tts::Tts;
 
 use crate::api::SharedState;
@@ -88,7 +88,7 @@ impl Default for VoiceSettings {
             system_prompt: None,
             max_answer_tokens: 256,
             tts_sid: 0,
-            tts_speed: 1.05,
+            tts_speed: 0.9,
         }
     }
 }
@@ -349,26 +349,43 @@ fn pipeline_loop(
                 let utterance = seg.samples().to_vec();
                 vad.pop();
                 // Wake gate: ignore segments not preceded by a fresh wake word.
-                if wake_gated {
-                    let fresh = wake_recent
+                let fresh_wake = if wake_gated {
+                    wake_recent
                         .map(|t| t.elapsed() < Duration::from_secs(cfg.active_timeout_secs))
-                        .unwrap_or(false);
-                    if !fresh {
-                        let rms = rms_db(&utterance);
-                        tracing::info!(rms_db = rms, "segment ignored (no recent wake word)");
-                        // Tell the client when an audible segment was dropped
-                        // for lack of a wake word, so the mute is diagnosable.
-                        if rms > -45.0 {
-                            emit(serde_json::json!({
-                                "type": "ignored",
-                                "rms_db": rms,
-                            }));
-                        }
-                        continue;
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+                if wake_gated && !fresh_wake {
+                    let rms = rms_db(&utterance);
+                    tracing::info!(rms_db = rms, "segment ignored (no recent wake word)");
+                    // Tell the client when an audible segment was dropped
+                    // for lack of a wake word, so the mute is diagnosable.
+                    if rms > -45.0 {
+                        emit(serde_json::json!({
+                            "type": "ignored",
+                            "rms_db": rms,
+                        }));
                     }
+                    continue;
                 }
                 let transcript = asr.transcribe(&utterance);
-                let (rest, had_wake) = strip_wake_words(&transcript, &cfg.wake_words);
+                let (mut rest, mut had_wake) = strip_wake_words(&transcript, &cfg.wake_words);
+                if !had_wake && wake_gated && fresh_wake {
+                    // KWS heard the wake word but whisper misheard its spelling
+                    // ("sell", "zero", "sibel" for "ciel" — more than one edit
+                    // from the fuzzy matcher's tolerance). The gate just fired,
+                    // so the utterance starts with the wake word: rewrite it
+                    // canonically and strip again instead of sending the
+                    // mishearing to the LLM.
+                    let repaired = fix_leading_wake(&transcript, &cfg.wake_words);
+                    let (rest2, matched2) = strip_wake_words(&repaired, &cfg.wake_words);
+                    if matched2 {
+                        tracing::info!(%transcript, "whisper misheard wake word; leading token repaired");
+                        rest = rest2;
+                        had_wake = true;
+                    }
+                }
                 let text = rest.trim().to_string();
                 if text.is_empty() {
                     tracing::info!(

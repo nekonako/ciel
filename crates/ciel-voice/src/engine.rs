@@ -525,11 +525,24 @@ fn handle_utterance(
         },
     );
 
-    let (remainder, matched) = text::strip_wake_words(&transcript, &cfg.wake_words);
+    let (mut remainder, mut matched) = text::strip_wake_words(&transcript, &cfg.wake_words);
     // A streaming KWS hit arms the active window the moment the wake word is
     // spoken; this flag means "the hit that armed this window belongs to the
     // utterance we just heard". Consume it either way.
     let kws_recent = state.kws_hit.take().is_some();
+    if !matched && kws_recent && !cfg.wake_words.is_empty() {
+        // KWS heard the wake word but whisper misheard its spelling ("sell",
+        // "zero", "sibel" for "ciel" — beyond the fuzzy matcher's one-edit
+        // tolerance). The utterance starts with the wake word: rewrite it
+        // canonically and strip again.
+        let repaired = text::fix_leading_wake(&transcript, &cfg.wake_words);
+        let (rest2, matched2) = text::strip_wake_words(&repaired, &cfg.wake_words);
+        if matched2 {
+            tracing::info!(%transcript, "whisper misheard wake word; leading token repaired");
+            remainder = rest2;
+            matched = true;
+        }
+    }
     let word_count = transcript.split_whitespace().count();
     // A short utterance right after a KWS hit is the wake word itself (the
     // wake phrase and the command usually arrive as separate VAD segments).

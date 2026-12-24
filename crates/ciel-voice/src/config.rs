@@ -172,7 +172,7 @@ impl Default for VoiceConfig {
             speaker_device: None,
             speaker: true,
             tts_sid: 0,
-            tts_speed: 1.05,
+            tts_speed: 0.9,
             avatar_relay: None,
             server_url: None,
             session_id: "ciel".into(),

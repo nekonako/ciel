@@ -125,6 +125,38 @@ pub fn strip_wake_words(text: &str, wake_words: &[String]) -> (String, bool) {
     }
 }
 
+/// Replace the leading token(s) of the transcript with the canonical wake
+/// word spelling.
+///
+/// KWS (the neural detector) has just confirmed the wake word, so when
+/// `strip_wake_words` failed to fuzzy-match, the utterance almost surely
+/// *starts* with the wake word but whisper transcribed it as a homophone
+/// ("sell", "zero", "sibel" for "ciel" — more than one edit away). Rewriting
+/// the first `wake_words.len()` tokens to the canonical spelling lets the
+/// strip and the LLM see the command without the mishearing.
+pub fn fix_leading_wake(text: &str, wake_words: &[String]) -> String {
+    let normalized = normalize(text);
+    if wake_words.is_empty() {
+        return normalized;
+    }
+    let n = wake_words.len().min(normalized.split_whitespace().count());
+    if n == 0 {
+        return normalized;
+    }
+    let mut toks = normalized.split_whitespace();
+    let mut out: Vec<String> = wake_words
+        .iter()
+        .map(|w| normalize(w))
+        .take(n)
+        .collect();
+    // Drop the misheard leading token(s), keep the command after them.
+    for _ in 0..n {
+        toks.next();
+    }
+    out.extend(toks.map(str::to_string));
+    out.join(" ")
+}
+
 /// Emotion tags the avatar recognizes (mirrors the ciel-avatar expression set).
 pub const EMOTIONS: [&str; 7] = ["neutral", "joy", "sad", "angry", "surprised", "smug", "shy"];
 
@@ -356,6 +388,24 @@ mod tests {
         );
         // A lone "si el" is still too short for the double wake sequence.
         assert_eq!(strip_wake_words("si él", &two), ("si él".into(), false));
+    }
+
+    #[test]
+    fn fix_leading_wake_replaces_misheard_word() {
+        let one = vec!["ciel".to_string()];
+        // Whisper homophones observed live: the wake word is always the
+        // first token when the KWS gate just fired.
+        assert_eq!(fix_leading_wake("zero test", &one), "ciel test");
+        assert_eq!(fix_leading_wake("sell one plus one", &one), "ciel one plus one");
+        assert_eq!(fix_leading_wake("sibel hello world", &one), "ciel hello world");
+        // Already-correct spelling is untouched.
+        assert_eq!(fix_leading_wake("ciel hello", &one), "ciel hello");
+        // Multi-token wake replaces as many leading tokens as the wake has.
+        let two = vec!["ciel".to_string(), "ciel".to_string()];
+        assert_eq!(fix_leading_wake("sell zero one plus one", &two), "ciel ciel one plus one");
+        // Empty / no-wake-word input is passed through normalized.
+        assert_eq!(fix_leading_wake("  ", &one), "");
+        assert_eq!(fix_leading_wake("hello there", &[]), "hello there");
     }
 
     #[test]
