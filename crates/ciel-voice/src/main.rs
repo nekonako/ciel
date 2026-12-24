@@ -301,7 +301,13 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
 
     // Upstream: mic (or injected wav) -> f32 PCM -> little-endian binary frames.
     let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    if let Some(path) = &inject {
+    // The Mic owns the cpal input stream and must outlive the whole bridge —
+    // binding it inside the else-block below drops it (and stops capture)
+    // when that block ends.
+    // Bound (not read) on purpose: dropping `mic` at the end of this
+    // function is what keeps the cpal stream alive for the whole bridge run.
+    #[allow(unused_variables)]
+    let mic: Option<Mic> = if let Some(path) = &inject {
         let wave = sherpa_onnx::Wave::read(&path.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("failed to read wav {}", path.display()))?;
         let mut mono = wave.samples().to_vec();
@@ -317,12 +323,10 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
             let _ = tx.send(block.to_vec());
         }
         println!("[ciel-voice] bridge: injected {}", path.display());
+        None
     } else {
-        // Keep the Mic alive: it owns the cpal stream. Dropping it here
-        // would stop capture immediately and silently kill the uplink.
-        let _mic = Mic::start(device.as_deref(), 16000, tx, mic_gain)?;
-        println!("[ciel-voice] bridge: streaming mic to server");
-    }
+        Some(Mic::start(device.as_deref(), 16000, tx, mic_gain)?)
+    };
 
     // std mpsc recv would block the async runtime, so a small thread converts
     // samples to bytes; the echo guard drops mic audio while TTS is playing
