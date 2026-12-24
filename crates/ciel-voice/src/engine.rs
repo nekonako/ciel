@@ -245,7 +245,7 @@ fn pipeline_main(
         .expect("spawn tts thread");
 
     // ---- Server-bridge runtime (HTTP streaming to ciel-server) --------------
-    let rt = match tokio::runtime::Builder::new_current_thread().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             emit(

@@ -600,7 +600,7 @@ fn selftest(args: SelftestArgs) -> anyhow::Result<()> {
     // 6. optional full loop against a running ciel-server (question -> answer
     //    -> TTS -> second wav)
     if let Some(url) = &args.server {
-        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let brain = ServerBrain::new(url, &args.session)?;
         match rt.block_on(brain.health()) {
             Ok(Some(model)) => println!("[server] model: {model}"),
