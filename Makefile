@@ -203,8 +203,8 @@ smoke: release ## Boot the server, roundtrip it through the CLI, tear down (GPU=
 
 verify: test e2e voice-selftest ## Full automated suite: unit + e2e + voice selftest
 
-release: ## Build optimized binaries (server + CLI)
-	cargo build --release -p ciel-server -p ciel-cli
+release: ## Build optimized binaries (server + CLI). GPU=1 adds CUDA (Linux only)
+	cargo build --release -p ciel-server -p ciel-cli $(if $(filter 1,$(GPU)),--features ciel-core/cuda,)
 
 serve: release ## Run the server (PORT=..., MODEL=... to override)
 	./target/release/ciel-server --model $(MODEL) --port $(PORT)

@@ -6,10 +6,10 @@ license.workspace = true
 description = "Ciel inference core: local GGUF model engine on top of llama.cpp"
 
 [features]
-# CUDA is on by default so plain `cargo build` keeps GPU support locally.
-# CI (and CPU-only machines) opt out with `--no-default-features`, which
-# skips the nvcc compile of the whole CUDA backend.
-default = ["cuda"]
+# CUDA is OPT-IN (`cargo build --features ciel-core/cuda`), never default:
+# a plain `cargo build` must work on macOS/CI without cmake, nvcc or any
+# CUDA toolkit. GPU machines (Linux) add the flag or use `make release GPU=1`.
+default = []
 cuda = ["llama-cpp-2/cuda"]
 
 [dependencies]
