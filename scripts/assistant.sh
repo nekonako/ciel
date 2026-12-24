@@ -162,11 +162,14 @@ start voice ./target/debug/ciel-voice bridge \
   --avatar="ws://127.0.0.1:$RELAY_PORT/"
 sleep 1
 if ! pgrep -f "ciel-voice bridge" >/dev/null; then
-  tail -n 20 "$RUN_DIR/voice.log" >&2 || true
+  # Headless box (no mic/speaker): the bridge cannot run here, but the brain,
+  # relay and avatar page still serve clients on other machines. Warn, don't die.
+  tail -n 5 "$RUN_DIR/voice.log" >&2 || true
   stop voice
-  fail "voice bridge died at startup — is ciel-server up with /voice?"
+  log "WARN: no local bridge (no audio device?). Run 'ciel-voice bridge --server-url http://<this-host>:$PORT' on a machine with a mic."
+else
+  log "voice bridge up (server /voice on :$PORT)"
 fi
-log "voice bridge up (server /voice on :$PORT)"
 
 # 3) avatar relay — param + transcript event hub
 (cd packages/ciel-avatar && [ -d node_modules ] || npm install >/dev/null 2>&1) \
