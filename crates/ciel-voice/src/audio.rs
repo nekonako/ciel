@@ -137,6 +137,9 @@ fn downmix_u16(data: &[u16], channels: usize) -> Vec<f32> {
 struct CaptureState {
     resampler: Resampler,
     pending: Vec<f32>,
+    /// Digital pre-amplification applied to raw mic samples before
+    /// resampling (see `Mic::start`'s `mic_gain`). Clamped to [-1, 1].
+    gain: f32,
 }
 
 /// Microphone capture: opens an input stream, downmixes to mono, resamples
@@ -147,10 +150,14 @@ pub struct Mic {
 }
 
 impl Mic {
+    /// `mic_gain` multiplies captured samples before resampling — useful
+    /// when the system input level is too low for whisper (< ~0.05 rms on
+    /// speech) and it hallucinates noise tags. 1.0 = unchanged.
     pub fn start(
         device_hint: Option<&str>,
         target_rate: u32,
         tx: std::sync::mpsc::Sender<Vec<f32>>,
+        mic_gain: f32,
     ) -> anyhow::Result<Self> {
         let host = cpal::default_host();
         let device = match device_hint {
@@ -177,6 +184,7 @@ impl Mic {
         let state = Arc::new(Mutex::new(CaptureState {
             resampler: Resampler::new(device_rate, target_rate),
             pending: Vec::new(),
+            gain: mic_gain,
         }));
         let err_fn = |err| tracing::error!(%err, "mic stream error");
 
@@ -235,8 +243,13 @@ fn feed(state: &Arc<Mutex<CaptureState>>, mono: &[f32], tx: &std::sync::mpsc::Se
     let Ok(mut st) = state.lock() else {
         return;
     };
-    let CaptureState { resampler, pending } = &mut *st;
-    resampler.push(mono, pending);
+    let CaptureState { resampler, pending, gain } = &mut *st;
+    let samples: Vec<f32> = if (*gain - 1.0).abs() > f32::EPSILON {
+        mono.iter().map(|&s| (s * *gain).clamp(-1.0, 1.0)).collect()
+    } else {
+        mono.to_vec()
+    };
+    resampler.push(&samples, pending);
     while st.pending.len() >= 1600 {
         let chunk: Vec<f32> = st.pending.drain(..1600).collect();
         // The channel is unbounded so send() never blocks the audio thread;

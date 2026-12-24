@@ -92,6 +92,12 @@ struct RunArgs {
     /// hallucinations (Spanish/Cyrillic transcripts for English speech).
     #[arg(long, value_name = "LANG")]
     language: Option<String>,
+    /// Digital mic pre-amplification (1.0 = unchanged). If transcripts are
+    /// noise tags ("[Buzzing", "[Music") or nonsense, the input level is
+    /// likely too low — try 4-10. Check `heard utterance` rms_db in the log:
+    /// speech should sit above ~-40 dB.
+    #[arg(long, default_value_t = 1.0, value_name = "X")]
+    mic_gain: f32,
 }
 
 #[derive(clap::Args)]
@@ -134,6 +140,9 @@ struct ListenArgs {
     /// Force the ASR language (see `run --language`).
     #[arg(long, value_name = "LANG")]
     language: Option<String>,
+    /// Digital mic pre-amplification (see `run --mic-gain`).
+    #[arg(long, default_value_t = 1.0, value_name = "X")]
+    mic_gain: f32,
 }
 
 #[derive(clap::Args)]
@@ -218,7 +227,14 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(l) = args.language {
         cfg.asr_language = Some(l);
     }
+    cfg.mic_gain = args.mic_gain;
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
+    println!(
+        "[ciel-voice] asr: {} (language: {}, mic gain: x{})",
+        cfg.models.asr_dir.display(),
+        cfg.asr_language.as_deref().unwrap_or("auto"),
+        cfg.mic_gain
+    );
 
     let brain = match &args.server_url {
         Some(url) => {
@@ -330,11 +346,18 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
     if let Some(l) = args.language {
         cfg.asr_language = Some(l);
     }
+    cfg.mic_gain = args.mic_gain;
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
+    println!(
+        "[ciel-voice] asr: {} (language: {}, mic gain: x{})",
+        cfg.models.asr_dir.display(),
+        cfg.asr_language.as_deref().unwrap_or("auto"),
+        cfg.mic_gain
+    );
     let vad = ciel_voice::engine::make_vad(&cfg)?;
     let asr = Asr::new(&cfg.models.asr_dir, cfg.asr_language.as_deref(), 2)?;
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    let mic = Mic::start(args.device.as_deref(), cfg.target_sample_rate, mic_tx)?;
+    let mic = Mic::start(args.device.as_deref(), cfg.target_sample_rate, mic_tx, cfg.mic_gain)?;
 
     let deadline = if args.duration > 0 {
         Some(Instant::now() + Duration::from_secs(args.duration))
@@ -401,6 +424,11 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
         }
     }
     let m = &cfg.models;
+    println!("[models] asr model dir: {}", m.asr_dir.display());
+    println!(
+        "[models] asr language: {} (override with --language on run/listen)",
+        cfg.asr_language.as_deref().unwrap_or("auto-detect")
+    );
     ok("vad/silero_vad.onnx", &m.vad, &mut problems);
     let pick = |names: &[&str]| {
         names
@@ -453,7 +481,7 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
         }
     }
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-    match Mic::start(cfg.mic_device.as_deref(), cfg.target_sample_rate, mic_tx) {
+    match Mic::start(cfg.mic_device.as_deref(), cfg.target_sample_rate, mic_tx, 1.0) {
         Ok(_mic) => {
             let deadline = Instant::now() + Duration::from_millis(1500);
             let (mut n, mut sum) = (0usize, 0f64);
@@ -472,7 +500,11 @@ async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
                 problems += 1;
                 println!("[mic] probe: device delivers SILENCE (rms {rms:.6}) — on macOS grant microphone permission to the terminal (System Settings > Privacy & Security > Microphone), or pick another device with --device");
             } else {
-                println!("[mic] probe: signal ok (rms {rms:.4} over {n} samples)");
+                let db = 20.0 * rms.max(1e-9).log10();
+                println!("[mic] probe: signal ok (rms {rms:.4} ≈ {db:.0} dBFS over {n} samples)");
+                if rms < 0.02 {
+                    println!("[mic] hint: this is quiet room tone. Speak and watch `heard utterance` rms_db in `ciel-voice run` — if speech stays below ~-40 dB, whisper will hallucinate; raise System Settings > Sound > Input volume or pass --mic-gain 4-10 on run/listen");
+                }
             }
         }
         Err(e) => println!("[mic] probe: cannot open an input device ({e})"),

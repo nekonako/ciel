@@ -33,10 +33,19 @@ URL ?= http://127.0.0.1:$(PORT)
 VOICE_MODELS ?= models/voice
 # ASR model size: tiny | base | small | medium (int8). Bigger = better wake-word
 # accuracy; e.g. `make voice-models ASR_SIZE=small && make voice-run ASR_SIZE=small`.
-ASR_SIZE ?= tiny
+# "auto" (default) does not pin a size: the binary scans models/voice/asr and
+# picks the best installed model (voice-models still needs an explicit size).
+ASR_SIZE ?= auto
+# Empty = auto (no CIEL_VOICE_ASR pin); otherwise "whisper-$(ASR_SIZE)-int8".
+ASR_ENV = $(if $(filter auto,$(ASR_SIZE)),,CIEL_VOICE_ASR=whisper-$(ASR_SIZE)-int8)
+# Only meaningful for voice-models (never with ASR_SIZE=auto).
 ASR_DIR ?= $(VOICE_MODELS)/asr/whisper-$(ASR_SIZE)-int8
+# ASR_DIR but auto-resolved to the first installed int8 model when ASR_SIZE=auto.
+ASR_SEL_DIR ?= $(if $(filter auto,$(ASR_SIZE)),$(firstword $(wildcard $(VOICE_MODELS)/asr/*-int8)),$(ASR_DIR))
 # Force the ASR language (e.g. en, id, ja); empty = auto-detect.
 VOICE_LANG ?=
+# Digital mic pre-amplification; raise (e.g. 6) if transcripts are noise tags.
+MIC_GAIN ?= 1
 TTS_DIR ?= $(VOICE_MODELS)/tts/default
 VITS_BASE ?= https://huggingface.co/csukuangfj/vits-ljs/resolve/main
 AVATAR_DIR ?= packages/ciel-avatar
@@ -210,6 +219,7 @@ voice: ## Build the voice daemon + CLI (debug)
 	cargo build -p ciel-voice
 
 voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium): VAD + whisper int8 + vits-ljs TTS
+	@if [ "$(ASR_SIZE)" = "auto" ]; then echo "voice-models: pick a size, e.g. make voice-models ASR_SIZE=small (tiny|base|small|medium)"; exit 1; fi
 	@mkdir -p $(VOICE_MODELS)/vad $(ASR_DIR)
 	@if [ ! -f $(VOICE_MODELS)/vad/silero_vad.onnx ]; then \
 	  echo "[voice-models] downloading silero_vad.onnx"; \
@@ -240,7 +250,7 @@ voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium): VAD 
 	@echo "[voice-models] done: vad + asr + tts under $(VOICE_MODELS)/"
 
 voice-selftest: voice ## Headless pipeline test: TTS -> wav -> VAD -> ASR (no mic)
-	@for f in $(VOICE_MODELS)/vad/silero_vad.onnx $(ASR_DIR)/encoder-int8.onnx $(ASR_DIR)/tokens.txt $(VOICE_MODELS)/tts/default/tokens.txt; do \
+	@for f in $(VOICE_MODELS)/vad/silero_vad.onnx $(ASR_SEL_DIR)/encoder-int8.onnx $(ASR_SEL_DIR)/tokens.txt $(VOICE_MODELS)/tts/default/tokens.txt; do \
 	  [ -f $$f ] || { echo "missing $$f — run: make voice-models (and check tts/default)"; exit 1; }; \
 	done; \
 	ls $(VOICE_MODELS)/tts/default/*.onnx >/dev/null 2>&1 || { echo "no .onnx model in $(VOICE_MODELS)/tts/default"; exit 1; }
@@ -253,15 +263,15 @@ voice-selftest-llm: voice ## Selftest plus the full loop: LLM answer -> TTS (MOD
 voice-status: voice ## Query a running voice daemon over its WebSocket
 	./target/debug/ciel-voice status
 
-voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop; ASR_SIZE/VOICE_LANG also apply)
-	./target/debug/ciel-voice listen --models-dir $(VOICE_MODELS) --duration $(LISTEN_SECS)
+voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop; ASR_SIZE/VOICE_LANG/MIC_GAIN also apply)
+	$(ASR_ENV) ./target/debug/ciel-voice listen --models-dir $(VOICE_MODELS) --duration $(LISTEN_SECS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN)
 
 # The daemon's brain is the server (one model instance, shared "ciel"
 # session): --server-url wires it in. Override with e.g.
 # VOICE_EXTRA="--server-url http://127.0.0.1:9090 --ws-port 8770".
 VOICE_EXTRA ?= --server-url $(URL) --avatar
-voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server)
-	CIEL_VOICE_ASR=whisper-$(ASR_SIZE)-int8 ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) $(VOICE_EXTRA)
+voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server; ASR_SIZE/VOICE_LANG/MIC_GAIN also apply)
+	$(ASR_ENV) ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN) $(VOICE_EXTRA)
 
 # Doctor for split setups (voice/avatar on one machine, server on another,
 # e.g. over an SSH tunnel): checks voice assets + mic/speaker devices (with a
@@ -269,7 +279,7 @@ voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel
 # Override with e.g. VOICE_DOCTOR_EXTRA="--server-url http://192.168.1.10:8080".
 VOICE_DOCTOR_EXTRA ?= --server-url $(URL)
 voice-doctor: voice ## Doctor: voice assets + mic/speaker devices + server round-trip
-	CIEL_VOICE_ASR=whisper-$(ASR_SIZE)-int8 ./target/debug/ciel-voice doctor --models-dir $(VOICE_MODELS) $(VOICE_DOCTOR_EXTRA)
+	$(ASR_ENV) ./target/debug/ciel-voice doctor --models-dir $(VOICE_MODELS) $(VOICE_DOCTOR_EXTRA)
 
 # ---------- unified assistant ----------
 

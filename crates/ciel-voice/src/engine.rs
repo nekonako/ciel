@@ -144,6 +144,11 @@ fn pipeline_main(
             return;
         }
     };
+    tracing::info!(
+        model = %cfg.models.asr_dir.display(),
+        language = cfg.asr_language.as_deref().unwrap_or("auto"),
+        "asr model loaded"
+    );
     let asr = match Asr::new(&cfg.models.asr_dir, cfg.asr_language.as_deref(), 2) {
         Ok(a) => a,
         Err(e) => {
@@ -186,7 +191,12 @@ fn pipeline_main(
         }
     };
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<f32>>();
-    let mic = match Mic::start(cfg.mic_device.as_deref(), cfg.target_sample_rate, mic_tx) {
+    let mic = match Mic::start(
+        cfg.mic_device.as_deref(),
+        cfg.target_sample_rate,
+        mic_tx,
+        cfg.mic_gain,
+    ) {
         Ok(m) => m,
         Err(e) => {
             emit(
@@ -367,7 +377,21 @@ fn handle_utterance(
     // Every heard utterance is logged: when "nothing happens" after the wake
     // word, this line (plus the wake scan below) shows what the mic actually
     // delivered and whether ASR spelled the wake word as configured.
-    tracing::info!(transcript = %transcript, "heard utterance");
+    // rms_db/peak tell whether the audio itself is the problem (whisper
+    // hallucinates noise tags like "[Buzzing" on very low levels).
+    let (mut sumsq, mut peak) = (0f64, 0f32);
+    for s in utterance.iter() {
+        sumsq += (*s as f64) * (*s as f64);
+        peak = peak.max(s.abs());
+    }
+    let rms = (sumsq / utterance.len().max(1) as f64).sqrt();
+    let rms_db = 20.0 * rms.max(1e-9).log10();
+    tracing::info!(
+        transcript = %transcript,
+        rms_db = format!("{rms_db:.1}"),
+        peak = format!("{peak:.3}"),
+        "heard utterance"
+    );
     emit(
         events,
         VoiceEvent::Transcript {

@@ -107,6 +107,9 @@ pub struct VoiceConfig {
     /// Conversation session id shared with the CLI and the avatar page, so
     /// every channel sees the same memory (server-side session storage).
     pub session_id: String,
+    /// Digital mic pre-amplification (1.0 = unchanged). Raise it when the
+    /// input level is too low and whisper hallucinates noise tags.
+    pub mic_gain: f32,
 }
 
 impl Default for VoiceConfig {
@@ -132,6 +135,7 @@ impl Default for VoiceConfig {
             avatar_relay: None,
             server_url: None,
             session_id: "ciel".into(),
+            mic_gain: 1.0,
         }
     }
 }
