@@ -73,6 +73,57 @@ fn resolve_asr_dir(base: &Path) -> PathBuf {
         .unwrap_or_else(|| asr_root.join("whisper-tiny-int8"))
 }
 
+/// Pick the TTS model directory under `<base>/tts/`: `CIEL_VOICE_TTS`
+/// (a directory name) wins; otherwise the best model available, preferring
+/// Kokoro (natural prosody) over the VITS `default`, then any other
+/// complete model. Falls back to `tts/default` so errors stay informative.
+fn resolve_tts_dir(base: &Path) -> PathBuf {
+    let tts_root = base.join("tts");
+    let ready = |p: &Path| {
+        p.join("tokens.txt").is_file()
+            && (p.join("model.onnx").is_file()
+                || std::fs::read_dir(p)
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .any(|e| e.path().extension().map(|x| x == "onnx").unwrap_or(false))
+                    })
+                    .unwrap_or(false))
+    };
+    if let Ok(name) = std::env::var("CIEL_VOICE_TTS") {
+        if !name.is_empty() {
+            return tts_root.join(name);
+        }
+    }
+    // Quality first: kokoro beats the legacy VITS default.
+    fn rank(p: &Path) -> (u8, String) {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let quality: u8 = if name.contains("kokoro") {
+            0
+        } else if name == "default" {
+            1
+        } else {
+            2
+        };
+        (quality, name)
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&tts_root)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && ready(p))
+                .collect()
+        })
+        .unwrap_or_default();
+    candidates.sort_by_key(|p| rank(p));
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| tts_root.join("default"))
+}
+
 impl ModelPaths {
     /// Default layout under a base models directory:
     /// `<base>/vad/silero_vad.onnx`, `<base>/asr/<name>/*`, `<base>/tts/<name>/*`.
@@ -82,7 +133,7 @@ impl ModelPaths {
             base: base.to_path_buf(),
             vad: base.join("vad").join("silero_vad.onnx"),
             asr_dir: resolve_asr_dir(base),
-            tts_dir: base.join("tts").join("default"),
+            tts_dir: resolve_tts_dir(base),
         }
     }
 
@@ -91,10 +142,20 @@ impl ModelPaths {
         if !self.vad.exists() {
             return Err(missing(&self.vad));
         }
-        for f in ["model.onnx", "tokens.txt"] {
-            let p = self.tts_dir.join(f);
-            if !p.exists() {
-                return Err(missing(&p));
+        if !self.tts_dir.join("tokens.txt").exists() {
+            return Err(missing(&self.tts_dir.join("tokens.txt")));
+        }
+        if !self.tts_dir.join("voices.bin").exists() {
+            // VITS-style models need an onnx model on disk; kokoro models
+            // are fine as long as tokens.txt is there (checked above).
+            let has_onnx = std::fs::read_dir(&self.tts_dir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .any(|e| e.path().extension().map(|x| x == "onnx").unwrap_or(false))
+                })
+                .unwrap_or(false);
+            if !has_onnx {
+                return Err(missing(&self.tts_dir.join("model.onnx")));
             }
         }
         Ok(())
@@ -172,7 +233,7 @@ impl Default for VoiceConfig {
             speaker_device: None,
             speaker: true,
             tts_sid: 0,
-            tts_speed: 0.9,
+            tts_speed: 1.05,
             avatar_relay: None,
             server_url: None,
             session_id: "ciel".into(),

@@ -88,7 +88,7 @@ impl Default for VoiceSettings {
             system_prompt: None,
             max_answer_tokens: 256,
             tts_sid: 0,
-            tts_speed: 0.9,
+            tts_speed: 1.05,
         }
     }
 }
