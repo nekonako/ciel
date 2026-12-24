@@ -418,6 +418,24 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
                     Speaker::start(speaker_device.as_deref(), audio_rate, queue.clone())?;
                     speaker_started = true;
                     println!("[ciel-voice] speaker open @ {audio_rate} Hz");
+                    // Playback vitals: prove samples are flowing (and loud)
+                    // instead of leaving "no sound" reports guessing.
+                    let q = queue.clone();
+                    tokio::spawn(async move {
+                        let mut last = 0u64;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            let c = q.consumed();
+                            if c != last {
+                                println!(
+                                    "[ciel-voice] playback: {c} samples played, peak {:.2}, queue {} pending",
+                                    q.peak(),
+                                    q.len()
+                                );
+                                last = c;
+                            }
+                        }
+                    });
                 }
             }
             Some("audio_end") => {}

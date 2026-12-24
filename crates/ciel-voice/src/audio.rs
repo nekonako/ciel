@@ -2,6 +2,7 @@
 //! playback fed from a shared queue.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -45,19 +46,48 @@ impl Resampler {
 /// Shared playback queue: TTS threads push, the cpal callback pops.
 pub struct PlaybackQueue {
     inner: Mutex<VecDeque<f32>>,
+    /// Total samples handed to the queue (diagnostics).
+    pushed: std::sync::atomic::AtomicU64,
+    /// Total samples the speaker callback has consumed (diagnostics).
+    consumed: std::sync::atomic::AtomicU64,
+    /// Largest absolute amplitude seen in the queue, f32 bits (diagnostics).
+    peak_bits: std::sync::atomic::AtomicU32,
 }
 
 impl PlaybackQueue {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(VecDeque::new()),
+            pushed: std::sync::atomic::AtomicU64::new(0),
+            consumed: std::sync::atomic::AtomicU64::new(0),
+            peak_bits: std::sync::atomic::AtomicU32::new(0),
         })
+    }
+
+    pub fn pushed(&self) -> u64 {
+        self.pushed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn consumed(&self) -> u64 {
+        self.consumed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Largest amplitude the queue has ever carried, as f32.
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn note_peak(&self, samples: &[f32]) {
+        let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+        if peak > 0.0 {
+            self.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
     }
 
     pub fn push(&self, samples: &[f32]) {
         if let Ok(mut q) = self.inner.lock() {
             q.extend(samples.iter().copied());
         }
+        self.note_peak(samples);
+        self.pushed.fetch_add(samples.len() as u64, Ordering::Relaxed);
     }
 
     pub fn len(&self) -> usize {
@@ -79,6 +109,7 @@ impl PlaybackQueue {
                 }
             }
         }
+        self.consumed.fetch_add(out.len() as u64, Ordering::Relaxed);
     }
 }
 
