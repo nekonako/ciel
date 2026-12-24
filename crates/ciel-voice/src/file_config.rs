@@ -42,6 +42,9 @@ pub struct ServerSection {
     pub no_voice_wake: Option<bool>,
     pub voice_lang: Option<String>,
     pub voice_session: Option<String>,
+    /// Wake-word (KWS) sensitivity for /voice. Lower = more sensitive
+    /// (0.05 default; try 0.02 for quiet mics, 0.15+ against noise).
+    pub kws_threshold: Option<f32>,
 }
 
 /// `[voice]` — read by the `ciel-voice` binary (every subcommand).

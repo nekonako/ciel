@@ -27,6 +27,7 @@ n_gpu_layers = 0
 voice_models = "models/voice"     # vad/ asr/ tts/ kws/ live here
 voice_wake = ["ciel"]             # wake words for the /voice endpoint; no_voice_wake below turns gating off
 # no_voice_wake = false             # true = transcribe every utterance
+# kws_threshold = 0.05              # wake sensitivity: 0.02 = quiet mics, 0.15+ = noisy rooms
 voice_lang = "en"                 # "auto" = detect per utterance
 # voice_session = "ciel"            # shared with CLI + avatar page
 

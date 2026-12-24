@@ -73,6 +73,12 @@ struct Args {
     #[arg(long)]
     no_voice_wake: bool,
 
+    /// Wake-word (KWS) sensitivity for /voice (0..1). Lower = more
+    /// sensitive: 0.02 for quiet mics, 0.15+ against background noise.
+    /// Default: server.kws_threshold in ciel.toml, else 0.05.
+    #[arg(long, value_name = "T")]
+    kws_threshold: Option<f32>,
+
     /// ASR language hint for /voice (e.g. en, id; default auto-detect).
     #[arg(long, value_name = "LANG")]
     voice_lang: Option<String>,
@@ -159,9 +165,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.n_threads = threads;
     state.use_mlock = mlock;
     let state: SharedState = Arc::new(state);
+    let kws_threshold = args.kws_threshold.or(fs.kws_threshold);
     let voice_settings = ciel_server::voice::VoiceSettings {
         models_dir: voice_models,
         wake_words: if no_voice_wake { Vec::new() } else { voice_wake.clone() },
+        kws_threshold,
         language: voice_lang,
         session: voice_session,
         ..Default::default()
