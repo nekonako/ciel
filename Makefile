@@ -223,6 +223,9 @@ get: ## Download a model from Hugging Face (REPO=... FILE=...)
 cli: ## Build the terminal client (debug)
 	cargo build -p ciel-cli
 
+spec-spike: ## Build the MTP speculative-decoding spike (debug, CPU-only)
+	cargo build -p ciel-spec-spike
+
 run: cli ## Build the CLI and start an interactive chat
 	./target/debug/ciel
 
