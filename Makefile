@@ -10,7 +10,7 @@
 #   make doctor        pinned build env + cache stats (wiring self-check)
 #
 # Voice pipeline:
-#   make voice-models    one-time download of the VAD + ASR models
+#   make voice-models    one-time download of the VAD + ASR + TTS models
 #   make voice-selftest  headless pipeline test (TTS -> wav -> VAD -> ASR)
 #   make voice-listen    one-shot mic transcript (LISTEN_SECS=10 to auto-stop)
 #   make voice-run       full daemon (mic + speaker + wake word)
@@ -32,6 +32,8 @@ PORT ?= 8080
 URL ?= http://127.0.0.1:$(PORT)
 VOICE_MODELS ?= models/voice
 ASR_DIR ?= $(VOICE_MODELS)/asr/whisper-tiny-int8
+TTS_DIR ?= $(VOICE_MODELS)/tts/default
+VITS_BASE ?= https://huggingface.co/csukuangfj/vits-ljs/resolve/main
 AVATAR_DIR ?= packages/ciel-avatar
 RELAY_URL ?= ws://127.0.0.1:8790/
 # `make say SAY="text here"` — optional: AVATAR=1 forwards to the relay.
@@ -202,7 +204,7 @@ run: cli ## Build the CLI and start an interactive chat
 voice: ## Build the voice daemon + CLI (debug)
 	cargo build -p ciel-voice
 
-voice-models: ## One-time download of silero VAD + whisper-tiny int8 models
+voice-models: ## One-time download of silero VAD + whisper-tiny int8 + vits-ljs TTS models
 	@mkdir -p $(VOICE_MODELS)/vad $(ASR_DIR)
 	@if [ ! -f $(VOICE_MODELS)/vad/silero_vad.onnx ]; then \
 	  echo "[voice-models] downloading silero_vad.onnx"; \
@@ -223,7 +225,14 @@ voice-models: ## One-time download of silero VAD + whisper-tiny int8 models
 	  cp "$$tok" $(ASR_DIR)/tokens.txt; \
 	  rm -rf "$$tmp"; \
 	fi
-	@echo "[voice-models] done: vad + asr under $(VOICE_MODELS)/ (tts/default must exist separately)"
+	@if [ ! -f $(TTS_DIR)/vits-ljs.onnx ]; then \
+	  echo "[voice-models] downloading vits-ljs TTS (fp32, ~110 MB)"; \
+	  mkdir -p $(TTS_DIR); \
+	  curl -L --retry 3 -o $(TTS_DIR)/vits-ljs.onnx $(VITS_BASE)/vits-ljs.onnx; \
+	  curl -L --retry 3 -o $(TTS_DIR)/tokens.txt $(VITS_BASE)/tokens.txt; \
+	  curl -L --retry 3 -o $(TTS_DIR)/lexicon.txt $(VITS_BASE)/lexicon.txt; \
+	fi
+	@echo "[voice-models] done: vad + asr + tts under $(VOICE_MODELS)/"
 
 voice-selftest: voice ## Headless pipeline test: TTS -> wav -> VAD -> ASR (no mic)
 	@for f in $(VOICE_MODELS)/vad/silero_vad.onnx $(ASR_DIR)/encoder-int8.onnx $(ASR_DIR)/tokens.txt $(VOICE_MODELS)/tts/default/tokens.txt; do \
