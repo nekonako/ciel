@@ -51,6 +51,12 @@ VOICE_LANG ?=
 # Digital mic pre-amplification; raise (e.g. 6) if transcripts are noise tags.
 MIC_GAIN ?= 1
 TTS_DIR ?= $(VOICE_MODELS)/tts/default
+KOKORO_DIR ?= $(VOICE_MODELS)/tts/kokoro
+KOKORO_URL ?= https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2
+# The official kokoro tarball ships WITHOUT a lexicon, but sherpa-onnx >= 2.0
+# requires one (espeak-ng-data is ignored). This IPA lexicon from the
+# kokoro-multi-lang-v1_1 pack matches the v0_19 token space exactly.
+KOKORO_LEXICON_URL ?= https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_1/resolve/main/lexicon-us-en.txt
 KWS_DIR ?= $(VOICE_MODELS)/kws
 # Streaming wake-word (keyword spotting) model: zipformer zh-en 3M, ~5 MB int8.
 KWS_URL ?= https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2
@@ -253,6 +259,20 @@ voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium|large-
 	  curl -L --retry 3 -o $(TTS_DIR)/vits-ljs.onnx $(VITS_BASE)/vits-ljs.onnx; \
 	  curl -L --retry 3 -o $(TTS_DIR)/tokens.txt $(VITS_BASE)/tokens.txt; \
 	  curl -L --retry 3 -o $(TTS_DIR)/lexicon.txt $(VITS_BASE)/lexicon.txt; \
+	fi
+	@if [ ! -f $(KOKORO_DIR)/voices.bin ]; then \
+	  echo "[voice-models] installing kokoro TTS (int8, ~98 MB) — auto-preferred over vits-ljs"; \
+	  tmp=$(KOKORO_DIR).dl-tmp; rm -rf "$$tmp"; mkdir -p "$$tmp"; \
+	  curl -L --retry 3 -o "$$tmp/kokoro.tar.bz2" $(KOKORO_URL); \
+	  tar -xjf "$$tmp/kokoro.tar.bz2" -C "$$tmp"; \
+	  src=$$(find "$$tmp" -type d -name 'kokoro*' | head -1); \
+	  { [ -n "$$src" ] && [ -f "$$src/voices.bin" ] && [ -f "$$src/tokens.txt" ]; } || { echo "[voice-models] unexpected kokoro tarball layout"; rm -rf "$$tmp"; exit 1; }; \
+	  mkdir -p $(KOKORO_DIR); cp -r "$$src"/. $(KOKORO_DIR)/; rm -rf "$$tmp"; \
+	fi
+	@if [ ! -f $(KOKORO_DIR)/dict/lexicon-us-en.txt ]; then \
+	  echo "[voice-models] fetching kokoro lexicon (required by sherpa-onnx >= 2.0)"; \
+	  mkdir -p $(KOKORO_DIR)/dict; \
+	  curl -L --retry 3 -o $(KOKORO_DIR)/dict/lexicon-us-en.txt $(KOKORO_LEXICON_URL); \
 	fi
 	@if [ ! -f $(KWS_DIR)/tokens.txt ]; then \
 	  echo "[voice-models] installing kws wake-word model (zipformer zh-en 3M)"; \

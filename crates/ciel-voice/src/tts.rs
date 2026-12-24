@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use sherpa_onnx::{
-    GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig,
-    OfflineTtsVitsModelConfig,
+    GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsKokoroModelConfig,
+    OfflineTtsModelConfig, OfflineTtsVitsModelConfig,
 };
 
 pub struct Tts {
@@ -23,43 +23,122 @@ fn any_onnx(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.extension().map(|x| x == "onnx").unwrap_or(false))
 }
 
+/// Normalize audio to a consistent playback level. TTS models output wildly
+/// different levels (VITS LJSpeech often peaks near -20 dBFS, which sounds
+/// quiet next to a close-talking mic). Scale so the loudest sample hits
+/// `target`, never applying more than `max_gain`x to avoid pumping noise.
+const TARGET_PEAK: f32 = 0.85;
+const MAX_GAIN: f32 = 6.0;
+
+fn normalize_peak(samples: &mut [f32], target: f32, max_gain: f32) {
+    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    if peak < 1e-6 {
+        return; // silence: nothing to normalize
+    }
+    let gain = (target / peak).min(max_gain);
+    if (gain - 1.0).abs() < 0.05 {
+        return; // already close: leave it alone
+    }
+    for s in samples.iter_mut() {
+        *s = (*s * gain).clamp(-1.0, 1.0);
+    }
+}
+
+/// Directory with espeak-ng phoneme data, if the model ships one.
+fn espeak_dir(tts_dir: &Path) -> Option<PathBuf> {
+    for candidate in ["espeak-ng-data", "data_dir", "data"] {
+        let p = tts_dir.join(candidate);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Kokoro lexicon file ("word| IPA phones"), if present. Searched in the
+/// common locations the official and mirror model packs use.
+fn kokoro_lexicon(tts_dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        "dict/lexicon-us-en.txt",
+        "lexicon-us-en.txt",
+        "dict/lexicon.txt",
+        "lexicon.txt",
+    ] {
+        let p = tts_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl Tts {
-    /// Load a VITS/TTS model directory (model.onnx, tokens.txt, optional lexicon).
+    /// Load a TTS model directory. Two layouts are supported:
+    /// - **Kokoro** (`voices.bin` + `model.onnx`/`model.*.onnx` + tokens):
+    ///   much more natural prosody than VITS, used when present.
+    /// - **VITS/Piper** (legacy): `model.onnx` + `tokens.txt`, optional lexicon.
     pub fn new(tts_dir: &Path, num_threads: i32) -> anyhow::Result<Self> {
         let model = pick(tts_dir, &["model.onnx"])
             .or_else(|| any_onnx(tts_dir))
             .ok_or_else(|| anyhow::anyhow!("no onnx model found in {}", tts_dir.display()))?;
         let tokens = pick(tts_dir, &["tokens.txt"])
             .ok_or_else(|| anyhow::anyhow!("tokens.txt missing in {}", tts_dir.display()))?;
-        let lexicon = pick(tts_dir, &["lexicon.txt", "lexicon.json"]);
+        let debug = std::env::var("CIEL_TTS_DEBUG").is_ok();
 
-        let mut vits = OfflineTtsVitsModelConfig {
-            model: Some(model.to_string_lossy().into_owned()),
-            tokens: Some(tokens.to_string_lossy().into_owned()),
-            lexicon: lexicon.map(|p| p.to_string_lossy().into_owned()),
-            noise_scale: 0.667,
-            noise_scale_w: 0.8,
-            length_scale: 1.0,
-            ..Default::default()
-        };
-        // Models without a lexicon may still ship espeak-ng data for phonemization.
-        if vits.lexicon.is_none() {
-            for candidate in ["espeak-ng-data", "data_dir", "data"] {
-                let p = tts_dir.join(candidate);
-                if p.is_dir() {
-                    vits.data_dir = Some(p.to_string_lossy().into_owned());
-                    break;
+        let model_config = if tts_dir.join("voices.bin").is_file() {
+            let mut kokoro = OfflineTtsKokoroModelConfig {
+                model: Some(model.to_string_lossy().into_owned()),
+                voices: Some(tts_dir.join("voices.bin").to_string_lossy().into_owned()),
+                tokens: Some(tokens.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            // sherpa-onnx >= 2.0: espeak-ng-data (`data_dir`) is ignored by
+            // the Kokoro backend — synthesis requires an explicit lexicon
+            // mapping words to IPA phonemes. Without it every Generate()
+            // call fails with "No lexicon available".
+            let lexicon = kokoro_lexicon(tts_dir);
+            kokoro.lexicon = lexicon
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            if let Some(dir) = espeak_dir(tts_dir) {
+                // Kept for older sherpa versions that still read it.
+                kokoro.data_dir = Some(dir.to_string_lossy().into_owned());
+            }
+            OfflineTtsModelConfig {
+                kokoro,
+                num_threads,
+                provider: Some("cpu".to_string()),
+                debug,
+                ..Default::default()
+            }
+        } else {
+            let lexicon = pick(tts_dir, &["lexicon.txt", "lexicon.json"]);
+            let mut vits = OfflineTtsVitsModelConfig {
+                model: Some(model.to_string_lossy().into_owned()),
+                tokens: Some(tokens.to_string_lossy().into_owned()),
+                lexicon: lexicon.map(|p| p.to_string_lossy().into_owned()),
+                noise_scale: 0.667,
+                noise_scale_w: 0.8,
+                length_scale: 1.0,
+                ..Default::default()
+            };
+            // Models without a lexicon may still ship espeak-ng data.
+            if vits.lexicon.is_none() {
+                if let Some(dir) = espeak_dir(tts_dir) {
+                    vits.data_dir = Some(dir.to_string_lossy().into_owned());
                 }
             }
-        }
-
-        let config = OfflineTtsConfig {
-            model: OfflineTtsModelConfig {
+            OfflineTtsModelConfig {
                 vits,
                 num_threads,
                 provider: Some("cpu".to_string()),
+                debug,
                 ..Default::default()
-            },
+            }
+        };
+
+        let config = OfflineTtsConfig {
+            model: model_config,
             ..Default::default()
         };
         let engine =
@@ -90,7 +169,14 @@ impl Tts {
         let audio = self
             .engine
             .generate_with_config(text, &gen, Some(|_s: &[f32], _p: f32| -> bool { true }))
-            .ok_or_else(|| anyhow::anyhow!("TTS generation failed for: {text:?}"))?;
-        Ok((audio.samples().to_vec(), audio.sample_rate()))
+            .ok_or_else(|| {
+                // sherpa logs the root cause to stderr; mirror it here so a
+                // bare Option never hides the reason.
+                eprintln!("[tts] generate returned None for {text:?} (see sherpa stderr above)");
+                anyhow::anyhow!("TTS generation failed for: {text:?}")
+            })?;
+        let mut samples = audio.samples().to_vec();
+        normalize_peak(&mut samples, TARGET_PEAK, MAX_GAIN);
+        Ok((samples, audio.sample_rate()))
     }
 }

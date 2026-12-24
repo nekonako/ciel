@@ -57,6 +57,10 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Optional WAV dump of the server's TTS audio: CIEL_PROBE_OUT=out.wav
+    let out_path = std::env::var("CIEL_PROBE_OUT").ok();
+    let mut recorded: Vec<f32> = Vec::new();
+
     let mut audio_frames = 0u64;
     let mut audio_samples = 0u64;
     let mut energy = 0f64;
@@ -83,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
+                recorded.extend_from_slice(&chunk);
                 audio_samples += chunk.len() as u64;
                 energy += chunk.iter().map(|s| (s * s) as f64).sum::<f64>();
                 peak = peak.max(chunk.iter().fold(0f32, |m, s| m.max(s.abs())));
@@ -109,5 +114,35 @@ async fn main() -> anyhow::Result<()> {
         20.0 * (rms + 1e-12).log10(),
         peak
     );
+
+    if let Some(path) = out_path.filter(|_| !recorded.is_empty()) {
+        write_wav(&path, rate as u32, &recorded)?;
+        println!("[probe] wrote {} samples -> {path}", recorded.len());
+    }
+    Ok(())
+}
+
+/// Minimal canonical 16-bit PCM mono WAV writer.
+fn write_wav(path: &str, rate: u32, samples: &[f32]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let data_bytes = (samples.len() * 2) as u32;
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36 + data_bytes).to_le_bytes())?;
+    f.write_all(b"WAVE")?;
+    f.write_all(b"fmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?; // PCM
+    f.write_all(&1u16.to_le_bytes())?; // mono
+    f.write_all(&rate.to_le_bytes())?;
+    f.write_all(&(rate * 2).to_le_bytes())?;
+    f.write_all(&2u16.to_le_bytes())?;
+    f.write_all(&16u16.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data_bytes.to_le_bytes())?;
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        f.write_all(&v.to_le_bytes())?;
+    }
     Ok(())
 }
