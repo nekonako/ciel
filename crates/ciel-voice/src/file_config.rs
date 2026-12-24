@@ -36,6 +36,8 @@ pub struct ServerSection {
     pub n_gpu_layers: Option<u32>,
     pub threads: Option<i32>,
     pub mlock: Option<bool>,
+    /// Force CPU-only (hide the CUDA backend entirely).
+    pub no_gpu: Option<bool>,
     pub models_dir: Option<PathBuf>,
     pub voice_models: Option<PathBuf>,
     pub voice_wake: Vec<String>,

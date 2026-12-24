@@ -51,6 +51,14 @@ struct Args {
     #[arg(long)]
     mlock: bool,
 
+    /// Force CPU-only: hide the CUDA backend entirely. Unlike
+    /// --n-gpu-layers 0 (which still initialises CUDA and reserves VRAM
+    /// for backend buffers), this makes llama.cpp see no GPU at all —
+    /// the fix for "failed to create context" on a nearly-full GPU.
+    /// Default: server.no_gpu in ciel.toml, else false.
+    #[arg(long)]
+    no_gpu: bool,
+
     /// Directory that /api/download writes fetched models into.
     /// Default: server.models_dir in ciel.toml, else "models".
     #[arg(long)]
@@ -135,6 +143,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| fs.voice_session.clone())
         .unwrap_or_else(|| "ciel".to_string());
 
+    // --no-gpu / server.no_gpu: hide CUDA before the engine (and its
+    // backend init) starts, so llama.cpp cannot touch the GPU at all.
+    let no_gpu = args.no_gpu || fs.no_gpu.unwrap_or(false);
+    if no_gpu {
+        // SAFETY: no other threads exist yet; engine threads spawn below.
+        unsafe {
+            std::env::set_var("CUDA_VISIBLE_DEVICES", "");
+        }
+        println!("[ciel] --no-gpu: CUDA hidden, inference is CPU-only");
+    }
     let engine = Engine::spawn()?;
 
     // Startup model is optional — an empty server can still serve /health,

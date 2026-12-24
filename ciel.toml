@@ -21,6 +21,7 @@ host = "0.0.0.0"          # "127.0.0.1" to listen locally only
 port = 8080
 ctx_size = 2048
 n_gpu_layers = 0
+# no_gpu = false                 # true = hide CUDA entirely (pure CPU); use when the GPU is nearly full and n_gpu_layers=0 still fails
 # threads = 0               # 0 = llama.cpp default
 # mlock = false
 # models_dir = "models"             # where downloads land
