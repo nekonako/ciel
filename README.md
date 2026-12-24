@@ -106,6 +106,46 @@ replies with a `tool_calls` message in the OpenAI envelope).
 
 Error responses always use the OpenAI envelope: `{"error": {"message", "type", "code"}}`.
 
+## Split setup: voice/avatar on one machine, server on another
+
+The voice pipeline and the avatar page only need `ciel-server` reachable over
+HTTP (CORS is open, so the page can talk to a forwarded server directly).
+Start the server on the PC (`make serve`), then tunnel its port from the
+laptop:
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 user@pc
+```
+
+On the laptop (after `make voice-models` + a TTS model, and building
+`ciel-voice`), diagnose in one command:
+
+```bash
+./target/debug/ciel-voice doctor --server-url http://127.0.0.1:8080
+# voice assets, mic/speaker devices (with a live silence probe — catches the
+# macOS microphone-permission trap), and a real chat round-trip through the
+# tunnel
+```
+
+Then check what the ASR actually hears when you say the wake word:
+
+```bash
+./target/debug/ciel-voice listen
+```
+
+Wake words match **exactly** after case/punctuation normalisation, and ASR
+spellings of unusual names vary between mics and languages. If `listen` shows
+the wake word arriving as something else (`seal`, `cell`, …), add that
+spelling as an extra wake word:
+
+```bash
+./target/debug/ciel-voice run --server-url http://127.0.0.1:8080 --avatar \
+    --wake-word ciel --wake-word seal
+```
+
+Every heard utterance is logged at info level (`heard utterance …`) so the
+daemon's terminal always shows whether the mic/VAD/ASR produced anything.
+
 ## Development
 
 ```bash

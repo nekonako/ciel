@@ -125,7 +125,7 @@ export CUDA_VISIBLE_DEVICES :=
 endif
 
 .PHONY: help doctor test check e2e smoke verify release serve get cli run \
-       voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run say \
+       voice voice-selftest voice-selftest-llm voice-models voice-status voice-listen voice-run voice-doctor say \
        avatar-install avatar-server avatar-dev avatar-e2e \
        assistant assistant-stop assistant-status
 
@@ -248,6 +248,14 @@ voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop, 0 = 
 VOICE_EXTRA ?= --server-url $(URL) --avatar
 voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server)
 	./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(VOICE_EXTRA)
+
+# Doctor for split setups (voice/avatar on one machine, server on another,
+# e.g. over an SSH tunnel): checks voice assets + mic/speaker devices (with a
+# live silence probe) and does a real chat round-trip against the server URL.
+# Override with e.g. VOICE_DOCTOR_EXTRA="--server-url http://192.168.1.10:8080".
+VOICE_DOCTOR_EXTRA ?= --server-url $(URL)
+voice-doctor: voice ## Doctor: voice assets + mic/speaker devices + server round-trip
+	./target/debug/ciel-voice doctor --models-dir $(VOICE_MODELS) $(VOICE_DOCTOR_EXTRA)
 
 # ---------- unified assistant ----------
 

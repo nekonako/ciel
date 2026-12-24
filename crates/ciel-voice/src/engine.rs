@@ -364,6 +364,10 @@ fn handle_utterance(
     if transcript.is_empty() {
         return;
     }
+    // Every heard utterance is logged: when "nothing happens" after the wake
+    // word, this line (plus the wake scan below) shows what the mic actually
+    // delivered and whether ASR spelled the wake word as configured.
+    tracing::info!(transcript = %transcript, "heard utterance");
     emit(
         events,
         VoiceEvent::Transcript {
@@ -373,6 +377,7 @@ fn handle_utterance(
     );
 
     let (remainder, matched) = text::strip_wake_words(&transcript, &cfg.wake_words);
+    tracing::debug!(matched, remainder = %remainder, "wake-word scan");
     let command = match state.phase {
         Phase::Idle if matched => {
             if remainder.is_empty() {
@@ -380,6 +385,10 @@ fn handle_utterance(
                 state.phase = Phase::Active;
                 state.active_deadline =
                     Some(Instant::now() + Duration::from_secs(cfg.active_timeout_secs));
+                tracing::info!(
+                    timeout_secs = cfg.active_timeout_secs,
+                    "wake word detected — active window armed, speak your command"
+                );
                 emit(events, VoiceEvent::State { phase: state.phase });
                 return;
             }
@@ -401,6 +410,7 @@ fn handle_utterance(
         let _ = tx.send(Outbox::transcript("voice", "user", &command));
     }
 
+    tracing::info!(command = %command, "asking the server for an answer");
     think_and_speak(command, cfg, brain, tts_tx, rt, state, events, avatar_tx);
 }
 
@@ -440,6 +450,7 @@ fn think_and_speak(
     )) {
         Ok(s) => s,
         Err(e) => {
+            tracing::error!(error = %e, "chat request to ciel-server failed");
             emit(
                 events,
                 VoiceEvent::Error {

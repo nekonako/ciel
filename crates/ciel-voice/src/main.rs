@@ -42,6 +42,9 @@ enum Cmd {
     Say(SayArgs),
     /// One-shot listen: print transcripts (and wake-word hits) until stopped.
     Listen(ListenArgs),
+    /// Check a (possibly split) setup: voice assets, mic/speaker devices and
+    /// a real chat round-trip against a running ciel-server.
+    Doctor(DoctorArgs),
     /// Headless pipeline test: TTS -> wav -> VAD -> ASR (no mic/speaker needed).
     Selftest(SelftestArgs),
     /// Query a running daemon over its WebSocket.
@@ -77,6 +80,13 @@ struct RunArgs {
     /// via its parameter relay. Bare flag defaults to ws://127.0.0.1:8790/.
     #[arg(long, num_args = 0..=1, default_missing_value = "ws://127.0.0.1:8790/")]
     avatar: Option<String>,
+    /// Wake word(s), repeatable. Overrides the defaults ("ciel"). Wake words
+    /// are matched exactly after case/punctuation normalisation, so ASR
+    /// spellings of unusual names vary between mics/languages — run
+    /// `ciel-voice listen` to see what is actually heard, then add that
+    /// spelling here (e.g. --wake-word seal --wake-word cell).
+    #[arg(long = "wake-word", value_name = "WORD")]
+    wake_word: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -113,6 +123,22 @@ struct ListenArgs {
     /// Stop after N seconds (0 = until Ctrl-C).
     #[arg(long, default_value_t = 0)]
     duration: u64,
+    /// Wake word(s), repeatable (see `run --wake-word`).
+    #[arg(long = "wake-word", value_name = "WORD")]
+    wake_word: Vec<String>,
+}
+
+#[derive(clap::Args)]
+struct DoctorArgs {
+    #[arg(long, default_value = "models/voice")]
+    models_dir: PathBuf,
+    /// ciel-server to check (health + one real chat round-trip). Omit to
+    /// check only the local voice side.
+    #[arg(long)]
+    server_url: Option<String>,
+    /// Session id for the round-trip question.
+    #[arg(long, default_value = "ciel")]
+    session: String,
 }
 
 #[derive(clap::Args)]
@@ -161,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Run(args) => run(args).await?,
         Cmd::Say(args) => say(args)?,
         Cmd::Listen(args) => listen(args)?,
+        Cmd::Doctor(args) => doctor(args).await?,
         Cmd::Selftest(args) => selftest(args)?,
         Cmd::Status(args) => status(args).await?,
     }
@@ -177,6 +204,10 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         cfg.system_prompt = p;
     }
     cfg.avatar_relay = args.avatar;
+    if !args.wake_word.is_empty() {
+        cfg.wake_words = args.wake_word;
+    }
+    println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
 
     let brain = match &args.server_url {
         Some(url) => {
@@ -281,7 +312,11 @@ fn say(args: SayArgs) -> anyhow::Result<()> {
 // ---------- listen ----------
 
 fn listen(args: ListenArgs) -> anyhow::Result<()> {
-    let cfg = base_config(&args.models_dir);
+    let mut cfg = base_config(&args.models_dir);
+    if !args.wake_word.is_empty() {
+        cfg.wake_words = args.wake_word;
+    }
+    println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
     let vad = ciel_voice::engine::make_vad(&cfg)?;
     let asr = Asr::new(&cfg.models.asr_dir, cfg.asr_language.as_deref(), 2)?;
     let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
@@ -326,6 +361,152 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
         }
     }
     drop(mic);
+    Ok(())
+}
+
+// ---------- doctor ----------
+
+/// One-stop check for split setups (voice/avatar on one machine, server on
+/// another): voice assets exist, audio devices are visible, and — when a
+/// server URL is given — the tunnel actually delivers a chat answer.
+async fn doctor(args: DoctorArgs) -> anyhow::Result<()> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    use std::path::Path;
+
+    let mut problems = 0;
+    let cfg = base_config(&args.models_dir);
+    println!("== ciel-voice doctor ==");
+
+    // 1. voice assets
+    fn ok(what: &str, p: &Path, problems: &mut usize) {
+        if p.is_file() {
+            println!("[models] {what}: ok");
+        } else {
+            *problems += 1;
+            println!("[models] {what}: MISSING ({}) — run: make voice-models", p.display());
+        }
+    }
+    let m = &cfg.models;
+    ok("vad/silero_vad.onnx", &m.vad, &mut problems);
+    let pick = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| m.asr_dir.join(n))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| m.asr_dir.join(names[0]))
+    };
+    ok("asr encoder", &pick(&["encoder-int8.onnx", "encoder.onnx"]), &mut problems);
+    ok("asr decoder", &pick(&["decoder-int8.onnx", "decoder.onnx"]), &mut problems);
+    ok("asr tokens.txt", &m.asr_dir.join("tokens.txt"), &mut problems);
+    // Tts::new prefers model.onnx but falls back to any .onnx in the dir
+    // (e.g. a raw vits-ljs.onnx drop), so doctor must accept the same set.
+    let model_onnx = m.tts_dir.join("model.onnx");
+    if model_onnx.is_file() {
+        ok("tts model", &model_onnx, &mut problems);
+    } else {
+        let any_onnx = std::fs::read_dir(&m.tts_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("onnx")))
+            });
+        match any_onnx {
+            Some(p) => println!("[models] tts model: ok ({})", p.display()),
+            None => {
+                problems += 1;
+                println!("[models] tts model: no .onnx found in {}", m.tts_dir.display());
+            }
+        }
+    }
+    ok("tts tokens.txt", &m.tts_dir.join("tokens.txt"), &mut problems);
+
+    // 2. wake words currently in effect
+    println!("[wake] active wake words: {:?} (override with --wake-word on run/listen)", cfg.wake_words);
+
+    // 3. audio devices + a live mic level probe (a device can open yet deliver
+    //    silence — the classic macOS microphone-permission trap)
+    let host = cpal::default_host();
+    match host.default_input_device() {
+        Some(d) => println!("[audio] default input: {}", d.name().unwrap_or_else(|_| "?".into())),
+        None => println!("[audio] default input: NONE — no microphone visible to this machine"),
+    }
+    match host.default_output_device() {
+        Some(d) => println!("[audio] default output: {}", d.name().unwrap_or_else(|_| "?".into())),
+        None => {
+            problems += 1;
+            println!("[audio] default output: NONE — TTS would have nowhere to play");
+        }
+    }
+    let (mic_tx, mic_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    match Mic::start(cfg.mic_device.as_deref(), cfg.target_sample_rate, mic_tx) {
+        Ok(_mic) => {
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let (mut n, mut sum) = (0usize, 0f64);
+            while Instant::now() < deadline {
+                if let Ok(chunk) = mic_rx.recv_timeout(Duration::from_millis(200)) {
+                    for s in &chunk {
+                        sum += (*s * *s) as f64;
+                    }
+                    n += chunk.len();
+                }
+            }
+            let rms = if n > 0 { (sum / n as f64).sqrt() } else { 0.0 };
+            if n == 0 {
+                println!("[mic] probe: no samples in 1.5s — the input device opens but stays silent");
+            } else if rms < 1e-4 {
+                problems += 1;
+                println!("[mic] probe: device delivers SILENCE (rms {rms:.6}) — on macOS grant microphone permission to the terminal (System Settings > Privacy & Security > Microphone), or pick another device with --device");
+            } else {
+                println!("[mic] probe: signal ok (rms {rms:.4} over {n} samples)");
+            }
+        }
+        Err(e) => println!("[mic] probe: cannot open an input device ({e})"),
+    }
+
+    // 4. server reachability + a real round-trip through whatever path the
+    //    user takes (localhost, LAN or SSH tunnel)
+    match &args.server_url {
+        Some(url) => {
+            let brain = ServerBrain::new(url, &args.session)?;
+            let model = match brain.health().await {
+                Ok(Some(model)) => {
+                    println!("[server] reachable, model loaded: {model}");
+                    Some(model)
+                }
+                Ok(None) => {
+                    problems += 1;
+                    println!("[server] reachable but NO model loaded — load one first (ciel load / POST /api/load)");
+                    None
+                }
+                Err(e) => {
+                    problems += 1;
+                    println!("[server] UNREACHABLE at {url}: {e}");
+                    println!("[server] hint: over SSH use `ssh -N -L 8080:127.0.0.1:8080 user@host` and pass the forwarded URL");
+                    None
+                }
+            };
+            if model.is_some() {
+                match brain
+                    .ask("You are a health-check probe.", "Reply with exactly: OK", 8)
+                    .await
+                {
+                    Ok(answer) => println!("[server] round-trip ok, answer: {:?}", answer.trim()),
+                    Err(e) => {
+                        problems += 1;
+                        println!("[server] round-trip FAILED: {e}");
+                    }
+                }
+            }
+        }
+        None => println!("[server] skipped — pass --server-url http://127.0.0.1:8080 to check it"),
+    }
+
+    if problems > 0 {
+        println!("== doctor: {problems} problem(s) found ==");
+        std::process::exit(1);
+    }
+    println!("== doctor: all checks passed ==");
     Ok(())
 }
 

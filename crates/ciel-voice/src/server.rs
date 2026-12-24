@@ -35,6 +35,11 @@ impl ServerBrain {
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            // A stalled tunnel (SSH forward that silently dies mid-stream)
+            // must not wedge the pipeline thread forever: fail the request
+            // when no bytes arrive for this long. Long gaps *between* SSE
+            // chunks are fine — the timeout resets on every read.
+            .read_timeout(Duration::from_secs(120))
             .build()
             .context("building HTTP client")?;
         Ok(Self { http, url, session: session.to_string() })
