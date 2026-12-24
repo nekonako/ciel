@@ -282,7 +282,7 @@ voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel
 # audio on one machine. Default relay is ws://127.0.0.1:8790/; override with
 # e.g. VOICE_EXTRA="--avatar ws://192.168.1.10:8790/".
 voice-backend: voice ## Voice daemon, backend mode: no local speaker, the avatar page plays audio
-	$(ASR_ENV) ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN) --no-speaker $(if $(strip $(VOICE_EXTRA)),$(VOICE_EXTRA),--avatar)
+	$(ASR_ENV) ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) --mic-gain $(MIC_GAIN) --no-speaker $(if $(strip $(VOICE_EXTRA)),$(VOICE_EXTRA),--avatar ws://127.0.0.1:8790/)
 
 # Doctor for split setups (voice/avatar on one machine, server on another,
 # e.g. over an SSH tunnel): checks voice assets + mic/speaker devices (with a

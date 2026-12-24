@@ -222,13 +222,15 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.mic_device = args.device;
     cfg.speaker_device = args.speaker_device;
     cfg.speaker = !args.no_speaker;
+    cfg.avatar_relay = args.avatar;
+    // Guard AFTER the assignment: base_config() leaves avatar_relay empty,
+    // so checking before the assignment always tripped the bail.
     if !cfg.speaker && cfg.avatar_relay.is_none() {
         anyhow::bail!("backend mode (--no-speaker) needs --avatar <relay-url>: the page would have nothing to play");
     }
     if let Some(p) = args.system_prompt {
         cfg.system_prompt = p;
     }
-    cfg.avatar_relay = args.avatar;
     if !args.wake_word.is_empty() {
         cfg.wake_words = args.wake_word;
     }
