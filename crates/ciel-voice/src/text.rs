@@ -51,11 +51,93 @@ fn lev(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Forgiving token equality: exact, or within one edit for words of 3+
-/// chars. Catches ASR misspellings of the wake word ("Tiel", "siel", "cel"
-/// for "ciel") without letting ordinary words like "cell"/"call" through.
+/// Sound-alike folding for wake-word matching: maps the spellings whisper
+/// invents for the same pronunciation onto one key. The wake word "ciel"
+/// (pronounced "seel") therefore also matches its mishearings
+/// "seel"/"sell"/"cell"/"siel"/"ceil" — all fold to "sel". The consonant
+/// mapping is conservative (only c->s) so ordinary words stay distinct:
+/// "call"->"sal", "zero"->"zera", "sea"->"se" never equal "sel".
+fn pronounce(word: &str) -> String {
+    const VOWELS: &[char] = &['a', 'e', 'i', 'o', 'u', 'y'];
+    let s = fold(word);
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if VOWELS.contains(&c) {
+            // Consume the vowel group (vowel + optional trailing vowel),
+            // then collapse it to one canonical vowel: "ea"/"ee"/"ie"/"i"
+            // all sound like "e", "a"/"o" like "a", "u"/"ou" like "u".
+            let mut group = String::new();
+            group.push(c);
+            if i + 1 < chars.len() && VOWELS.contains(&chars[i + 1]) {
+                group.push(chars[i + 1]);
+                i += 1;
+            }
+            i += 1;
+            let canon = match group.as_str() {
+                "ea" | "ee" | "ie" | "ei" | "e" | "i" | "y" => 'e',
+                "ou" | "u" => 'u',
+                "oa" => 'o',
+                _ => 'a',
+            };
+            out.push(canon);
+        } else {
+            match c {
+                'c' => out.push('s'),
+                'k' => out.push('c'),
+                'q' => out.push('k'),
+                other => out.push(other),
+            }
+            i += 1;
+        }
+    }
+    // Collapse doubled letters ("sell" -> "sel").
+    let mut collapsed = String::new();
+    for ch in out.chars() {
+        if !collapsed.ends_with(ch) {
+            collapsed.push(ch);
+        }
+    }
+    collapsed
+}
+
+/// Forgiving token equality: exact, within one edit for words of 3+
+/// chars ("Tiel"/"cel" for "ciel"), or identical after sound-alike
+/// folding ("seal"/"sell"/"cell"/"siel"/"ceil" for "ciel"). Ordinary
+/// words stay distinct ("call", "zero", "sea" all fold elsewhere).
 fn fuzzy_eq(got: &str, want: &str) -> bool {
-    got == want || (want.chars().count() >= 3 && lev(got, want) <= 1)
+    if got == want {
+        return true;
+    }
+    if want.chars().count() >= 3 && lev(got, want) <= 1 {
+        return true;
+    }
+    !got.is_empty() && !want.is_empty() && pronounce(got) == pronounce(want)
+}
+
+/// True when the transcript plausibly *starts* with the wake word — the
+/// text-gate fallback for when the KWS spotter misses it (it has no
+/// entry for out-of-vocabulary names like "ciel", so its hits were
+/// unreliable in both directions). Only the leading tokens are checked,
+/// so an ordinary word later in the sentence can never trigger the gate.
+pub fn starts_with_wake(text: &str, wake_words: &[String]) -> bool {
+    if wake_words.is_empty() {
+        return true;
+    }
+    let folded: Vec<String> = normalize(text)
+        .split_whitespace()
+        .map(|t| fold(t))
+        .collect();
+    let wake_folded: Vec<String> = wake_words.iter().map(|w| fold(w)).collect();
+    if folded.len() < wake_folded.len() {
+        return false;
+    }
+    folded
+        .iter()
+        .zip(wake_folded.iter())
+        .all(|(got, want)| fuzzy_eq(got, want))
 }
 
 /// Strip a wake-word sequence from anywhere in the transcript.
@@ -178,6 +260,40 @@ pub fn strip_emotion_tag(text: &str) -> (Option<String>, String) {
         (Some(tag), rest[close + 1..].trim_start().to_string())
     } else {
         (None, text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    #[test]
+    fn pronounce_maps_wake_mishearings() {
+        assert_eq!(pronounce("ciel"), "sel");
+        for heard in ["seal", "sell", "cell", "siel", "ceil", "seel"] {
+            assert_eq!(pronounce(heard), pronounce("ciel"), "{heard}");
+        }
+        // Look-alikes that must NOT match the wake word.
+        for not in ["call", "zero", "sea", "till", "sim", "ya"] {
+            assert_ne!(pronounce(not), pronounce("ciel"), "{not}");
+        }
+    }
+
+    #[test]
+    fn starts_with_wake_tolerates_mishearings() {
+        let wake = vec!["ciel".to_string()];
+        assert!(starts_with_wake("Seal, what time is it?", &wake));
+        assert!(starts_with_wake("cell what time is it", &wake));
+        assert!(!starts_with_wake("please seal the envelope", &wake));
+        assert!(!starts_with_wake("what is one plus one", &wake));
+    }
+
+    #[test]
+    fn strip_wake_words_accepts_phonetic_spelling() {
+        let wake = vec!["ciel".to_string()];
+        let (rest, matched) = strip_wake_words("sell one plus one", &wake);
+        assert!(matched);
+        assert_eq!(rest, "one plus one");
     }
 }
 
@@ -381,10 +497,16 @@ mod tests {
             strip_wake_words("siel siel hello", &two),
             ("hello".into(), true)
         );
-        // Two-or-more edits away: ordinary words must not match.
+        // "cell" is a deliberate homophone of "ciel" (both pronounced
+        // "seel") and now matches by sound-alike folding; "call" and
+        // "zero" fold elsewhere and must not match.
         assert_eq!(
             strip_wake_words("cell phone call", &one),
-            ("cell phone call".into(), false)
+            ("phone call".into(), true)
+        );
+        assert_eq!(
+            strip_wake_words("call me zero", &one),
+            ("call me zero".into(), false)
         );
         // A lone "si el" is still too short for the double wake sequence.
         assert_eq!(strip_wake_words("si él", &two), ("si él".into(), false));

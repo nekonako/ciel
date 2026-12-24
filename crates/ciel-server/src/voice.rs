@@ -46,7 +46,9 @@ use ciel_core::types::{ChatMessage, GenEvent, GenerationParams, Role};
 use ciel_voice::config::{ModelPaths, VoiceConfig};
 use ciel_voice::kws::KwsWake;
 use ciel_voice::stt::Asr;
-use ciel_voice::text::{fix_leading_wake, split_sentences, strip_emotion_tag, strip_wake_words};
+use ciel_voice::text::{
+    fix_leading_wake, split_sentences, starts_with_wake, strip_emotion_tag, strip_wake_words,
+};
 use ciel_voice::tts::Tts;
 
 use crate::api::SharedState;
@@ -356,21 +358,46 @@ fn pipeline_loop(
                 } else {
                     true
                 };
-                if wake_gated && !fresh_wake {
-                    let rms = rms_db(&utterance);
-                    tracing::info!(rms_db = rms, "segment ignored (no recent wake word)");
-                    // Tell the client when an audible segment was dropped
-                    // for lack of a wake word, so the mute is diagnosable.
-                    if rms > -45.0 {
+                // Wake decision. The KWS spotter alone proved unreliable
+                // for the out-of-vocabulary wake word "ciel": it missed
+                // most genuine attempts and fired on noise. Audible
+                // segments are therefore transcribed and the wake word is
+                // also matched textually with sound-alike folding (whisper
+                // hears "ciel" as "seal"/"sell"/"cell"/"siel"...).
+                let audible = rms_db(&utterance) > -45.0;
+                let transcript = if !fresh_wake && !audible {
+                    // Quiet and no wake: nothing to hear, don't spend ASR.
+                    String::new()
+                } else {
+                    asr.transcribe(&utterance)
+                };
+                let (mut rest, mut had_wake) = strip_wake_words(&transcript, &cfg.wake_words);
+                // Text-gate fallback: without a KWS hit, only accept when
+                // the transcript *starts* with the wake word, so ordinary
+                // sentences that merely contain a sound-alike ("please seal
+                // the envelope") can't open the session.
+                let text_wake = had_wake || starts_with_wake(&transcript, &cfg.wake_words);
+                if wake_gated && !fresh_wake && !text_wake {
+                    // No KWS hit and no textual wake match: not for us.
+                    tracing::info!(
+                        rms_db = rms_db(&utterance),
+                        transcript = %transcript,
+                        "segment ignored (no wake word)"
+                    );
+                    if audible && !transcript.is_empty() {
                         emit(serde_json::json!({
                             "type": "ignored",
-                            "rms_db": rms,
+                            "rms_db": rms_db(&utterance),
                         }));
                     }
                     continue;
                 }
-                let transcript = asr.transcribe(&utterance);
-                let (mut rest, mut had_wake) = strip_wake_words(&transcript, &cfg.wake_words);
+                if wake_gated && !fresh_wake && text_wake {
+                    // The text gate recovered a wake the KWS missed: keep
+                    // the session open so follow-ups don't need KWS again.
+                    wake_recent = Some(Instant::now());
+                    tracing::info!(%transcript, "wake word matched in transcript (KWS missed it)");
+                }
                 if !had_wake && wake_gated && fresh_wake {
                     // KWS heard the wake word but whisper misheard its spelling
                     // ("sell", "zero", "sibel" for "ciel" — more than one edit
