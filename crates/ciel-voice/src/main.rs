@@ -340,10 +340,12 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
     });
     tokio::spawn(async move {
         while let Some(bytes) = byte_rx.recv().await {
-            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+            if let Err(e) = sink.send(Message::Binary(bytes.into())).await {
+                eprintln!("[ciel-voice] bridge: uplink send failed: {e}");
                 break;
             }
         }
+        eprintln!("[ciel-voice] bridge: uplink stream ended");
     });
 
     // Downstream: server events -> logs, avatar transcripts; binary frames

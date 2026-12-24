@@ -134,6 +134,10 @@ async fn voice_socket(socket: WebSocket, state: SharedState, settings: Arc<Voice
         .expect("spawn voice pipeline thread");
 
     let (mut sink, mut source) = socket.split();
+    // Uplink diagnostics: the first chunk and then one line every 5 s, so a
+    // client that connects but whose audio never arrives is visible in the log.
+    let mut rx_chunks: u64 = 0;
+    let mut rx_last_log = std::time::Instant::now();
     loop {
         tokio::select! {
             // Pipeline events (ready/transcript/reply/audio/state/error) -> client.
@@ -154,7 +158,18 @@ async fn voice_socket(socket: WebSocket, state: SharedState, settings: Arc<Voice
             },
             msg = source.next() => match msg {
                 Some(Ok(Message::Binary(bytes))) => {
-                    let _ = audio_tx.send(PipelineIn::Samples(pcm_to_f32(&bytes)));
+                    rx_chunks += 1;
+                    let samples = pcm_to_f32(&bytes);
+                    if rx_chunks == 1 || rx_last_log.elapsed() >= Duration::from_secs(5) {
+                        rx_last_log = std::time::Instant::now();
+                        tracing::info!(
+                            chunks = rx_chunks,
+                            samples = samples.len(),
+                            rms_db = rms_db(&samples),
+                            "voice uplink rx"
+                        );
+                    }
+                    let _ = audio_tx.send(PipelineIn::Samples(samples));
                 }
                 Some(Ok(Message::Text(_))) => {}
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
