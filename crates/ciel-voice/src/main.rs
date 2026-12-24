@@ -385,9 +385,24 @@ async fn bridge(mut args: BridgeArgs, file: &VoiceSection) -> anyhow::Result<()>
             Err(_) => continue,
         };
         match value.get("type").and_then(serde_json::Value::as_str) {
-            Some("ready") => println!(
-                "[ciel-voice] server ready (wake-gated: {}, asr: {}, tts: {})",
-                value["wake_gated"], value["asr"], value["tts"]
+            Some("ready") => {
+                let wake: Vec<&str> = value["wake"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                let wake_label = if wake.is_empty() {
+                    "off (transcribes everything)".to_string()
+                } else {
+                    wake.join(", ")
+                };
+                println!(
+                    "[ciel-voice] server ready (wake: {wake_label}, asr: {}, tts: {})",
+                    value["asr"], value["tts"]
+                );
+            }
+            Some("ignored") => println!(
+                "[ciel-voice] speech dropped: no recent wake word (rms {:.0} dB) — say the wake word first",
+                value["rms_db"].as_f64().unwrap_or(-100.0)
             ),
             Some("audio") => {
                 audio_rate = value["rate"].as_u64().unwrap_or(16_000) as u32;

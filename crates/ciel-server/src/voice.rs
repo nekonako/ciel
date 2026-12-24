@@ -330,10 +330,19 @@ fn pipeline_loop(
                         .map(|t| t.elapsed() < Duration::from_secs(cfg.active_timeout_secs))
                         .unwrap_or(false);
                     if !fresh {
+                        let rms = rms_db(&utterance);
                         tracing::info!(
-                            rms_db = rms_db(&utterance),
+                            rms_db = rms,
                             "segment ignored (no recent wake word)"
                         );
+                        // Tell the client when an audible segment was dropped
+                        // for lack of a wake word, so the mute is diagnosable.
+                        if rms > -45.0 {
+                            emit(serde_json::json!({
+                                "type": "ignored",
+                                "rms_db": rms,
+                            }));
+                        }
                         continue;
                     }
                 }
