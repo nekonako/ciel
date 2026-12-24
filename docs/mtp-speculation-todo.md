@@ -75,13 +75,49 @@ what `llama-cpp-sys-2` vendors.
   NEVER kill it without asking; spec test on 35B requires it stopped.
 - No other local model has MTP/nextn heads (SmolLM2, Qwen2.5-0.5B checked — none).
 
+## Runtime bug found 2026-12-24 (user's live 35B run) — root cause & fix
+
+**Symptom:** `init: the tokens of sequence 0 ... inconsistent sequence positions:
+X = 7 (KV) vs Y = 5 (batch start) ... X < Y required` → `llama_process(ctx_dft)
+failed rc=-1 (pos=5)` → `Error: spec process (verify)`.
+
+**Root cause (verified against speculative-simple.cpp verbatim):** the MTP draft
+implementation (`common_speculative_draft`) PROCESSES ctx_dft while generating
+drafts, so the draft KV runs ahead. The reference rewinds it before every verify:
+`llama_memory_seq_rm(mem_dft, seq, ckpt.pos_max + 1, -1)`. The spike never did,
+so the verify batch (starting at an earlier position) hit a KV that was already
+ahead → position violation. Three more protocol deviations found in the same read:
+
+1. Prefill must EXCLUDE the last prompt token (`inp[0..N-2]`, no logits rows);
+   the last token stays separate as `id_last = inp.back()`, `n_past = N-1`.
+   The first generated token is sampled from the `id_last` row (batch row 0) of
+   the FIRST verify batch — not from a prefill logits row.
+2. `begin()`/`draft()` receive `prompt_tgt = inp[0..N-1]` (grows with accepted
+   tokens), NOT the full prompt.
+3. After each round the reference truncates BOTH ctxs unconditionally to the new
+   `n_past` (`seq_rm(mem, seq, n_past, -1)`), not just the target on partial
+   acceptance.
+
+**Fix (committed in spike):** verify batch = [id_last@n_past, drafts@n_past+1+i];
+`draft_context_mut().kv_cache_seq_rm(0, Some(n_past), None)` before every
+`spec.process(verify)`; greedy sample-and-accept-n mirroring
+`common_sampler_sample_and_accept_n` (row 0 → first new token; rows 1..=m match
+draft); commit pushes old id_last + ids into prompt_tgt; both ctxs rewound to
+new n_past. Errors from `kv_cache_seq_rm` are now surfaced (not `.ok()`), which
+also settles TODO#3 at runtime: if SSM/hybrid memory rejects partial seq_rm we
+get a typed error instead of silent corruption.
+
+**Test-run trick:** spike can mmap the SAME HF-cache blob the user's llama-server
+has open → weight pages are shared page-cache, so a spec test can run beside the
+server without 28 GB of extra RAM (only compute buffers + KV are extra).
+
 ## TODO (small, ordered)
 
 - [x] 1. Spike bin `crates/ciel-spec-spike` (committed 08e4da5): compiles clean,
        baseline verified SmolLM2-135M @ 329 t/s. `--check` = byte-identical
        baseline-vs-spec requirement.
-- [ ] 2. Run spike on Qwen4-35B with `--check` (needs llama-server stopped, user OK first):
-       `ciel-spec-spike --model .../00001-of-00002.gguf --check --n-gpu-layers <auto-fit>`.
+- [ ] 2. Run spike on Qwen4-35B with `--check` — FIXED position/rewind bugs, test
+       running now against the HF-cache blob beside the server (ngl 1, 48 tokens).
        Answers: MTP head accepted? draft→verify→accept loop works? output byte-identical?
 - [ ] 3. Resolve open question 4 from that live run (log `can_seq_rm` type; if SSM/full
        rollback needed, the spike's seq_rm path errors loudly → then add checkpoint path).
@@ -90,6 +126,20 @@ what `llama-cpp-sys-2` vendors.
        n_ubatch + moe cache (mirrors unsloth studio server strategy).
 - [ ] 5. Extend sys shim: auto-pick MTP vs DFLASH type via `llama_model_dflash_variant`.
 - [ ] 6. If TPS gain > ~1.3x: wire into `ciel-server` behind a config flag. User tests.
+
+## Build gotchas (learned 2026-12-24, do not rediscover)
+
+- **Sandbox-home violation happened 2026-12-24:** a build ran with the studio
+  shell's rewritten `$HOME`, so cargo resolved the llama-cpp-rs fork from a
+  sandbox `.cargo/git/checkouts/...` copy. That violates `environment.md` rule 3;
+  the run was killed. Always export the real-home prelude before any cargo/make:
+  see `environment.md` rule 2. The fork edits (shim in `wrapper_common.cpp`,
+  `as_mut_ptr` in `llama-cpp-2/src/context.rs`) live in the **real**
+  `~/.cargo/git/checkouts/llama-cpp-rs-c298ad6356e1ed95/fb453e2/` copy — that is
+  the only one that may be used.
+- Cargo ignores mtimes on git checkouts: after editing a fork checkout always
+  `cargo clean -p llama-cpp-2` (and `-p llama-cpp-sys-2` for the shim) or the
+  old artifacts get reused and errors look phantom-fresh.
 
 ## Hard constraints
 
