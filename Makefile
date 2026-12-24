@@ -31,7 +31,12 @@ MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 PORT ?= 8080
 URL ?= http://127.0.0.1:$(PORT)
 VOICE_MODELS ?= models/voice
-ASR_DIR ?= $(VOICE_MODELS)/asr/whisper-tiny-int8
+# ASR model size: tiny | base | small | medium (int8). Bigger = better wake-word
+# accuracy; e.g. `make voice-models ASR_SIZE=small && make voice-run ASR_SIZE=small`.
+ASR_SIZE ?= tiny
+ASR_DIR ?= $(VOICE_MODELS)/asr/whisper-$(ASR_SIZE)-int8
+# Force the ASR language (e.g. en, id, ja); empty = auto-detect.
+VOICE_LANG ?=
 TTS_DIR ?= $(VOICE_MODELS)/tts/default
 VITS_BASE ?= https://huggingface.co/csukuangfj/vits-ljs/resolve/main
 AVATAR_DIR ?= packages/ciel-avatar
@@ -204,18 +209,18 @@ run: cli ## Build the CLI and start an interactive chat
 voice: ## Build the voice daemon + CLI (debug)
 	cargo build -p ciel-voice
 
-voice-models: ## One-time download of silero VAD + whisper-tiny int8 + vits-ljs TTS models
+voice-models: ## One-time model download (ASR_SIZE=tiny|base|small|medium): VAD + whisper int8 + vits-ljs TTS
 	@mkdir -p $(VOICE_MODELS)/vad $(ASR_DIR)
 	@if [ ! -f $(VOICE_MODELS)/vad/silero_vad.onnx ]; then \
 	  echo "[voice-models] downloading silero_vad.onnx"; \
 	  curl -L --retry 3 -o $(VOICE_MODELS)/vad/silero_vad.onnx $(SHERPA_BASE)/silero_vad.onnx; \
 	fi
 	@if [ ! -f $(ASR_DIR)/decoder-int8.onnx ]; then \
-	  echo "[voice-models] downloading sherpa-onnx-whisper-tiny (int8)"; \
+	  echo "[voice-models] downloading sherpa-onnx-whisper-$(ASR_SIZE) (int8)"; \
 	  tmp=$(ASR_DIR).dl-tmp; \
 	  rm -rf "$$tmp"; mkdir -p "$$tmp"; \
-	  curl -L --retry 3 -o "$$tmp/whisper-tiny.tar.bz2" $(SHERPA_BASE)/sherpa-onnx-whisper-tiny.tar.bz2; \
-	  tar -xjf "$$tmp/whisper-tiny.tar.bz2" -C "$$tmp"; \
+	  curl -L --retry 3 -o "$$tmp/whisper-$(ASR_SIZE).tar.bz2" $(SHERPA_BASE)/sherpa-onnx-whisper-$(ASR_SIZE).tar.bz2; \
+	  tar -xjf "$$tmp/whisper-$(ASR_SIZE).tar.bz2" -C "$$tmp"; \
 	  enc=$$(find "$$tmp" -name '*encoder*int8*.onnx' | head -1); \
 	  dec=$$(find "$$tmp" -name '*decoder*int8*.onnx' | head -1); \
 	  tok=$$(find "$$tmp" -name '*tokens.txt' | head -1); \
@@ -248,7 +253,7 @@ voice-selftest-llm: voice ## Selftest plus the full loop: LLM answer -> TTS (MOD
 voice-status: voice ## Query a running voice daemon over its WebSocket
 	./target/debug/ciel-voice status
 
-voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop, 0 = until Ctrl-C)
+voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop; ASR_SIZE/VOICE_LANG also apply)
 	./target/debug/ciel-voice listen --models-dir $(VOICE_MODELS) --duration $(LISTEN_SECS)
 
 # The daemon's brain is the server (one model instance, shared "ciel"
@@ -256,7 +261,7 @@ voice-listen: voice ## One-shot mic transcript (LISTEN_SECS=N to auto-stop, 0 = 
 # VOICE_EXTRA="--server-url http://127.0.0.1:9090 --ws-port 8770".
 VOICE_EXTRA ?= --server-url $(URL) --avatar
 voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel-server)
-	./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(VOICE_EXTRA)
+	CIEL_VOICE_ASR=whisper-$(ASR_SIZE)-int8 ./target/debug/ciel-voice run --models-dir $(VOICE_MODELS) $(if $(strip $(VOICE_LANG)),--language $(VOICE_LANG)) $(VOICE_EXTRA)
 
 # Doctor for split setups (voice/avatar on one machine, server on another,
 # e.g. over an SSH tunnel): checks voice assets + mic/speaker devices (with a
@@ -264,7 +269,7 @@ voice-run: voice ## Full voice daemon: mic + speaker + wake word (brain via ciel
 # Override with e.g. VOICE_DOCTOR_EXTRA="--server-url http://192.168.1.10:8080".
 VOICE_DOCTOR_EXTRA ?= --server-url $(URL)
 voice-doctor: voice ## Doctor: voice assets + mic/speaker devices + server round-trip
-	./target/debug/ciel-voice doctor --models-dir $(VOICE_MODELS) $(VOICE_DOCTOR_EXTRA)
+	CIEL_VOICE_ASR=whisper-$(ASR_SIZE)-int8 ./target/debug/ciel-voice doctor --models-dir $(VOICE_MODELS) $(VOICE_DOCTOR_EXTRA)
 
 # ---------- unified assistant ----------
 

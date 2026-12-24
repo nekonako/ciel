@@ -80,13 +80,18 @@ struct RunArgs {
     /// via its parameter relay. Bare flag defaults to ws://127.0.0.1:8790/.
     #[arg(long, num_args = 0..=1, default_missing_value = "ws://127.0.0.1:8790/")]
     avatar: Option<String>,
-    /// Wake word(s), repeatable. Overrides the defaults ("ciel"). Wake words
-    /// are matched exactly after case/punctuation normalisation, so ASR
-    /// spellings of unusual names vary between mics/languages — run
-    /// `ciel-voice listen` to see what is actually heard, then add that
-    /// spelling here (e.g. --wake-word seal --wake-word cell).
+    /// Wake word(s), repeatable. Overrides the defaults ("ciel"). Matching is
+    /// forgiving: case/punctuation/accents are ignored and one-edit ASR
+    /// misspellings count ("Tiel", "si él" both match "ciel"). For odd
+    /// spellings further away, run `ciel-voice listen` to see what is heard
+    /// and add that spelling here (e.g. --wake-word seal --wake-word cell).
     #[arg(long = "wake-word", value_name = "WORD")]
     wake_word: Vec<String>,
+    /// Force the ASR language (e.g. en, id, ja) instead of auto-detect.
+    /// Pinning the language you actually speak suppresses cross-language
+    /// hallucinations (Spanish/Cyrillic transcripts for English speech).
+    #[arg(long, value_name = "LANG")]
+    language: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -126,6 +131,9 @@ struct ListenArgs {
     /// Wake word(s), repeatable (see `run --wake-word`).
     #[arg(long = "wake-word", value_name = "WORD")]
     wake_word: Vec<String>,
+    /// Force the ASR language (see `run --language`).
+    #[arg(long, value_name = "LANG")]
+    language: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -206,6 +214,9 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.avatar_relay = args.avatar;
     if !args.wake_word.is_empty() {
         cfg.wake_words = args.wake_word;
+    }
+    if let Some(l) = args.language {
+        cfg.asr_language = Some(l);
     }
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
 
@@ -315,6 +326,9 @@ fn listen(args: ListenArgs) -> anyhow::Result<()> {
     let mut cfg = base_config(&args.models_dir);
     if !args.wake_word.is_empty() {
         cfg.wake_words = args.wake_word;
+    }
+    if let Some(l) = args.language {
+        cfg.asr_language = Some(l);
     }
     println!("[ciel-voice] wake words: {:?}", cfg.wake_words);
     let vad = ciel_voice::engine::make_vad(&cfg)?;

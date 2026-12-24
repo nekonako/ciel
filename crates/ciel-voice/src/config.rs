@@ -13,6 +13,35 @@ pub struct ModelPaths {
     pub tts_dir: PathBuf,
 }
 
+/// Pick the ASR model directory under `<base>/asr/`:
+/// `CIEL_VOICE_ASR` (a directory name, set by `make voice-run ASR_SIZE=...`)
+/// wins; otherwise the first directory that actually contains a model
+/// (tokens.txt), preferring int8 variants. Falls back to the historical
+/// `whisper-tiny-int8` path so errors stay informative.
+fn resolve_asr_dir(base: &Path) -> PathBuf {
+    let asr_root = base.join("asr");
+    let ready = |p: &Path| p.join("tokens.txt").is_file();
+    if let Ok(name) = std::env::var("CIEL_VOICE_ASR") {
+        if !name.is_empty() {
+            return asr_root.join(name);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&asr_root)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && ready(p))
+                .collect()
+        })
+        .unwrap_or_default();
+    // int8 first, then alphabetical (largest available model wins ties).
+    candidates.sort_by_key(|p| (!p.to_string_lossy().contains("int8"), p.clone()));
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| asr_root.join("whisper-tiny-int8"))
+}
+
 impl ModelPaths {
     /// Default layout under a base models directory:
     /// `<base>/vad/silero_vad.onnx`, `<base>/asr/<name>/*`, `<base>/tts/<name>/*`.
@@ -20,7 +49,7 @@ impl ModelPaths {
         let base = base.as_ref();
         Self {
             vad: base.join("vad").join("silero_vad.onnx"),
-            asr_dir: base.join("asr").join("whisper-tiny-int8"),
+            asr_dir: resolve_asr_dir(base),
             tts_dir: base.join("tts").join("default"),
         }
     }

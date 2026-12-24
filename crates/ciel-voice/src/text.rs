@@ -8,35 +8,117 @@ pub fn normalize(s: &str) -> String {
         .join(" ")
 }
 
+/// Lowercase, strip common Latin diacritics, keep alphanumerics only.
+/// Used for forgiving wake-word matching so accents/punctuation in ASR
+/// output never block a match ("si él" -> "siel").
+fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let l = c.to_lowercase().next()?;
+            Some(match l {
+                'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+                'é' | 'è' | 'ê' | 'ë' => 'e',
+                'í' | 'ì' | 'î' | 'ï' => 'i',
+                'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+                'ú' | 'ù' | 'û' | 'ü' => 'u',
+                'ñ' => 'n',
+                'ç' => 'c',
+                'ý' | 'ÿ' => 'y',
+                other => other,
+            })
+        })
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Char-level Levenshtein distance (tokens are short, so no optimisation).
+fn lev(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = if ca == cb {
+                prev[j]
+            } else {
+                1 + prev[j].min(cur[j]).min(prev[j + 1])
+            };
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Forgiving token equality: exact, or within one edit for words of 3+
+/// chars. Catches ASR misspellings of the wake word ("Tiel", "siel", "cel"
+/// for "ciel") without letting ordinary words like "cell"/"call" through.
+fn fuzzy_eq(got: &str, want: &str) -> bool {
+    got == want || (want.chars().count() >= 3 && lev(got, want) <= 1)
+}
+
 /// Strip a wake-word sequence from anywhere in the transcript.
 ///
 /// Returns `(remainder, matched)`. `remainder` is everything after the last
 /// occurrence of the wake sequence, normalized. Matching is token-based so
-/// "oh ciel ciel hello" still matches ["ciel", "ciel"].
+/// "oh ciel ciel hello" still matches ["ciel", "ciel"], and forgiving:
+/// accents/punctuation are ignored and single-edit ASR misspellings count
+/// ("Tiel" matches "ciel"). Adjacent tokens whose concatenation matches a
+/// wake word are merged first ("si él" -> "siel" ~ "ciel").
 pub fn strip_wake_words(text: &str, wake_words: &[String]) -> (String, bool) {
     if wake_words.is_empty() {
         return (normalize(text), true);
     }
-    let tokens: Vec<String> = normalize(text)
+    let raw: Vec<String> = normalize(text)
         .split_whitespace()
         .map(String::from)
         .collect();
     let wake: Vec<String> = wake_words.iter().map(|w| normalize(w)).collect();
+    let wake_folded: Vec<String> = wake.iter().map(|w| fold(w)).collect();
+
+    // Folded tokens paired with their raw start index. Adjacent tokens are
+    // merged into one when their concatenation fuzzy-matches a wake word —
+    // ASR often splits accented words ("si él" heard for "ciel").
+    let folded: Vec<String> = raw.iter().map(|t| fold(t)).collect();
+    let mut toks: Vec<(String, usize)> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if i + 1 < raw.len() {
+            let joined = format!("{}{}", folded[i], folded[i + 1]);
+            if wake_folded.iter().any(|w| fuzzy_eq(&joined, w)) {
+                toks.push((joined, i));
+                i += 2;
+                continue;
+            }
+        }
+        toks.push((folded[i].clone(), i));
+        i += 1;
+    }
 
     // Find the last occurrence of the wake sequence (user may re-say it).
-    // Only scan when the transcript is at least as long as the wake sequence;
-    // indexing tokens[start..start + wake.len()] panics on shorter input.
+    // Only scan when there are at least as many tokens as wake elements;
+    // indexing toks[start..start + wake.len()] panics on shorter input.
     let mut found: Option<usize> = None;
-    if tokens.len() >= wake.len() {
-        for start in 0..=tokens.len() - wake.len() {
-            if tokens[start..start + wake.len()].iter().eq(wake.iter()) {
+    if toks.len() >= wake.len() {
+        for start in 0..=toks.len() - wake.len() {
+            let hit = toks[start..start + wake.len()]
+                .iter()
+                .zip(wake_folded.iter())
+                .all(|(got, want)| fuzzy_eq(&got.0, want));
+            if hit {
                 found = Some(start);
             }
         }
     }
     match found {
         Some(pos) => {
-            let remainder = tokens[pos + wake.len()..].join(" ");
+            let end = pos + wake.len();
+            let remainder = if end < toks.len() {
+                raw[toks[end].1..].join(" ")
+            } else {
+                String::new()
+            };
             (remainder, true)
         }
         None => (normalize(text), false),
@@ -247,6 +329,30 @@ mod tests {
         // Regression: a one-token transcript used to panic on tokens[0..2].
         assert_eq!(strip_wake_words("ciel", &wake), ("ciel".into(), false));
         assert_eq!(strip_wake_words("\u{30b7}\u{30fc}\u{30eb}", &wake), ("\u{30b7}\u{30fc}\u{30eb}".into(), false));
+    }
+
+    #[test]
+    fn fuzzy_wake_matches_asr_misspellings() {
+        let one = vec!["ciel".to_string()];
+        // "Tiel" is one edit from "ciel" (whisper-tiny heard exactly this).
+        assert_eq!(
+            strip_wake_words("Tiel what time is it", &one),
+            ("what time is it".into(), true)
+        );
+        // ASR split the accented word; fold+merge repairs "si él" -> "siel" ~ "ciel".
+        assert_eq!(strip_wake_words("si él", &one), (String::new(), true));
+        let two = vec!["ciel".to_string(), "ciel".to_string()];
+        assert_eq!(
+            strip_wake_words("siel siel hello", &two),
+            ("hello".into(), true)
+        );
+        // Two-or-more edits away: ordinary words must not match.
+        assert_eq!(
+            strip_wake_words("cell phone call", &one),
+            ("cell phone call".into(), false)
+        );
+        // A lone "si el" is still too short for the double wake sequence.
+        assert_eq!(strip_wake_words("si él", &two), ("si él".into(), false));
     }
 
     #[test]
