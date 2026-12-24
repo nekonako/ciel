@@ -104,10 +104,7 @@ fn bridge_main(relay_url: String, local_speaker: bool, rx: mpsc::Receiver<Outbox
             return;
         }
     };
-    type Ws = tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >;
-    let mut stream: Option<Ws> = None;
+    let mut state = RelayState::new();
     loop {
         // Wait for work without burning CPU.
         let job = match rx.recv_timeout(Duration::from_millis(250)) {
@@ -116,47 +113,89 @@ fn bridge_main(relay_url: String, local_speaker: bool, rx: mpsc::Receiver<Outbox
             Err(RecvTimeoutError::Disconnected) => {
                 // Drain whatever is still queued so the last sentence lands.
                 while let Ok(job) = rx.try_recv() {
-                    deliver(&rt, &relay_url, local_speaker, &mut stream, &job);
+                    deliver(&rt, &relay_url, local_speaker, &mut state, &job);
                 }
                 break;
             }
         };
-        deliver(&rt, &relay_url, local_speaker, &mut stream, &job);
+        deliver(&rt, &relay_url, local_speaker, &mut state, &job);
     }
 }
 
-/// Deliver one job, (re)connecting as needed. Gives up on this job when the
-/// relay is unreachable; the next job retries the connection.
+/// Connection state shared across jobs: the stream plus an exponential
+/// backoff so a permanently-down relay logs once and then stays quiet,
+/// instead of failing once per TTS job.
+struct RelayState {
+    stream: Option<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    >,
+    failures: u32,
+    next_attempt: Option<std::time::Instant>,
+}
+
+impl RelayState {
+    fn new() -> Self {
+        Self { stream: None, failures: 0, next_attempt: None }
+    }
+
+    /// True when we should try (re)connecting now; false while backing off.
+    fn may_connect(&mut self) -> bool {
+        match self.next_attempt {
+            Some(t) if std::time::Instant::now() < t => false,
+            _ => true,
+        }
+    }
+
+    fn note_failure(&mut self, e: &anyhow::Error) {
+        self.failures = self.failures.saturating_add(1).min(6);
+        let backoff = std::time::Duration::from_secs(1u64 << self.failures); // 2s .. 64s
+        self.next_attempt = Some(std::time::Instant::now() + backoff);
+        tracing::info!(
+            "avatar bridge: relay unreachable ({e}); retrying in {backoff:?}, staying quiet until then"
+        );
+    }
+
+    fn note_success(&mut self) {
+        self.failures = 0;
+        self.next_attempt = None;
+    }
+}
+
+/// Deliver one job, (re)connecting as needed (with backoff while the relay
+/// is down). Gives up on this job when the relay is unreachable.
 fn deliver(
     rt: &tokio::runtime::Runtime,
     relay_url: &str,
     local_speaker: bool,
-    stream: &mut Option<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    >,
+    state: &mut RelayState,
     job: &Outbox,
 ) {
     let Some(msg) = build_outbox(job, local_speaker) else { return }; // empty audio: nothing to send
     let mut sent = false;
     while !sent {
-        if stream.is_none() {
+        if state.stream.is_none() {
+            if !state.may_connect() {
+                tracing::debug!("avatar bridge: relay down (backing off), job dropped");
+                return;
+            }
             match rt.block_on(connect(relay_url)) {
                 Ok(ws) => {
                     tracing::info!("avatar bridge: connected to {relay_url}");
-                    *stream = Some(ws);
+                    state.stream = Some(ws);
+                    state.note_success();
                 }
                 Err(e) => {
-                    tracing::debug!("avatar bridge: relay unreachable ({e}), job dropped");
+                    state.note_failure(&e);
                     return;
                 }
             }
         }
-        let Some(ws) = stream.as_mut() else { return };
+        let Some(ws) = state.stream.as_mut() else { return };
         match rt.block_on(ws.send(Message::text(msg.clone()))) {
             Ok(()) => sent = true,
             Err(e) => {
                 tracing::debug!("avatar bridge: send failed ({e}), reconnecting");
-                *stream = None;
+                state.stream = None;
             }
         }
     }

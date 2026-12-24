@@ -43,10 +43,27 @@ fn resolve_asr_dir(base: &Path) -> PathBuf {
                 .collect()
         })
         .unwrap_or_default();
-    // int8 first, then alphabetical — and the model names sort from biggest to
-    // smallest in practice (whisper-large-* < whisper-medium < whisper-small <
-    // whisper-tiny), so the largest installed model wins.
-    candidates.sort_by_key(|p| (!p.to_string_lossy().contains("int8"), p.clone()));
+    // Quality first, then int8: alphabetical order does NOT track model size
+    // ("whisper-tiny" sorts before "whisper-turbo"), so rank by name instead.
+    // Unknown names rank below the known ones and tie-break alphabetically.
+    fn rank(p: &std::path::Path) -> (u8, bool, String) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let quality: u8 = if name.contains("large") {
+            0
+        } else if name.contains("turbo") {
+            1
+        } else if name.contains("medium") {
+            2
+        } else if name.contains("small") {
+            3
+        } else if name.contains("base") {
+            4
+        } else {
+            5 // tiny and anything unrecognized
+        };
+        (quality, !name.contains("int8"), name)
+    }
+    candidates.sort_by_key(|p| rank(p));
     candidates
         .first()
         .cloned()
