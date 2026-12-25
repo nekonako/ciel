@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::agent;
 use crate::openai::*;
 use crate::providers::{Providers, Resolved};
 use crate::sessions::{SessionStore, SessionTurn};
@@ -37,6 +38,8 @@ pub struct ApiState {
     /// Remote OpenAI-compatible providers (ciel.toml `[providers.*]`);
     /// empty = local engine only.
     pub providers: Providers,
+    /// Live `/v1/agent/run` tasks (approval slots, cancellation handles).
+    pub runs: crate::agent::AgentRegistry,
     /// Runtime model settings applied by `POST /api/load` for models that
     /// were not given at startup (defaults match the server's CLI flags).
     pub n_ctx: u32,
@@ -63,6 +66,7 @@ impl ApiState {
             download_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sessions: SessionStore::default(),
             providers: Providers::default(),
+            runs: crate::agent::AgentRegistry::default(),
             n_ctx: 2048,
             n_gpu_layers: 0,
             cpu_moe: false,
@@ -78,14 +82,14 @@ impl ApiState {
 
 // ---------- helpers ----------
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64
 }
 
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -115,7 +119,7 @@ fn usage_from(stats: Option<&GenerationStats>) -> Usage {
     }
 }
 
-fn error_response(status: StatusCode, message: &str, kind: &'static str) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: &str, kind: &'static str) -> Response {
     let body = ErrorResponse {
         error: ErrorBody {
             message: message.to_string(),
@@ -126,12 +130,12 @@ fn error_response(status: StatusCode, message: &str, kind: &'static str) -> Resp
     (status, Json(body)).into_response()
 }
 
-fn sse(data: &str) -> String {
+pub(crate) fn sse(data: &str) -> String {
     format!("data: {data}\n\n")
 }
 
 /// Parse a JSON request body, mapping failures to an OpenAI-style 400 envelope.
-fn parse_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
     bytes: axum::body::Bytes,
 ) -> std::result::Result<T, Response> {
     serde_json::from_slice::<T>(&bytes).map_err(|e| {
@@ -144,7 +148,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(
 }
 
 /// Clamp a client-supplied max_tokens to what the context window can hold.
-fn clamp_max_tokens(requested: Option<usize>, n_ctx: u32) -> usize {
+pub(crate) fn clamp_max_tokens(requested: Option<usize>, n_ctx: u32) -> usize {
     requested.unwrap_or(512).min(n_ctx.max(1) as usize)
 }
 
@@ -187,7 +191,7 @@ struct ToolCtx {
 /// Deterministic tool manifest injected into the system prompt for `auto`
 /// tool choice. Determinism matters: an identical manifest across turns keeps
 /// the engine's KV-cache prefix reusable.
-fn tool_manifest(tools: &[ToolDef]) -> String {
+pub(crate) fn tool_manifest(tools: &[ToolDef]) -> String {
     let mut out = String::from(
         "# Tools\n\
 You have access to the functions listed below. To call one, reply with ONLY a \
@@ -216,7 +220,7 @@ Available functions:\n",
 /// Try to interpret `text` as the tool-call envelope
 /// `{"name": ..., "arguments": {...}}`. Surrounding markdown fences and
 /// stray whitespace are tolerated. Returns `(name, arguments_json)`.
-fn parse_tool_call(text: &str, names: &[String], forced: Option<&str>) -> Option<(String, String)> {
+pub(crate) fn parse_tool_call(text: &str, names: &[String], forced: Option<&str>) -> Option<(String, String)> {
     let body = strip_fence(text.trim());
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = value.as_object()?;
@@ -246,7 +250,7 @@ fn strip_fence(s: &str) -> &str {
     s.trim()
 }
 
-fn tool_call_id() -> String {
+pub(crate) fn tool_call_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1812,6 +1816,9 @@ pub fn router(state: SharedState) -> Router {
             get(get_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/clear", post(clear_session))
+        .route("/v1/agent/run", post(agent::agent_run))
+        .route("/v1/agent/runs/{id}/approve", post(agent::approve_run))
+        .route("/v1/agent/runs/{id}", axum::routing::delete(agent::cancel_run))
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)

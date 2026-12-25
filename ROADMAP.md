@@ -133,6 +133,26 @@ daemon not exercised in CI or by automated tests.
       llama.cpp; add `min_p`, DRY repetition penalty if the upstream sampler
       supports them cheaply.
 
+## Coding agent (in progress)
+
+The chat becomes an agent: model → tools → observe → model, looping
+server-side so voice/CLI/avatar all watch the same run ("one brain").
+
+- [x] **A — the loop, server-side** — `POST /v1/agent/run` (SSE, typed
+      events: `run_start`/`step`/`text`/`tool_call`/`tool_result`/
+      `awaiting_approval`/`approval`/`done`/`error`), read-only built-in
+      tools (`read_file`, `list_dir`, `search`, `git_status`, `git_diff`),
+      local-engine and remote-provider steps (agents can run on Studio's
+      models through `[providers.*]`), approval pause/resume
+      (`/v1/agent/runs/{id}/approve`), cancel (`DELETE /v1/agent/runs/{id}`),
+      session recording, `[agent]` config. 19 unit tests + e2e-verified.
+- [ ] **B — CLI renderer** — Claude-Code-style activity lines, y/n approval
+      prompts, Ctrl-C cancels the run (not the REPL), `/agent` command.
+- [ ] **C — write tools + policy** — `write_file`/`edit_file`/`run_bash`
+      gated by `[agent]` (allowed dirs, ask-always/ask-on-write/off).
+- [ ] **D — relay wiring** — activity events into the shared session so the
+      avatar face watches the agent work (see Phase 4 item).
+
 ## Explicitly out of scope (for now)
 
 - Cloud/multi-tenant features, user accounts, billing.
