@@ -14,6 +14,7 @@ use anyhow::{bail, Result};
 use crate::assistant;
 use crate::colors;
 use crate::picker;
+use crate::remote;
 
 #[derive(clap::Args)]
 pub struct ServeArgs {
@@ -132,16 +133,21 @@ pub async fn start(opts: &ServeArgs) -> Result<()> {
     let _ = std::fs::remove_file(assistant::pid_file(&root, "server"));
 
     // Model: --model when given, else the picker (default fallback when the
-    // picker has no terminal and no usable default).
+    // picker has no terminal and no usable default). Remote provider models
+    // (ciel.toml `[providers.*]`) join the list — no server is running yet,
+    // so they are fetched straight from the providers themselves.
     let default = std::path::Path::new(assistant::DEFAULT_MODEL);
     let mode = if opts.model.is_some() {
         picker::Mode::Explicit
     } else {
         picker::Mode::Auto
     };
-    let model = picker::pick(&root.join("models"), Some(default), mode)?;
-    let model_str = model.display().to_string();
-    assistant::log(&format!("model: {model_str}"));
+    let remote = remote::fetch_all(&root).await;
+    let choice = match &opts.model {
+        // `--model provider/model-id` pins a remote model directly.
+        Some(m) if m.contains('/') => picker::Choice::Remote(m.clone()),
+        _ => picker::pick(&root.join("models"), Some(default), None, &remote, mode)?,
+    };
 
     assistant::ensure_server_built(&root, opts.no_build, opts.cpu_build)?;
 
@@ -155,16 +161,42 @@ pub async fn start(opts: &ServeArgs) -> Result<()> {
 
     let server_bin = root.join("target/release/ciel-server");
     let port_s = opts.port.to_string();
-    let args: Vec<&str> = vec![
-        "--model",
-        &model_str,
-        "--port",
-        &port_s,
-        "--voice-models",
-        &opts.voice_models,
-        "--voice-session",
-        &opts.session,
-    ];
+    let mut args: Vec<String> = Vec::new();
+    let model_label = match choice {
+        picker::Choice::Local(path) => {
+            let model_str = path.display().to_string();
+            assistant::log(&format!("model: {model_str}"));
+            args.push("--model".to_string());
+            args.push(model_str.clone());
+            model_str
+        }
+        picker::Choice::Remote(id) => {
+            // Keep the brain empty: without this the server would still
+            // load `model` from ciel.toml and shadow the remote choice.
+            args.push("--no-model".to_string());
+            assistant::log(&format!(
+                "model: remote {id} — the server starts without a local model"
+            ));
+            // Remember the choice: `ciel chat` prefers the configured model
+            // when the server is not serving anything yet.
+            let mut cfg = crate::config::Config::load().unwrap_or_default();
+            crate::config::set(&mut cfg, "model", &id)?;
+            cfg.save()?;
+            println!(
+                "  {} preferred model set to {} — `ciel chat` will use it",
+                colors::success("✓"),
+                colors::strong(&id)
+            );
+            format!("remote {id}")
+        }
+    };
+    args.push("--port".to_string());
+    args.push(port_s);
+    args.push("--voice-models".to_string());
+    args.push(opts.voice_models.clone());
+    args.push("--voice-session".to_string());
+    args.push(opts.session.clone());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let envs: Vec<(&str, &str)> =
         if gpu_ok { vec![] } else { vec![("CUDA_VISIBLE_DEVICES", "")] };
     assistant::start_member(&root, "server", &server_bin.to_string_lossy(), &args, &envs)?;
@@ -185,7 +217,7 @@ pub async fn start(opts: &ServeArgs) -> Result<()> {
         "  {} {} — {}",
         colors::success("server up"),
         colors::strong(&format!("http://127.0.0.1:{}", opts.port)),
-        colors::muted(&format!("{model_str} (GPU {gpu_note})"))
+        colors::muted(&format!("{model_label} (GPU {gpu_note})"))
     );
     println!(
         "  {} {} · {} · {}",

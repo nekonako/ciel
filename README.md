@@ -96,8 +96,9 @@ ciel start [--model F]       # server lifecycle: build if needed, start detached
                              #   (pidfile + log in run/assistant/server.*)
 ciel stop                    # stop the server `ciel start` spawned
 ciel status                  # running/stopped, pid, model, ctx, VRAM, log tail hint
-ciel pick-model              # interactive picker over the models directory
-                             #   (numbered list, active model highlighted)
+ciel pick-model              # interactive picker: local models directory +
+                             #   remote-provider models (numbered list,
+                             #   active entry highlighted)
 
 ciel assistant               # the whole stack in one command: server + voice
                              #   bridge + avatar relay + page
@@ -133,7 +134,8 @@ different file).
 ## API
 
 - `GET /health` — liveness probe
-- `GET /v1/models` — list the loaded model
+- `GET /v1/models` — list the loaded model plus every remote-provider model
+  (remote ids carry a `provider/` prefix and a `provider` field)
 - `POST /v1/chat/completions` — chat, streaming (SSE) and non-streaming
 - `POST /v1/completions` — legacy raw-text completions (no chat template)
 - `POST /v1/embeddings` — embedding vectors for one or many strings
@@ -147,6 +149,43 @@ decoding), `tools` + `tool_choice` (`none`/`auto`/`required`/forced function —
 replies with a `tool_calls` message in the OpenAI envelope).
 
 Error responses always use the OpenAI envelope: `{"error": {"message", "type", "code"}}`.
+
+## Remote providers
+
+ciel can serve chat requests from **remote OpenAI-compatible backends** — e.g.
+an Unsloth Studio that already holds a model in RAM, so the app attaches to it
+instead of loading a second copy (the same config shape works for ollama, vLLM,
+LM Studio, OpenRouter, …). Configure them in `ciel.toml`:
+
+```toml
+[provider]
+# default = "studio"   # serve model-less requests while nothing is loaded locally
+
+[providers.studio]
+base_url = "http://127.0.0.1:8888/v1"
+api_key_env = "UNSLOTH_API_KEY"   # never commit the key; export it before start
+model = "unsloth/Qwen4-35B-A3B-GGUF"
+```
+
+Routing (first match wins):
+
+1. a request's `model` equal to a remote model id as listed by the provider's
+   `/models` endpoint — Studio ids work verbatim (`unsloth/Qwen4-35B-A3B-GGUF`);
+2. a `model` starting with `<provider>/` — the remainder is the remote model id;
+3. no model named + `[provider] default` set + the local engine idle → the
+   default provider serves it.
+
+Everything else stays local: the local engine always wins when it has a model
+loaded, shared sessions record remote turns exactly like local ones, and the
+Remote models appear in every model picker — `/model` in chat, `ciel start`,
+`ciel assistant`, `ciel pick-model` — right after the local files, in one
+numbered sequence. Picking a remote model at boot starts the server with
+`--no-model` (it skips the `model` startup entry in `ciel.toml`, so the brain
+stays empty and nothing local shadows the choice); the selection is remembered
+as the preferred model. Picking one there (or `/model studio/<id>` directly) makes
+it the session model; at boot the choice is remembered as the preferred model,
+so `ciel chat` uses it without loading anything locally. Tool calls pass through natively —
+remote backends speak OpenAI `tool_calls`, no grammar needed.
 
 ## Split setup: voice/avatar on one machine, server on another
 

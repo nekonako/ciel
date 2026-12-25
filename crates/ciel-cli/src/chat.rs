@@ -63,21 +63,34 @@ pub async fn one_shot(
     quiet: bool,
 ) -> Result<String> {
     let messages = build_messages(opts, prompt);
-    if !quiet {
-        if let Ok(health) = client.health().await {
-            let model = health.model.unwrap_or_else(|| "(unknown)".into());
-            eprintln!(
-                "  {} {} {}",
-                paint(colors::FAINT, "model"),
-                paint(colors::STRONG, &model),
-                paint(colors::FAINT, &format!("· ctx {}", health.n_ctx))
-            );
+    let health = client.health().await.ok();
+    let mut model = health.as_ref().and_then(|h| h.model.clone());
+    // Preferred model from config (mirrors the REPL): a `provider/id`
+    // preference routes to a remote provider, a plain name is loaded first.
+    if model.is_none() {
+        if let Some(preferred) = crate::config::Config::load().ok().and_then(|c| c.model) {
+            if preferred.contains('/') {
+                model = Some(preferred);
+            } else if let Ok(v) = client.load(&preferred).await {
+                model = v.get("model").and_then(Value::as_str).map(str::to_string);
+            }
         }
+    }
+    if !quiet {
+        eprintln!(
+            "  {} {} {}",
+            paint(colors::FAINT, "model"),
+            paint(colors::STRONG, model.as_deref().unwrap_or("(unknown)")),
+            paint(
+                colors::FAINT,
+                &format!("· ctx {}", health.as_ref().map(|h| h.n_ctx).unwrap_or_default())
+            )
+        );
     }
     // Mirror the turn to the avatar relay so the face shows typed chats too
     // (best-effort; CIEL_RELAY=off disables).
     relay::emit_turn("user", prompt).await;
-    let reply = stream_reply(client, opts, &messages).await?;
+    let reply = stream_reply(client, opts, model.as_deref(), &messages).await?;
     if !reply.trim().is_empty() {
         relay::emit_turn("assistant", &reply).await;
     }
@@ -97,12 +110,22 @@ fn build_messages(opts: &ChatOptions, user_text: &str) -> Vec<Value> {
 /// Send `messages` and render the streamed reply to stdout. Returns the full
 /// reply text. Decoration (the model/ctx header) is the caller's business —
 /// `one_shot` prints it to stderr when not quiet.
-async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -> Result<String> {
+async fn stream_reply(
+    client: &Client,
+    opts: &ChatOptions,
+    model: Option<&str>,
+    messages: &[Value],
+) -> Result<String> {
     let mut body = json!({
         "messages": messages,
         "stream": opts.stream,
         "stream_options": { "include_usage": true },
     });
+    // A `provider/model-id` model routes the request to a remote provider;
+    // plain local names are ignored by the server's router.
+    if let Some(m) = model {
+        body["model"] = json!(m);
+    }
     if opts.session_enabled() {
         body["session"] = json!(opts.session.as_deref().unwrap_or_default().trim());
     }
@@ -233,20 +256,31 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
     // Preferred model from config: load it when nothing is served yet.
     if model.is_none() {
         if let Some(preferred) = crate::config::Config::load().ok().and_then(|c| c.model) {
-            match client.load(&preferred).await {
-                Ok(v) => {
-                    model = v.get("model").and_then(Value::as_str).map(str::to_string);
-                    println!(
-                        "  {} {}",
-                        colors::success("loaded"),
-                        colors::strong(&model.clone().unwrap_or_default())
-                    );
+            if preferred.contains('/') {
+                // A `provider/model-id` preference — remote, nothing to
+                // load; the server routes chat requests carrying it.
+                model = Some(preferred);
+                println!(
+                    "  {} {}",
+                    colors::success("using"),
+                    colors::strong(&format!("remote model {}", model.clone().unwrap_or_default()))
+                );
+            } else {
+                match client.load(&preferred).await {
+                    Ok(v) => {
+                        model = v.get("model").and_then(Value::as_str).map(str::to_string);
+                        println!(
+                            "  {} {}",
+                            colors::success("loaded"),
+                            colors::strong(&model.clone().unwrap_or_default())
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "  {} could not auto-load '{}': {e}",
+                        colors::danger("warn"),
+                        preferred
+                    ),
                 }
-                Err(e) => eprintln!(
-                    "  {} could not auto-load '{}': {e}",
-                    colors::danger("warn"),
-                    preferred
-                ),
             }
         }
     }
@@ -305,7 +339,7 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         }
 
         if line.starts_with('/') {
-            match handle_slash(client, &mut messages, &line, turn_count).await {
+            match handle_slash(client, &mut messages, &line, turn_count, model.as_deref()).await {
                 Ok(SlashAction::Continue) => {}
                 Ok(SlashAction::Model(m)) => model = Some(m),
                 Ok(SlashAction::Quit) => break,
@@ -327,7 +361,7 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
         } else {
             &messages
         };
-        match stream_reply(client, opts, to_send).await {
+        match stream_reply(client, opts, model.as_deref(), to_send).await {
             Ok(reply) => {
                 if !reply.trim().is_empty() {
                     relay::emit_turn("assistant", &reply).await;
@@ -358,6 +392,7 @@ async fn handle_slash(
     messages: &mut Vec<Value>,
     line: &str,
     turn_count: usize,
+    current_model: Option<&str>,
 ) -> Result<SlashAction> {
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
@@ -368,7 +403,7 @@ async fn handle_slash(
             for (cmd, desc) in [
                 ("/help", "show this help"),
                 ("/clear", "reset the conversation and clear the screen"),
-                ("/model [file]", "show or load a model"),
+                ("/model [model]", "show, load, or select a remote model"),
                 ("/save [path]", "save the transcript as Markdown"),
                 ("/stats", "conversation statistics"),
                 ("/quit", "leave (also Ctrl-D)"),
@@ -446,6 +481,19 @@ async fn handle_slash(
                         return Ok(SlashAction::Continue);
                     }
                 }
+                // Remote-provider models join the same numbered list —
+                // the server already merges them into /v1/models.
+                let remote: Vec<crate::picker::RemoteModel> = client
+                    .models()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(_, provider)| provider.is_some())
+                    .map(|(id, _)| crate::picker::RemoteModel { id })
+                    .collect();
+                // The session model routes to a provider when it carries a
+                // `provider/` prefix — highlight that entry as current.
+                let current_remote = current_model.filter(|m| m.contains('/'));
                 let dir = crate::assistant::repo_root()
                     .map(|r| r.join("models"))
                     .unwrap_or_else(|_| std::path::PathBuf::from("models"));
@@ -453,9 +501,21 @@ async fn handle_slash(
                 match crate::picker::pick(
                     &dir,
                     current.as_deref().map(std::path::Path::new),
+                    current_remote,
+                    &remote,
                     crate::picker::Mode::Auto,
                 ) {
-                    Ok(path) => {
+                    Ok(crate::picker::Choice::Remote(id)) => {
+                        // Nothing to load — the server routes chat requests
+                        // whose model resolves to the provider.
+                        println!(
+                            "  {} using remote model {}",
+                            colors::success("✓"),
+                            colors::strong(&id)
+                        );
+                        return Ok(SlashAction::Model(id));
+                    }
+                    Ok(crate::picker::Choice::Local(path)) => {
                         // The picker hands back absolute on-disk paths; the
                         // server API only accepts paths relative to the models
                         // directory (a bare file name for top-level models).
@@ -482,25 +542,48 @@ async fn handle_slash(
                 }
                 Ok(SlashAction::Continue)
             }
-            Some(file) => match client.load(file).await {
-                Ok(v) => {
-                    let name = v
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or(file)
-                        .to_string();
-                    println!(
-                        "  {} loaded {}",
-                        colors::success("✓"),
-                        colors::strong(&name)
-                    );
-                    Ok(SlashAction::Model(name))
+            Some(arg) => {
+                // A `provider/model-id` the server lists is a remote model:
+                // select it without any local load — the server routes chat
+                // requests whose model resolves to a configured provider.
+                if arg.contains('/') {
+                    let listed = client.models().await.ok();
+                    let is_remote = listed.as_ref().is_some_and(|list| {
+                        list.iter().any(|(id, _)| id == arg)
+                            || list.iter().any(|(_, p)| {
+                                p.as_deref()
+                                    .is_some_and(|p| arg.starts_with(&format!("{p}/")))
+                            })
+                    });
+                    if is_remote {
+                        println!(
+                            "  {} using remote model {}",
+                            colors::success("✓"),
+                            colors::strong(arg)
+                        );
+                        return Ok(SlashAction::Model(arg.to_string()));
+                    }
                 }
-                Err(e) => {
-                    println!("  {} {e}", colors::danger("✗"));
-                    Ok(SlashAction::Continue)
+                match client.load(arg).await {
+                    Ok(v) => {
+                        let name = v
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or(arg)
+                            .to_string();
+                        println!(
+                            "  {} loaded {}",
+                            colors::success("✓"),
+                            colors::strong(&name)
+                        );
+                        Ok(SlashAction::Model(name))
+                    }
+                    Err(e) => {
+                        println!("  {} {e}", colors::danger("✗"));
+                        Ok(SlashAction::Continue)
+                    }
                 }
-            },
+            }
         },
         "/quit" | "/exit" | "/q" => Ok(SlashAction::Quit),
         other => {

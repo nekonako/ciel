@@ -110,6 +110,26 @@ impl Client {
         Ok(out)
     }
 
+    /// GET /v1/models — every model the server can serve. Remote-provider
+    /// models carry their provider name in `provider`; their id starts with
+    /// the `provider/` prefix the chat router expects.
+    pub async fn models(&self) -> Result<Vec<(String, Option<String>)>> {
+        let resp = self.get("/v1/models").await?;
+        let v: Value = self.json_ok(resp).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("data").and_then(Value::as_array) {
+            for m in arr {
+                if let Some(id) = m.get("id").and_then(Value::as_str) {
+                    out.push((
+                        id.to_string(),
+                        m.get("provider").and_then(Value::as_str).map(str::to_string),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// POST /api/load {file} — load a model file into the engine.
     pub async fn load(&self, file: &str) -> Result<Value> {
         let resp = self.post("/api/load", &json!({ "file": file })).await?;

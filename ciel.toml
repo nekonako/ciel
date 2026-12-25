@@ -54,6 +54,26 @@ voice_lang = "en"                 # "auto" = detect per utterance
 # voice_session = "ciel"            # shared with CLI + avatar page
 
 # ----------------------------------------------------------------------------
+# Remote providers (optional) — OpenAI-compatible backends that can serve
+# chat requests INSTEAD of the local engine, e.g. an Unsloth Studio that
+# already holds a model in RAM: ciel attaches to it instead of loading a
+# second copy. Every remote model appears in GET /v1/models as
+# "provider/model-id"; send that as a request's `model` (or
+# `/model provider/model-id` in the CLI chat) to route the request there.
+# ----------------------------------------------------------------------------
+[provider]
+# default = "studio"   # serve requests that name no model while nothing
+#                      # is loaded locally (a loaded local model always wins)
+
+[providers.studio]
+base_url = "http://127.0.0.1:8888/v1"
+# Never commit the key: point this at an environment variable and export it
+# before starting the app (the server warns at startup when it's unset).
+api_key_env = "UNSLOTH_API_KEY"
+# Model served when the default provider handles a model-less request.
+model = "unsloth/Qwen4-35B-A3B-GGUF"
+
+# ----------------------------------------------------------------------------
 # ciel-voice (the body: microphone + speaker only — no models, no brain)
 # ----------------------------------------------------------------------------
 [voice]

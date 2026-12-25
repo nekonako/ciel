@@ -18,6 +18,7 @@ mod config;
 mod hub;
 mod picker;
 mod relay;
+mod remote;
 mod render;
 mod server;
 mod setup;
@@ -137,7 +138,9 @@ enum Cmd {
         opts: assistant::StartArgs,
     },
 
-    /// Pick a local GGUF model interactively; prints the chosen path on stdout
+    /// Pick a model interactively — local GGUF files plus any remote
+    /// provider models configured in ciel.toml. Prints the chosen path
+    /// (local) or `provider/model-id` (remote) on stdout
     PickModel {
         /// Current/default model (pre-focused; non-tty fallback)
         current: Option<String>,
@@ -518,8 +521,27 @@ async fn run(cli: Cli) -> Result<()> {
                 Some("explicit") => picker::Mode::Explicit,
                 _ => picker::Mode::Auto,
             };
-            let path = picker::pick(&root.join("models"), current.as_deref().map(std::path::Path::new), mode)?;
-            println!("{}", path.display());
+            // No server is necessarily running here — ask the configured
+            // providers directly so their models join the list.
+            let remote = remote::fetch_all(&root).await;
+            // A `current` of `provider/model-id` is remote; anything else is
+            // a local path/name.
+            let current_remote = current.as_deref().filter(|m| m.contains('/'));
+            let current_local = current
+                .as_deref()
+                .filter(|m| !m.contains('/'))
+                .map(std::path::Path::new);
+            let choice = picker::pick(
+                &root.join("models"),
+                current_local,
+                current_remote,
+                &remote,
+                mode,
+            )?;
+            match choice {
+                picker::Choice::Local(path) => println!("{}", path.display()),
+                picker::Choice::Remote(id) => println!("{id}"),
+            }
             Ok(())
         }
 
