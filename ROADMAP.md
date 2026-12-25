@@ -135,21 +135,23 @@ daemon not exercised in CI or by automated tests.
 
 ## Coding agent (in progress)
 
-The chat becomes an agent: model → tools → observe → model, looping
+The chat is the agent: model → tools → observe → model, looping
 server-side so voice/CLI/avatar all watch the same run ("one brain").
+There is no separate agent command and no step budget — a chat turn runs
+the tool loop until the model stops calling tools, errors, or is canceled.
 
-- [x] **A — the loop, server-side** — `POST /v1/agent/run` (SSE, typed
-      events: `run_start`/`step`/`text`/`tool_call`/`tool_result`/
-      `awaiting_approval`/`approval`/`done`/`error`), read-only built-in
-      tools (`read_file`, `list_dir`, `search`, `git_status`, `git_diff`),
-      local-engine and remote-provider steps (agents can run on Studio's
-      models through `[providers.*]`), approval pause/resume
+- [x] **A — the loop, server-side** — chat completions with `agent: true`
+      run the tool loop (SSE typed events: `run_start`/`step`/`text`/
+      `tool_call`/`tool_result`/`awaiting_approval`/`approval`/`done`/
+      `error`), local-engine and remote-provider steps (agents can run on
+      Studio's models through `[providers.*]`), approval pause/resume
       (`/v1/agent/runs/{id}/approve`), cancel (`DELETE /v1/agent/runs/{id}`),
-      session recording, `[agent]` config. 19 unit tests + e2e-verified.
-- [ ] **B — CLI renderer** — Claude-Code-style activity lines, y/n approval
-      prompts, Ctrl-C cancels the run (not the REPL), `/agent` command.
-- [ ] **C — write tools + policy** — `write_file`/`edit_file`/`run_bash`
-      gated by `[agent]` (allowed dirs, ask-always/ask-on-write/off).
+      session recording.
+- [x] **B — CLI renderer** — Claude-Code-style activity lines inline in the
+      chat stream, y/n approval prompts, Ctrl-C cancels the run (not the REPL).
+- [x] **C — write tools + policy** — `write_file`/`edit_file` pause on the
+      approval gate while reads run automatically (agent-root sandboxed, 1 MiB
+      cap). `run_bash` still to come.
 - [ ] **D — relay wiring** — activity events into the shared session so the
       avatar face watches the agent work (see Phase 4 item).
 
