@@ -151,7 +151,7 @@ fn menu(dir: &Path, candidates: &[Candidate], current: Option<&Path>) -> Result<
                 "   {:>2})  {}  {}",
                 i + 1,
                 size,
-                rel.display().to_string()
+                rel.display()
             );
         }
     }

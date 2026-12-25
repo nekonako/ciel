@@ -114,23 +114,22 @@ pub(crate) fn log_file(root: &Path, name: &str) -> PathBuf {
 /// True when `pid` exists (stale pidfiles read as not-alive; a recycled pid
 /// is indistinguishable without /proc start-time bookkeeping — fine here).
 pub(crate) fn alive(pid: i32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    // kill(pid, 0) probes liveness without touching the process. EPERM means
+    // it exists but belongs to another user — still alive.
+    // SAFETY: a signal probe only asks the kernel about the pid; no memory
+    // of the target is dereferenced.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Send a signal to the whole process group (`kill -<SIG> -- -<pid>`),
-/// the way the old script's setsid + `kill -- -pid` worked.
-fn signal_group(pid: i32, sig: &str) {
-    let _ = Command::new("kill")
-        .args([sig, "--", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Send `sig` to the whole process group of `pid` — the way the old
+/// script's setsid + `kill -- -pid` worked (spawn uses process_group(0),
+/// so pgid == pid).
+fn signal_group(pid: i32, sig: libc::c_int) {
+    // SAFETY: negative pid addresses the process group; no dereferences.
+    unsafe {
+        libc::kill(-pid, sig);
+    }
 }
 
 pub(crate) fn member_pid(root: &Path, name: &str) -> Option<i32> {
@@ -152,14 +151,14 @@ pub(crate) fn stop_member(root: &Path, name: &str) {
         return;
     }
     eprintln!("{} stopping {name} (pid {pid})", colors::faint("[assistant]"));
-    signal_group(pid, "-TERM");
+    signal_group(pid, libc::SIGTERM);
     for _ in 0..20 {
         if !alive(pid) {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    signal_group(pid, "-KILL");
+    signal_group(pid, libc::SIGKILL);
     let _ = std::fs::remove_file(pid_file(root, name));
 }
 
