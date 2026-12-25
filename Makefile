@@ -23,15 +23,16 @@
 #   make avatar-e2e      headless avatar e2e (spawns its own dev server)
 #   make say SAY="..."   synthesize text; AVATAR=1 to also drive the relay
 #
-# Unified assistant (one command):
-#   make assistant        boot server + voice daemon + avatar relay + page
+# Unified assistant (one command, lives in the `ciel` binary — no shell
+# scripts; `make assistant*` are thin wrappers):
+#   make assistant        boot server + voice bridge + avatar relay + page
 #   make assistant-stop   stop the whole stack (pid/log files in run/assistant/)
 #   make assistant-status show what is running
 #
 
 MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 # "explicit" when the user pinned MODEL (command line / env), "auto" otherwise.
-# auto -> serve/smoke/assistant open the interactive model picker (scripts/pick-model.sh).
+# auto -> serve/smoke/assistant open the interactive model picker (`ciel pick-model`).
 MODEL_PICKED := $(if $(filter command line environment override,$(origin MODEL)),explicit,auto)
 PORT ?= 8080
 URL ?= http://127.0.0.1:$(PORT)
@@ -200,7 +201,7 @@ e2e: ## Full test suite against a real GGUF model (MODEL=... to override; see 'm
 	CIEL_TEST_MODEL=$(MODEL) cargo test --workspace -- --test-threads=1
 
 smoke: release ## Boot the server, roundtrip it through the CLI, tear down (picks a model interactively; GPU=0 for CPU-only)
-	@model=$$(bash scripts/pick-model.sh "$(MODEL)" $(MODEL_PICKED)) || exit 1; \
+	@model=$$(./target/release/ciel pick-model "$(MODEL)" $(MODEL_PICKED)) || exit 1; \
 	set -e; \
 	./target/release/ciel-server --model "$$model" --port $(PORT) & SERVER=$$!; \
 	trap 'kill $$SERVER 2>/dev/null; wait $$SERVER 2>/dev/null || true' EXIT; \
@@ -216,7 +217,7 @@ release: ## Build optimized binaries (server + CLI). GPU=1 adds CUDA (Linux only
 	cargo build --release -p ciel-server -p ciel-cli $(if $(filter 1,$(GPU)),--features ciel-core/cuda,)
 
 serve: release ## Run the server — interactive model picker (MODEL=... to skip it, PORT=... to change port)
-	@model=$$(bash scripts/pick-model.sh "$(MODEL)" $(MODEL_PICKED)) || exit 1; \
+	@model=$$(./target/release/ciel pick-model "$(MODEL)" $(MODEL_PICKED)) || exit 1; \
 	echo "[ciel] model: $$model"; \
 	./target/release/ciel-server --model "$$model" --port $(PORT)
 
@@ -362,12 +363,16 @@ voice-doctor: voice ## Doctor: voice assets + mic/speaker devices + server round
 
 # ---------- unified assistant ----------
 
-assistant: release voice avatar-install ## Boot the whole stack: server + voice + avatar relay + page (ASSISTANT_GPU=0/1 overrides GPU auto-detect)
-	@GPU=$(ASSISTANT_GPU) MODEL=$(MODEL) PORT=$(PORT) VOICE_MODELS=$(VOICE_MODELS) scripts/assistant.sh
+# The whole stack is managed natively by `ciel assistant` (builds what is
+# missing, picks a model interactively, pid/log files in run/assistant/).
+# These targets are thin wrappers so the old muscle memory keeps working.
+# ASSISTANT_GPU=0/1 overrides the GPU auto-detect.
+assistant: release ## Boot the whole stack: server + voice bridge + avatar relay + page
+	@./target/release/ciel assistant $(if $(strip $(ASSISTANT_GPU)),--gpu $(ASSISTANT_GPU),) --port $(PORT) --voice-models $(VOICE_MODELS) $(if $(filter command line environment override,$(origin MODEL)),--model $(MODEL),)
 assistant-stop: ## Stop everything `make assistant` started
-	@scripts/assistant-stop.sh
+	@./target/release/ciel assistant stop
 assistant-status: ## Show the assistant stack status
-	@scripts/assistant.sh --status
+	@./target/release/ciel assistant status
 
 say: voice ## Synthesize text: make say SAY="halo dunia" [SAY_OUT=x.wav] [AVATAR=1]
 	./target/debug/ciel-voice say "$(SAY)" --models-dir $(VOICE_MODELS) \

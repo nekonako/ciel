@@ -10,11 +10,13 @@ use std::io::IsTerminal;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod assistant;
 mod chat;
 mod client;
 mod colors;
 mod config;
 mod hub;
+mod picker;
 mod relay;
 
 use chat::ChatOptions;
@@ -23,7 +25,8 @@ use config::Config;
 
 /// Subcommand names, for the bare-prompt shorthand (`ciel "hello"`).
 const SUBCOMMANDS: &[&str] = &[
-    "chat", "models", "test", "ls", "load", "unload", "hub", "files", "pull", "config", "help",
+    "chat", "models", "test", "ls", "load", "unload", "hub", "files", "pull", "config",
+    "assistant", "pick-model", "help",
 ];
 
 #[derive(Parser)]
@@ -120,6 +123,31 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+
+    /// Boot the unified assistant stack: server + voice bridge + avatar
+    /// relay + page (`ciel assistant status|stop` inspects or stops it)
+    Assistant {
+        #[command(subcommand)]
+        action: Option<AssistantAction>,
+        #[command(flatten)]
+        opts: assistant::StartArgs,
+    },
+
+    /// Pick a local GGUF model interactively; prints the chosen path on stdout
+    PickModel {
+        /// Current/default model (pre-focused; non-tty fallback)
+        current: Option<String>,
+        /// "explicit" (use current as-is when it exists) or "auto" (picker)
+        mode: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AssistantAction {
+    /// Show what is running
+    Status,
+    /// Stop the whole stack
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -430,6 +458,23 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Files { repo } => hub::files(&repo).await,
 
         Cmd::Pull { repo, file } => hub::pull(&client, &repo, file.as_deref()).await,
+
+        Cmd::Assistant { action, opts } => match action {
+            None => assistant::start(&opts).await,
+            Some(AssistantAction::Status) => assistant::status(),
+            Some(AssistantAction::Stop) => assistant::stop(),
+        },
+
+        Cmd::PickModel { current, mode } => {
+            let root = assistant::repo_root()?;
+            let mode = match mode.as_deref() {
+                Some("explicit") => picker::Mode::Explicit,
+                _ => picker::Mode::Auto,
+            };
+            let path = picker::pick(&root.join("models"), current.as_deref().map(std::path::Path::new), mode)?;
+            println!("{}", path.display());
+            Ok(())
+        }
 
         Cmd::Config { action } => {
             let mut cfg = Config::load().unwrap_or_default();
