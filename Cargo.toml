@@ -5,7 +5,6 @@ members = [
     "crates/ciel-server",
     "crates/ciel-voice",
     "crates/ciel-cli",
-    "crates/ciel-spec-spike",
 ]
 
 [workspace.package]
