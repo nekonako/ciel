@@ -290,6 +290,10 @@ async function boot(): Promise<void> {
     localStorage.setItem(SERVER_KEY, serverBase());
   });
   const sessionId = qs.get("session") ?? "ciel";
+  /** Run id of the pending approval gate (from the run_start frame), if any. */
+  let pendingRunId: string | null = null;
+  /** The approve/deny buttons currently on screen, if any. */
+  let gateButtons: HTMLSpanElement | null = null;
 
   /** Append one transcript line; returns the text node for streaming updates. */
   function chatLine(channel: string, role: "user" | "assistant", text = ""): HTMLSpanElement {
@@ -385,8 +389,10 @@ async function boot(): Promise<void> {
               const j = JSON.parse(data) as {
                 ciel?: string;
                 type?: string;
+                id?: string;
                 name?: string;
                 ok?: boolean;
+                approved?: boolean;
                 content?: string;
                 message?: string;
                 choices?: { delta?: { content?: string } }[];
@@ -415,7 +421,7 @@ async function boot(): Promise<void> {
   }
 
   /** One inline line of agent activity from the chat-as-agent loop. */
-  function actLine(text: string): void {
+  function actLine(text: string): HTMLDivElement {
     const line = document.createElement("div");
     line.className = "chat-line chat-act";
     const span = document.createElement("span");
@@ -423,6 +429,50 @@ async function boot(): Promise<void> {
     span.textContent = text;
     line.appendChild(span);
     chatLog.appendChild(line);
+    chatLog.scrollTop = chatLog.scrollHeight;
+    return line;
+  }
+
+  /** Remove the approve/deny buttons from the last pending gate, if any. */
+  function clearApprovalButtons(): void {
+    gateButtons?.remove();
+    gateButtons = null;
+  }
+
+  /**
+   * Approve/deny buttons under an `awaiting_approval` line: a write tool is
+   * paused server-side until the answer reaches the approve API. The CLI
+   * prompts with y/n; this is the page's equivalent.
+   */
+  function addApprovalButtons(line: HTMLDivElement, runId: string): void {
+    clearApprovalButtons();
+    const wrap = document.createElement("span");
+    wrap.className = "chat-approve";
+    const decide = async (approve: boolean): Promise<void> => {
+      wrap.replaceChildren(); // the gate resolves once — drop the buttons
+      try {
+        const res = await fetch(`${serverBase()}/v1/agent/runs/${runId}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ approve }),
+        });
+        chatStatus.textContent = res.ok
+          ? approve
+            ? "page: approved"
+            : "page: denied"
+          : "page: approve failed";
+      } catch {
+        chatStatus.textContent = "page: approve failed";
+      }
+    };
+    for (const [label, approve] of [["approve", true], ["deny", false]] as const) {
+      const btn = document.createElement("button");
+      btn.textContent = label;
+      btn.addEventListener("click", () => void decide(approve));
+      wrap.appendChild(btn);
+    }
+    line.appendChild(wrap);
+    gateButtons = wrap;
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 
@@ -436,14 +486,27 @@ async function boot(): Promise<void> {
   function agentActivity(j: Record<string, unknown>): void {
     switch (j.type) {
       case "run_start":
+        pendingRunId = typeof j.id === "string" ? j.id : null;
         chatStatus.textContent = "page: working";
         break;
-      case "tool_call":
-      case "awaiting_approval": {
+      case "tool_call": {
         const name = typeof j.name === "string" ? j.name : "tool";
         plexus.setActivity("thinking");
         chatStatus.textContent = `page: ${name}`;
         actLine(`⚙ ${name}`);
+        break;
+      }
+      case "awaiting_approval": {
+        const name = typeof j.name === "string" ? j.name : "tool";
+        plexus.setActivity("thinking");
+        chatStatus.textContent = "page: waiting approval";
+        const line = actLine(`⚙ ${name} — waiting for your approval`);
+        if (pendingRunId) addApprovalButtons(line, pendingRunId);
+        break;
+      }
+      case "approval": {
+        clearApprovalButtons();
+        if (j.approved !== true) actLine("✗ denied");
         break;
       }
       case "tool_result": {
@@ -456,6 +519,8 @@ async function boot(): Promise<void> {
         actLine(`✗ ${String(j.message ?? "error")}`);
         break;
       case "done":
+        clearApprovalButtons();
+        pendingRunId = null;
         if (plexus.currentActivity === "thinking") plexus.setActivity("neutral");
         chatStatus.textContent = "";
         break;

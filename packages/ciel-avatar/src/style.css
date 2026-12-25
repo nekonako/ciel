@@ -73,6 +73,19 @@ input[type="range"] { width: 100%; accent-color: #C5A477; }
 .chat-error .chat-text { color: #B88991; }
 /* Inline agent activity (tool calls, results) — quieter than chat text. */
 .chat-act .chat-text { color: #8A7F76; font-size: 11px; }
+/* Approve/deny buttons for a paused write tool (agent approval gate). */
+.chat-approve { display: inline-flex; gap: 4px; margin-left: 6px; }
+.chat-approve button {
+  background: #1B1B1C;
+  border: 1px solid #776B65;
+  color: #D0C3B7;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+.chat-approve button:hover { border-color: #C8B6A6; color: #E8DDD2; }
 #chat-form { display: flex; gap: 6px; margin-bottom: 8px; }
 #chat-input {
   flex: 1;
