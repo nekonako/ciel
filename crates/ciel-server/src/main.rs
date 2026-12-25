@@ -43,6 +43,25 @@ struct Args {
     #[arg(long)]
     n_gpu_layers: Option<u32>,
 
+    /// Unsloth MoE strategy (llama.cpp --n-cpu-moe): routed expert FFNs go
+    /// to CPU, attention + shared weights stay on GPU. Forces full layer
+    /// offload. Default: server.cpu_moe in ciel.toml, else off.
+    #[arg(long)]
+    cpu_moe: bool,
+
+    /// Disable CPU MoE offload even when ciel.toml enables it.
+    #[arg(long)]
+    no_cpu_moe: bool,
+
+    /// Force flash attention on (llama.cpp --flash-attn on; what Unsloth
+    /// Studio runs with). Default: server.flash_attn in ciel.toml, else off.
+    #[arg(long)]
+    flash_attn: bool,
+
+    /// Disable flash attention even when ciel.toml enables it.
+    #[arg(long)]
+    no_flash_attn: bool,
+
     /// CPU threads for inference (default: llama.cpp choice)
     #[arg(long)]
     threads: Option<i32>,
@@ -50,6 +69,20 @@ struct Args {
     /// Lock the model in RAM (server.mlock in ciel.toml also works)
     #[arg(long)]
     mlock: bool,
+
+    /// Quantize the KV cache to q8_0 (llama-server's `--cache-type-k/v
+    /// q8_0`): ~2x cheaper KV memory, negligible quality loss.
+    /// Default: server.kv_cache_q8 in ciel.toml, else false.
+    #[arg(long = "kv-cache-q8")]
+    kv_cache_q8: bool,
+
+    /// MoE expert cache (llama-server's `--moe-cache-mib`): a size in MiB
+    /// for the device cache of experts kept in host memory, 0 = disabled,
+    /// or `"auto"` to size it from the VRAM free at load time (what
+    /// Unsloth Studio runs with).
+    /// Default: server.moe_cache_mib in ciel.toml, else 0.
+    #[arg(long = "moe-cache-mib", value_name = "N|auto")]
+    moe_cache_mib: Option<String>,
 
     /// Force CPU-only: hide the CUDA backend entirely. Unlike
     /// --n-gpu-layers 0 (which still initialises CUDA and reserves VRAM
@@ -120,8 +153,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = args.port.or(fs.port).unwrap_or(8080);
     let ctx_size = args.ctx_size.or(fs.ctx_size).unwrap_or(2048);
     let n_gpu_layers = args.n_gpu_layers.or(fs.n_gpu_layers).unwrap_or(0);
+    let cpu_moe = if args.no_cpu_moe {
+        false
+    } else {
+        args.cpu_moe || fs.cpu_moe.unwrap_or(false)
+    };
+    let flash_attn = if args.no_flash_attn {
+        false
+    } else {
+        args.flash_attn || fs.flash_attn.unwrap_or(false)
+    };
     let threads = args.threads.or(fs.threads);
     let mlock = args.mlock || fs.mlock.unwrap_or(false);
+    let kv_cache_q8 = args.kv_cache_q8 || fs.kv_cache_q8.unwrap_or(false);
+    let moe_cache = match args.moe_cache_mib.as_deref() {
+        None => None,
+        Some(s) => match ciel_voice::file_config::MoeCacheMib::parse(s) {
+            Some(m) => Some(m),
+            None => {
+                eprintln!("[ciel] invalid --moe-cache-mib {s:?}: expected a size in MiB or \"auto\"");
+                std::process::exit(2);
+            }
+        },
+    }
+    .or_else(|| fs.moe_cache_mib.clone())
+    .unwrap_or(ciel_voice::file_config::MoeCacheMib::Size(0));
+    let moe_cache_auto = moe_cache.is_auto();
+    let moe_cache_mib = moe_cache.size_mib();
     let models_dir = args
         .models_dir
         .or_else(|| fs.models_dir.clone())
@@ -166,9 +224,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             path,
             n_ctx: ctx_size,
             n_gpu_layers,
+            cpu_moe,
+            flash_attn,
             n_threads: threads,
             use_mlock: mlock,
+            kv_q8: kv_cache_q8,
+            moe_cache_mib,
+            moe_cache_auto,
         };
+        if kv_cache_q8 {
+            println!("[ciel] kv cache: q8_0");
+        }
+        if moe_cache_auto {
+            println!("[ciel] moe cache: auto (sized from the free VRAM at load, like Unsloth Studio)");
+        } else if moe_cache_mib > 0 {
+            println!("[ciel] moe cache: {moe_cache_mib} MiB");
+        }
+        if cfg.cpu_moe {
+            println!("[ciel] cpu_moe (Unsloth strategy): expert FFNs -> CPU, everything else -> GPU (all layers offloaded)");
+        }
+        if cfg.flash_attn {
+            println!("[ciel] flash_attn: on");
+        }
         println!("[ciel] loading model {} ...", cfg.path.display());
         let status = engine.load(cfg).await?;
         println!(
@@ -184,8 +261,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Runtime settings reused by POST /api/load for models fetched later.
     state.n_ctx = ctx_size;
     state.n_gpu_layers = n_gpu_layers;
+    state.cpu_moe = cpu_moe;
+    state.flash_attn = flash_attn;
     state.n_threads = threads;
     state.use_mlock = mlock;
+    state.kv_q8 = kv_cache_q8;
+    state.moe_cache_mib = moe_cache_mib;
+    state.moe_cache_auto = moe_cache_auto;
     let state: SharedState = Arc::new(state);
     let kws_threshold = args.kws_threshold.or(fs.kws_threshold);
     let voice_settings = ciel_server::voice::VoiceSettings {

@@ -347,6 +347,7 @@ name = "ciel-core"
 version = "0.1.0"
 dependencies = [
  "llama-cpp-2",
+ "llama-cpp-sys-2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -373,16 +374,6 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "ciel-spec-spike"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "llama-cpp-2",
- "llama-cpp-sys-2",
 ]
 
 [[package]]

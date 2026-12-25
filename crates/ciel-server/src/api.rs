@@ -37,8 +37,18 @@ pub struct ApiState {
     /// were not given at startup (defaults match the server's CLI flags).
     pub n_ctx: u32,
     pub n_gpu_layers: u32,
+    /// Unsloth MoE strategy applied by `POST /api/load` (server.cpu_moe).
+    pub cpu_moe: bool,
+    /// Flash attention applied by `POST /api/load` (server.flash_attn).
+    pub flash_attn: bool,
     pub n_threads: Option<i32>,
     pub use_mlock: bool,
+    pub kv_q8: bool,
+    /// MoE expert cache MiB (server.moe_cache_mib); 0 = disabled.
+    pub moe_cache_mib: u32,
+    /// `server.moe_cache_mib = "auto"`: size the cache from the free VRAM
+    /// at load time instead of a fixed MiB.
+    pub moe_cache_auto: bool,
 }
 
 impl ApiState {
@@ -50,8 +60,13 @@ impl ApiState {
             sessions: SessionStore::default(),
             n_ctx: 2048,
             n_gpu_layers: 0,
+            cpu_moe: false,
+            flash_attn: false,
             n_threads: None,
             use_mlock: false,
+            kv_q8: false,
+            moe_cache_mib: 0,
+            moe_cache_auto: false,
         }
     }
 }
@@ -1198,8 +1213,13 @@ pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Byt
         path,
         n_ctx: state.n_ctx,
         n_gpu_layers: state.n_gpu_layers,
+        cpu_moe: state.cpu_moe,
+        flash_attn: state.flash_attn,
         n_threads: state.n_threads,
         use_mlock: state.use_mlock,
+        kv_q8: state.kv_q8,
+        moe_cache_mib: state.moe_cache_mib,
+        moe_cache_auto: state.moe_cache_auto,
     };
     match state.engine.load(cfg).await {
         Ok(status) => Json(serde_json::json!({
@@ -1249,7 +1269,9 @@ fn walk_gguf(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<LocalF
         if name.starts_with('.') {
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
+        // Follow symlinks: model files may link into the HF cache; `fs::metadata`
+        // resolves the target, so sizes are real and broken links are skipped.
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
         if path.is_dir() {
             walk_gguf(root, &path, out);
         } else if path

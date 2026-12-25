@@ -18,6 +18,44 @@ use serde::Deserialize;
 /// Default avatar relay URL used when the config says `avatar = true`.
 pub const DEFAULT_AVATAR_URL: &str = "ws://127.0.0.1:8790/";
 
+/// `server.moe_cache_mib`: either a fixed size in MiB or the string
+/// `"auto"` (llama-server `--moe-cache-mib auto`, what Unsloth Studio runs
+/// with), which sizes the MoE expert cache from the VRAM free when the
+/// model is loaded.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum MoeCacheMib {
+    /// `"auto"` / `"-1"`: size from free VRAM at load time.
+    Auto(String),
+    /// A fixed size in MiB (0 = disabled).
+    Size(u32),
+}
+
+impl MoeCacheMib {
+    /// Parse a CLI/config value: `"auto"`/`"-1"` or a non-negative MiB size.
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t == "auto" || t == "-1" {
+            Some(Self::Auto(t.to_string()))
+        } else {
+            t.parse::<u32>().ok().map(Self::Size)
+        }
+    }
+
+    /// True for a valid `"auto"`/`"-1"` value.
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto(s) if s == "auto" || s == "-1")
+    }
+
+    /// Fixed size in MiB (0 when auto — the engine sizes that at load).
+    pub fn size_mib(&self) -> u32 {
+        match self {
+            Self::Size(m) => *m,
+            Self::Auto(_) => 0,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
@@ -34,8 +72,19 @@ pub struct ServerSection {
     pub port: Option<u16>,
     pub ctx_size: Option<u32>,
     pub n_gpu_layers: Option<u32>,
+    /// Unsloth MoE strategy: expert FFNs -> CPU, everything else -> GPU
+    /// (llama.cpp `--n-cpu-moe`; forces full layer offload).
+    pub cpu_moe: Option<bool>,
+    /// Force flash attention on (llama.cpp `--flash-attn on`).
+    pub flash_attn: Option<bool>,
     pub threads: Option<i32>,
     pub mlock: Option<bool>,
+    /// Quantize the KV cache to q8_0 (llama-server `--cache-type-k/v q8_0`).
+    pub kv_cache_q8: Option<bool>,
+    /// MoE expert cache (llama-server `--moe-cache-mib`): a size in MiB,
+    /// `0`/absent = disabled, `"auto"` = sized from the VRAM free at load
+    /// (what Unsloth Studio runs with).
+    pub moe_cache_mib: Option<MoeCacheMib>,
     /// Force CPU-only (hide the CUDA backend entirely).
     pub no_gpu: Option<bool>,
     pub models_dir: Option<PathBuf>,
@@ -128,4 +177,30 @@ pub fn load(explicit: Option<&Path>) -> FileConfig {
 fn fail(path: &Path, err: &str) -> ! {
     eprintln!("[ciel] bad config {}:\n{err}", path.display());
     std::process::exit(2);
+}
+
+#[cfg(test)]
+mod moe_cache_tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_values() {
+        assert!(matches!(MoeCacheMib::parse("auto"), Some(MoeCacheMib::Auto(_))));
+        assert!(matches!(MoeCacheMib::parse("-1"), Some(MoeCacheMib::Auto(_))));
+        assert_eq!(MoeCacheMib::parse(" 2048 "), Some(MoeCacheMib::Size(2048)));
+        assert_eq!(MoeCacheMib::parse("banana"), None);
+        assert_eq!(MoeCacheMib::parse("-5"), None);
+    }
+
+    #[test]
+    fn deserializes_toml_values() {
+        let s: ServerSection = toml::from_str("moe_cache_mib = \"auto\"").unwrap();
+        assert!(s.moe_cache_mib.as_ref().unwrap().is_auto());
+        let s: ServerSection = toml::from_str("moe_cache_mib = 2048").unwrap();
+        let m = s.moe_cache_mib.unwrap();
+        assert!(!m.is_auto());
+        assert_eq!(m.size_mib(), 2048);
+        let s: ServerSection = toml::from_str("").unwrap();
+        assert!(s.moe_cache_mib.is_none());
+    }
 }

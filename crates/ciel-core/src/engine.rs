@@ -18,7 +18,7 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams, LlamaPoolingType};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -26,6 +26,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{CielError, Result};
@@ -43,10 +44,34 @@ pub struct ModelConfig {
     pub n_ctx: u32,
     /// Layers to offload to GPU (`0` = CPU only).
     pub n_gpu_layers: u32,
+    /// Unsloth/llama.cpp MoE strategy (its `--n-cpu-moe`): move every routed
+    /// expert FFN tensor to CPU and keep attention + shared weights on GPU.
+    /// Forces `n_gpu_layers` to all layers so no non-expert tensor is left
+    /// behind on CPU. The ideal setup for MoE models that do not fit in VRAM.
+    pub cpu_moe: bool,
+    /// Force flash attention on (llama.cpp `--flash-attn on`, the setting
+    /// Unsloth Studio runs with): faster attention and cheaper long-context
+    /// KV. Off = llama.cpp AUTO policy.
+    pub flash_attn: bool,
     /// CPU threads for inference (`None` = llama.cpp default).
     pub n_threads: Option<i32>,
     /// Lock model in RAM (prevents swapping; needs enough free RAM).
     pub use_mlock: bool,
+    /// Quantize the KV cache to q8_0 (llama-server `--cache-type-k/v q8_0`,
+    /// what Unsloth Studio runs with): ~2x cheaper memory, negligible
+    /// quality loss, faster long-context attention.
+    pub kv_q8: bool,
+    /// MoE expert cache in MiB (llama-server `--moe-cache-mib auto`; 0 =
+    /// off). Device-side cache for experts that live in host memory
+    /// (the `cpu_moe` setup): cuts expert round-trips over PCIe.
+    pub moe_cache_mib: u32,
+    /// `moe_cache_mib = "auto"` (llama-server `--moe-cache-mib auto`, what
+    /// Unsloth Studio runs with): size the cache from the VRAM that is
+    /// free once the model is resident, keeping a reserve for the KV cache
+    /// and CUDA overhead. A busy GPU (Studio or another server still holding
+    /// VRAM) degrades the cache to 0 with a warning
+    /// instead of failing the load.
+    pub moe_cache_auto: bool,
 }
 
 impl ModelConfig {
@@ -61,6 +86,60 @@ impl ModelConfig {
     pub fn with_defaults(mut self) -> Self {
         self.n_ctx = 2048;
         self
+    }
+}
+
+/// Reserve kept free (MiB) when the MoE cache is sized automatically: the
+/// KV cache, CUDA context overhead and a margin. The engine cannot measure
+/// the KV size before llama.cpp allocates it, so
+/// this is a conservative fixed reserve (llama-server's `--fit-target 512`
+/// is the same idea with measured sizes).
+const MOE_CACHE_AUTO_RESERVE_MIB: u64 = 3072;
+
+/// Free VRAM of the first CUDA device in MiB (`nvidia-smi`); `None` when
+/// the query is unavailable (no NVIDIA driver, no nvidia-smi, ...).
+fn free_vram_mib() -> Option<u64> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // One row per GPU; the engine loads on device 0.
+    text.lines().next()?.trim().parse().ok()
+}
+
+/// Cache size (MiB) for `moe_cache_auto`: free VRAM minus the reserve,
+/// floored at 0. Logs the decision; a too-busy GPU warns instead of
+/// silently OOMing the context allocation later.
+fn auto_moe_cache_mib() -> u32 {
+    match free_vram_mib() {
+        Some(free) => {
+            let cache = free.saturating_sub(MOE_CACHE_AUTO_RESERVE_MIB);
+            if cache == 0 {
+                tracing::warn!(
+                    free_mib = free,
+                    reserve_mib = MOE_CACHE_AUTO_RESERVE_MIB,
+                    "moe cache auto: only {free} MiB VRAM free (< reserve) - cache disabled; \
+                     experts stay in host RAM and generation will be slow \
+                     (is Unsloth Studio or another server still running?)"
+                );
+            } else {
+                tracing::info!(
+                    cache_mib = cache,
+                    free_mib = free,
+                    reserve_mib = MOE_CACHE_AUTO_RESERVE_MIB,
+                    "moe cache auto: {cache} MiB (free VRAM {free} MiB - reserve {MOE_CACHE_AUTO_RESERVE_MIB} MiB)"
+                );
+            }
+            u32::try_from(cache).unwrap_or(u32::MAX)
+        }
+        None => {
+            tracing::warn!("moe cache auto: nvidia-smi unavailable - MoE cache disabled");
+            0
+        }
     }
 }
 
@@ -262,9 +341,27 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                     let backend = backend.as_mut().ok_or(CielError::Backend)?;
                     tracing::info!(path = %new_cfg.path.display(), n_ctx = new_cfg.n_ctx, n_gpu_layers = new_cfg.n_gpu_layers, "loading model");
 
-                    let mparams = LlamaModelParams::default()
-                        .with_n_gpu_layers(new_cfg.n_gpu_layers)
-                        .with_use_mlock(new_cfg.use_mlock);
+                    // cpu_moe: force full layer offload so the expert override
+                    // is the ONLY thing left on CPU (u32::MAX saturates to
+                    // i32::MAX = "all layers" in the bindings).
+                    let layers = if new_cfg.cpu_moe { u32::MAX } else { new_cfg.n_gpu_layers };
+                    let mut mparams = std::pin::pin!(
+                        LlamaModelParams::default()
+                            .with_n_gpu_layers(layers)
+                            .with_use_mlock(new_cfg.use_mlock)
+                    );
+                    if new_cfg.cpu_moe {
+                        // Moves \.ffn_(up|down|gate|gate_up)_(ch|)exps to the CPU
+                        // buffer type; everything else follows n_gpu_layers to GPU.
+                        mparams.as_mut().add_cpu_moe_override();
+                    }
+                    tracing::info!(
+                        path = %new_cfg.path.display(),
+                        n_ctx = new_cfg.n_ctx,
+                        n_gpu_layers = layers,
+                        cpu_moe = new_cfg.cpu_moe,
+                        "loading model"
+                    );
 
                     let m = LlamaModel::load_from_file(backend, &new_cfg.path, &mparams)
                         .map_err(|e| {
@@ -462,6 +559,24 @@ fn run_generation(
             .with_n_batch(n_batch);
         if let Some(t) = cfg.and_then(|c| c.n_threads) {
             ctx_params = ctx_params.with_n_threads(t);
+        }
+        if cfg.map_or(false, |c| c.flash_attn) {
+            ctx_params = ctx_params.with_flash_attention_policy(LLAMA_FLASH_ATTN_TYPE_ENABLED);
+        }
+        if cfg.map_or(false, |c| c.kv_q8) {
+            ctx_params = ctx_params
+                .with_type_k(KvCacheType::Q8_0)
+                .with_type_v(KvCacheType::Q8_0);
+        }
+        if let Some(c) = cfg {
+            let mib = if c.moe_cache_auto {
+                auto_moe_cache_mib()
+            } else {
+                c.moe_cache_mib
+            };
+            if mib > 0 {
+                ctx_params = ctx_params.with_moe_cache((mib as usize) << 20, 0.0);
+            }
         }
         let c = model
             .new_context(backend, ctx_params)
