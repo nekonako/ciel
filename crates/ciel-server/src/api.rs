@@ -40,6 +40,9 @@ pub struct ApiState {
     pub providers: Providers,
     /// Live agent chat runs (approval slots, cancellation handles).
     pub runs: crate::agent::AgentRegistry,
+    /// Background shell jobs (bash_start/bash_output/bash_status/bash_kill).
+    /// Server-wide, so a job outlives the chat turn that started it.
+    pub bg_jobs: crate::agent::JobRegistry,
     /// Runtime model settings applied by `POST /api/load` for models that
     /// were not given at startup (defaults match the server's CLI flags).
     pub n_ctx: u32,
@@ -71,6 +74,7 @@ impl ApiState {
             sessions: SessionStore::default(),
             providers: Providers::default(),
             runs: crate::agent::AgentRegistry::default(),
+            bg_jobs: crate::agent::JobRegistry::default(),
             n_ctx: 2048,
             n_gpu_layers: 0,
             cpu_moe: false,

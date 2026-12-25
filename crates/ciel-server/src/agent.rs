@@ -102,16 +102,27 @@ const FETCH_TEXT_CAP: usize = 64 * 1024;
 const FETCH_REDIRECTS: usize = 5;
 const FETCH_USER_AGENT: &str = "ciel-agent/1.0 (+local assistant tool)";
 
+/// Background-job ceilings: per-stream capture, default/returned tail, and
+/// wall-clock bounds in seconds (a background job is unattended, so it gets
+/// a longer leash than run_bash's 600 s max).
+const BG_JOB_BYTE_CAP: usize = 256 * 1024;
+const BG_JOB_TAIL_DEFAULT: usize = 16 * 1024;
+const BG_JOB_TIMEOUT_DEFAULT: u64 = 1800;
+const BG_JOB_TIMEOUT_MAX: u64 = 7200;
+/// Finished jobs kept in the registry before the oldest one is evicted.
+const BG_JOB_KEEP_FINISHED: usize = 32;
+
 /// The persona for chat turns that run through the tool loop: an assistant
 /// that discusses with the user and codes in the repository with its tools.
 const SYSTEM_PROMPT: &str = "\
 You are Ciel, the user's assistant, working in the user's repository.
-You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, fetch_url, write_file, edit_file, run_bash.
+You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, fetch_url, write_file, edit_file, run_bash — and background shell jobs via bash_start, bash_output, bash_status and bash_kill.
 Use fetch_url to look up documentation, library references, or any web page when local knowledge is not enough; it returns readable text (HTML is reduced to plain text).
 Use them whenever a question or task involves files or code; answer directly otherwise and never invent file contents.
 When the user asks you to code, write the code with the tools: edit_file for surgical changes to existing files, write_file for new or rewritten files. Read a file before you edit it.
 Use run_bash for builds, tests, and anything the file tools cannot do — keep commands non-interactive, they run under a wall-clock timeout.
-Call one tool at a time and keep arguments precise. Reads run automatically; writes and run_bash pause for the user's approval, so only propose those when they move the task forward.
+Use bash_start for long-running or never-ending commands (dev servers, watchers, large builds) that outlive a turn; poll them later with bash_output and stop them with bash_kill.
+Independent read-only tool calls may run in parallel — batch several in one turn when they do not depend on each other; otherwise call one at a time and keep arguments precise. Reads run automatically; writes, run_bash and bash_start/bash_kill pause for the user's approval, so only propose those when they move the task forward.
 Narrate briefly: before starting and between tool batches, say in one short sentence what you are doing and why — the user watches your activity live and should never be left guessing.
 There is no step limit: take as many steps as the task needs, but prefer targeted reads over broad exploration and skip obviously irrelevant files.
 When you have the answer, reply in plain prose — no JSON envelope.";
@@ -394,7 +405,8 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                 stdout/stderr and exit code. `cwd` is a directory inside the agent root \
                 (default: the agent root); `timeout` is a wall-clock limit in seconds \
                 (default 120, max 600) — the command is killed when it expires. Pauses \
-                for the user's approval before running.",
+                for the user's approval before running. For commands that must outlive \
+                this turn (dev servers, watchers), use bash_start instead.",
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -403,6 +415,65 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                     "timeout": { "type": "integer", "description": "wall-clock timeout in seconds (default: 120, max: 600)" },
                 },
                 "required": ["command"],
+            }),
+        },
+        BuiltinTool {
+            name: "bash_start",
+            write: true,
+            description: "Start a shell command (bash, falling back to sh) as a background \
+                job and return its job id immediately. The job keeps running after this \
+                turn — use it for dev servers, watchers and other long-running work that \
+                run_bash's wall-clock timeout cannot cover. Read its output later with \
+                bash_output; stop it with bash_kill. Pauses for the user's approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "the shell command line to run" },
+                    "cwd": { "type": "string", "description": "working directory, relative to the agent root" },
+                    "timeout": { "type": "integer", "description": "wall-clock limit in seconds (default: 1800, max: 7200)" },
+                },
+                "required": ["command"],
+            }),
+        },
+        BuiltinTool {
+            name: "bash_output",
+            write: false,
+            description: "Read the output captured from a background job started with \
+                bash_start. Returns the job's status plus its stdout/stderr — the last \
+                `tail` bytes by default. Poll it again while the job is still running.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string", "description": "job id returned by bash_start" },
+                    "tail": { "type": "integer", "description": "maximum output bytes to return (default: 16384, max: 262144)" },
+                },
+                "required": ["job"],
+            }),
+        },
+        BuiltinTool {
+            name: "bash_status",
+            write: false,
+            description: "Show the state of background jobs: status (running / exited / \
+                killed / timed out), uptime and command line. Omit `job` to list every \
+                known job.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string", "description": "job id (default: list all jobs)" },
+                },
+            }),
+        },
+        BuiltinTool {
+            name: "bash_kill",
+            write: true,
+            description: "Send the kill signal to a running background job. Pauses for the \
+                user's approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string", "description": "job id returned by bash_start" },
+                },
+                "required": ["job"],
             }),
         },
     ]
@@ -456,8 +527,14 @@ fn resolve_within(root: &Path, arg: &str) -> Result<PathBuf, String> {
 }
 
 /// Dispatch one tool call. The caller checks `name` against the registry;
-/// anything unknown gets an error result rather than a panic.
-pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::Value) -> ToolExec {
+/// anything unknown gets an error result rather than a panic. `jobs` is the
+/// server-wide background-job registry the bash_* tools share.
+pub(crate) async fn execute_builtin(
+    root: &Path,
+    name: &str,
+    args: &serde_json::Value,
+    jobs: &JobRegistry,
+) -> ToolExec {
     // The file tools are synchronous walkers; run them on the blocking pool
     // so a slow tree never stalls a tokio worker — and `duration_ms` reflects
     // the tool's own work, not runtime queue wait.
@@ -468,6 +545,10 @@ pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::
         "write_file" => blocking_tool(root, args, write_file).await,
         "edit_file" => blocking_tool(root, args, edit_file).await,
         "run_bash" => run_bash(root, args).await,
+        "bash_start" => bash_start(root, jobs, args),
+        "bash_output" => bash_output(jobs, args),
+        "bash_status" => bash_status(jobs, args),
+        "bash_kill" => bash_kill(jobs, args),
         "git_status" => git(root, &["status", "--porcelain=v1", "--branch"]).await,
         "git_diff" => git_diff(root, args).await,
         "fetch_url" => fetch_url(args).await,
@@ -477,7 +558,7 @@ pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::
 
 /// Write tools pause on the approval gate; everything else is read-only.
 pub fn is_write_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "run_bash")
+    matches!(name, "write_file" | "edit_file" | "run_bash" | "bash_start" | "bash_kill")
 }
 
 /// Run a sync builtin on the blocking pool, mapping JoinError to a tool error.
@@ -1186,6 +1267,402 @@ async fn run_bash(root: &Path, args: &serde_json::Value) -> ToolExec {
     ToolExec { ok, content: format!("{header}{text}"), truncated }
 }
 
+// ---------- background shell jobs ----------
+
+/// State of a background job. `Exited(code)` carries the process exit code;
+/// a signal death shows up as `Exited(-1)` unless the job was killed or
+/// timed out through this registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStatus {
+    Running,
+    Exited(i32),
+    Killed,
+    TimedOut,
+}
+
+impl JobStatus {
+    fn label(&self) -> String {
+        match self {
+            JobStatus::Running => "running".to_string(),
+            JobStatus::Exited(0) => "exited(0)".to_string(),
+            JobStatus::Exited(c) => format!("exited({c})"),
+            JobStatus::Killed => "killed".to_string(),
+            JobStatus::TimedOut => "timed out".to_string(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self, JobStatus::Running)
+    }
+}
+
+impl std::fmt::Display for JobStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// Per-stream capture buffer for one job.
+#[derive(Default)]
+struct JobOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// Set once either stream hit its cap; further bytes are dropped.
+    truncated: bool,
+}
+
+struct JobEntry {
+    command: String,
+    cwd: PathBuf,
+    started: Instant,
+    status: Mutex<JobStatus>,
+    output: Mutex<JobOutput>,
+    kill_tx: watch::Sender<bool>,
+}
+
+/// Server-wide registry of background shell jobs, shared by every run and
+/// session (`ApiState.bg_jobs`): a job started in one turn stays pollable in
+/// later turns until the server exits.
+#[derive(Clone, Default)]
+pub struct JobRegistry {
+    jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
+}
+
+static JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl JobRegistry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, JobEntry>> {
+        self.jobs.lock().unwrap()
+    }
+
+    /// Spawn `command` as a background job; returns its id. The process
+    /// outlives this call — the registry only tracks it.
+    pub fn start(&self, command: &str, cwd: PathBuf, timeout_secs: u64) -> Result<String, String> {
+        let id = self.alloc_id();
+        let child = tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot start job: {e}"))?;
+        let (kill_tx, kill_rx) = watch::channel(false);
+        self.insert(
+            id.clone(),
+            JobEntry {
+                command: command.to_string(),
+                cwd,
+                started: Instant::now(),
+                status: Mutex::new(JobStatus::Running),
+                output: Mutex::new(JobOutput::default()),
+                kill_tx,
+            },
+        );
+        tokio::spawn(run_job(child, kill_rx, id.clone(), self.jobs.clone(), timeout_secs));
+        Ok(id)
+    }
+
+    /// Current status of one job, or `None` when unknown/evicted.
+    pub fn status_of(&self, id: &str) -> Option<JobStatus> {
+        let guard = self.lock();
+        guard.get(id).map(|e| *e.status.lock().unwrap())
+    }
+
+    /// Short, unique job id (nanos + a process-local counter).
+    fn alloc_id(&self) -> String {
+        let guard = self.lock();
+        loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let seq = JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = format!("job_{nanos:08x}_{seq:04x}");
+            if !guard.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn insert(&self, id: String, entry: JobEntry) {
+        let mut guard = self.lock();
+        guard.insert(id, entry);
+        // Keep the registry small: evict the oldest finished jobs once the
+        // finished count grows past the keep list. Running jobs stay.
+        let mut finished: Vec<(Instant, String)> = guard
+            .iter()
+            .filter(|(_, e)| !e.status.lock().unwrap().is_running())
+            .map(|(k, e)| (e.started, k.clone()))
+            .collect();
+        if finished.len() > BG_JOB_KEEP_FINISHED {
+            finished.sort();
+            let excess = finished.len() - BG_JOB_KEEP_FINISHED;
+            for (_, key) in finished.into_iter().take(excess) {
+                guard.remove(&key);
+            }
+        }
+    }
+}
+
+/// Append `bytes` to one stream of a job's capture, enforcing the per-stream
+/// cap. Missing entries (evicted) silently drop.
+fn append_output(
+    jobs: &Arc<Mutex<HashMap<String, JobEntry>>>,
+    id: &str,
+    stdout: bool,
+    bytes: &[u8],
+) {
+    let mut guard = jobs.lock().unwrap();
+    let Some(entry) = guard.get_mut(id) else { return };
+    let mut out = entry.output.lock().unwrap();
+    let field = if stdout { &mut out.stdout } else { &mut out.stderr };
+    if field.len() >= BG_JOB_BYTE_CAP {
+        out.truncated = true;
+        return;
+    }
+    let room = BG_JOB_BYTE_CAP - field.len();
+    field.extend_from_slice(&bytes[..room.min(bytes.len())]);
+    if bytes.len() > room {
+        out.truncated = true;
+    }
+}
+
+/// The job's task: pump both pipes into the capture, watch the kill signal
+/// and the wall clock, then record the final status. `kill_on_drop` on the
+/// child makes server shutdown kill leftovers too.
+async fn run_job(
+    mut child: tokio::process::Child,
+    mut kill_rx: watch::Receiver<bool>,
+    id: String,
+    jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
+    timeout_secs: u64,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    // Separate scratch buffers: the two pipe branches borrow them in the
+    // same select!, and one buffer would be a double mutable borrow.
+    let mut buf_o = [0u8; 8192];
+    let mut buf_e = [0u8; 8192];
+    let mut out_open = stdout.is_some();
+    let mut err_open = stderr.is_some();
+    let mut killed = false;
+    let mut timed_out = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs));
+    tokio::pin!(deadline);
+
+    // Pump until both pipes close (a kill or the timeout closes them too),
+    // then reap.
+    while out_open || err_open {
+        tokio::select! {
+            _ = kill_rx.changed(), if !killed && !timed_out => {
+                killed = true;
+                let _ = child.start_kill();
+            }
+            r = async {
+                match stdout.as_mut() {
+                    Some(s) => s.read(&mut buf_o).await,
+                    None => Ok(0),
+                }
+            }, if out_open => match r {
+                Ok(0) | Err(_) => out_open = false,
+                Ok(n) => append_output(&jobs, &id, true, &buf_o[..n]),
+            },
+            r = async {
+                match stderr.as_mut() {
+                    Some(s) => s.read(&mut buf_e).await,
+                    None => Ok(0),
+                }
+            }, if err_open => match r {
+                Ok(0) | Err(_) => err_open = false,
+                Ok(n) => append_output(&jobs, &id, false, &buf_e[..n]),
+            },
+            _ = &mut deadline => {
+                timed_out = true;
+                let _ = child.start_kill();
+            }
+        }
+    }
+    let exit = child.wait().await.ok();
+    let code = exit.and_then(|s| s.code()).unwrap_or(-1);
+    let status = if timed_out {
+        JobStatus::TimedOut
+    } else if killed {
+        JobStatus::Killed
+    } else {
+        JobStatus::Exited(code)
+    };
+    if let Some(entry) = jobs.lock().unwrap().get_mut(&id) {
+        *entry.status.lock().unwrap() = status;
+    }
+}
+
+/// Combine a job's captured streams the way `run_bash` presents them:
+/// stdout, then a `[stderr]` section when there is anything there.
+fn join_streams(out: &JobOutput) -> String {
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(stderr.trim_end_matches('\n'));
+    }
+    text
+}
+
+/// `bash_start` — spawn a background job (approval-gated by the caller).
+fn bash_start(root: &Path, jobs: &JobRegistry, args: &serde_json::Value) -> ToolExec {
+    let cmd = match args.get("command").and_then(serde_json::Value::as_str) {
+        Some(c) if !c.trim().is_empty() => c.trim(),
+        _ => return err("missing required argument: command"),
+    };
+    let cwd = match args.get("cwd").and_then(serde_json::Value::as_str).map(str::trim) {
+        Some(c) if !c.is_empty() => match resolve_within(root, c) {
+            Ok(p) => p,
+            Err(e) => return err(&e),
+        },
+        _ => root.to_path_buf(),
+    };
+    let timeout = args
+        .get("timeout")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(BG_JOB_TIMEOUT_DEFAULT)
+        .clamp(1, BG_JOB_TIMEOUT_MAX);
+    match jobs.start(cmd, cwd, timeout) {
+        Ok(id) => ToolExec {
+            ok: true,
+            content: format!(
+                "started background job {id} (wall-clock limit {timeout}s).\n\
+                 Read its output with bash_output job={id}; stop it with bash_kill job={id}."
+            ),
+            truncated: false,
+        },
+        Err(e) => err(&e),
+    }
+}
+
+/// `bash_output` — status line plus the last `tail` bytes of a job.
+fn bash_output(jobs: &JobRegistry, args: &serde_json::Value) -> ToolExec {
+    let id = match args.get("job").and_then(serde_json::Value::as_str) {
+        Some(i) if !i.trim().is_empty() => i.trim(),
+        _ => return err("missing required argument: job"),
+    };
+    let tail = args
+        .get("tail")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(BG_JOB_TAIL_DEFAULT as u64)
+        .clamp(1, BG_JOB_BYTE_CAP as u64) as usize;
+    let guard = jobs.lock();
+    let Some(entry) = guard.get(id) else {
+        return err(&format!("no such background job: {id}"));
+    };
+    let status = *entry.status.lock().unwrap();
+    let uptime = entry.started.elapsed().as_secs();
+    let out = entry.output.lock().unwrap();
+
+    let mut text = format!("job {id} — {} (uptime {uptime}s)\n", status.label());
+    if status.is_running() {
+        text.push_str("still running — poll bash_output again for newer output.\n");
+    }
+    let mut body = join_streams(&out);
+    if body.trim().is_empty() {
+        body = "(no output yet)".to_string();
+    }
+    // Return the last `tail` bytes, starting on a char boundary.
+    let mut start = body.len().saturating_sub(tail);
+    while start < body.len() && !body.is_char_boundary(start) {
+        start += 1;
+    }
+    let clipped = start > 0;
+    body = body[start..].to_string();
+    if out.truncated || clipped {
+        text.push_str(&format!(
+            "[output truncated — capture caps at {} KiB per stream; showing the last {tail} bytes]\n",
+            BG_JOB_BYTE_CAP / 1024
+        ));
+    }
+    text.push_str(&body);
+    ToolExec { ok: true, content: text, truncated: out.truncated || clipped }
+}
+
+/// `bash_status` — one job's detail, or the whole list.
+fn bash_status(jobs: &JobRegistry, args: &serde_json::Value) -> ToolExec {
+    let guard = jobs.lock();
+    if let Some(id) = args.get("job").and_then(serde_json::Value::as_str).map(str::trim) {
+        if id.is_empty() {
+            return list_jobs(&guard);
+        }
+        let Some(entry) = guard.get(id) else {
+            return err(&format!("no such background job: {id}"));
+        };
+        let status = *entry.status.lock().unwrap();
+        let uptime = entry.started.elapsed().as_secs();
+        return ToolExec {
+            ok: true,
+            content: format!(
+                "job {id}: {} (uptime {uptime}s)\ncommand: {}\ncwd: {}",
+                status.label(),
+                entry.command,
+                entry.cwd.display()
+            ),
+            truncated: false,
+        };
+    }
+    list_jobs(&guard)
+}
+
+fn list_jobs(guard: &HashMap<String, JobEntry>) -> ToolExec {
+    if guard.is_empty() {
+        return ToolExec { ok: true, content: "no background jobs".to_string(), truncated: false };
+    }
+    let mut lines: Vec<(Instant, String)> = guard
+        .iter()
+        .map(|(id, e)| {
+            let status = *e.status.lock().unwrap();
+            let uptime = e.started.elapsed().as_secs();
+            let mut cmd: String = e.command.lines().next().unwrap_or("").chars().take(80).collect();
+            if e.command.len() > 80 {
+                cmd.push('…');
+            }
+            (e.started, format!("{id}  {status}  {uptime}s  {cmd}"))
+        })
+        .collect();
+    lines.sort();
+    let mut text = format!("{} background job(s):\n", lines.len());
+    for (_, line) in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    ToolExec { ok: true, content: text, truncated: false }
+}
+
+/// `bash_kill` — signal a running job to stop (approval-gated).
+fn bash_kill(jobs: &JobRegistry, args: &serde_json::Value) -> ToolExec {
+    let id = match args.get("job").and_then(serde_json::Value::as_str) {
+        Some(i) if !i.trim().is_empty() => i.trim(),
+        _ => return err("missing required argument: job"),
+    };
+    let guard = jobs.lock();
+    let Some(entry) = guard.get(id) else {
+        return err(&format!("no such background job: {id}"));
+    };
+    let status = *entry.status.lock().unwrap();
+    if !status.is_running() {
+        return err(&format!("job {id} already {}", status.label()));
+    }
+    let _ = entry.kill_tx.send(true);
+    ToolExec {
+        ok: true,
+        content: format!("kill signal sent to {id}"),
+        truncated: false,
+    }
+}
+
 // ---------- run registry ----------
 
 /// Live runs: cancellation flags and pending approval slots, keyed by run id.
@@ -1528,6 +2005,88 @@ pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Respo
 
 // ---------- the loop ----------
 
+/// Stream one tool result to the client and record it in the conversation.
+/// `false` = the client went away.
+async fn emit_tool_result(
+    state: &SharedState,
+    ev_tx: &mpsc::Sender<AgentEvent>,
+    call: &ToolCallRec,
+    exec: ToolExec,
+    duration_ms: u64,
+    msgs: &mut Vec<AgentMsg>,
+) -> bool {
+    let event_content = cap_text(&exec.content, EVENT_TEXT_CAP);
+    if !send(
+        ev_tx,
+        AgentEvent::ToolResult {
+            name: call.name.clone(),
+            ok: exec.ok,
+            content: event_content,
+            truncated: exec.truncated,
+            duration_ms,
+        },
+    )
+    .await
+    {
+        return false;
+    }
+    if !exec.ok {
+        // A failed tool means the model is about to try another way.
+        state.relay_activity("debugging");
+    }
+    let mut fed = exec.content;
+    if exec.truncated {
+        fed.push_str("\n[output truncated]");
+    }
+    msgs.push(AgentMsg::tool(call.id.clone(), fed));
+    true
+}
+
+/// Run a batch of consecutive read-only tool calls in parallel and stream
+/// their events back in call order. `false` = the client went away.
+async fn flush_reads(
+    reads: &mut Vec<(&ToolCallRec, serde_json::Value)>,
+    state: &SharedState,
+    cwd: &Path,
+    ev_tx: &mpsc::Sender<AgentEvent>,
+    msgs: &mut Vec<AgentMsg>,
+) -> bool {
+    if reads.is_empty() {
+        return true;
+    }
+    // Announce the whole batch up front; results stream back in order.
+    for (call, arg_value) in reads.iter() {
+        if !send(
+            ev_tx,
+            AgentEvent::ToolCall { name: call.name.clone(), arguments: arg_value.clone() },
+        )
+        .await
+        {
+            return false;
+        }
+    }
+    state.relay_activity("using_tool");
+    let jobs = &state.bg_jobs;
+    let batch = std::mem::take(reads);
+    let results = futures_util::future::join_all(batch.iter().map(|(call, arg_value)| {
+        let cwd = cwd.to_path_buf();
+        let name = call.name.clone();
+        let arg_value = arg_value.clone();
+        async move {
+            let started = Instant::now();
+            let exec = execute_builtin(&cwd, &name, &arg_value, jobs).await;
+            (exec, started.elapsed().as_millis() as u64)
+        }
+    }))
+    .await;
+    for ((call, _), (exec, duration_ms)) in batch.into_iter().zip(results) {
+        if !emit_tool_result(state, ev_tx, call, exec, duration_ms, msgs).await {
+            return false;
+        }
+    }
+    true
+}
+
 async fn run_agent(
     state: SharedState,
     id: String,
@@ -1830,6 +2389,10 @@ async fn run_agent(
         }
 
         // ---- execute the calls ----
+        // Consecutive read-only calls run in parallel (independent by
+        // construction); write tools stay sequential — each pauses on the
+        // approval gate and must not interleave with reads.
+        let mut reads: Vec<(&ToolCallRec, serde_json::Value)> = Vec::new();
         for call in &calls {
             if *cancel_rx.borrow_and_update() {
                 finish = "canceled";
@@ -1837,6 +2400,20 @@ async fn run_agent(
             }
             let arg_value = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .unwrap_or_else(|_| serde_json::json!({}));
+
+            if cfg.auto_approve || !is_write_tool(&call.name) {
+                reads.push((call, arg_value));
+                continue;
+            }
+
+            // Flush pending reads first so results keep the model's order.
+            if !flush_reads(&mut reads, &state, &cfg.cwd, &ev_tx, &mut msgs).await {
+                client_gone = true;
+                break 'steps;
+            }
+
+            // Write tool: announce, then pause for the user's explicit yes
+            // unless auto-approve is on.
             if !send(
                 &ev_tx,
                 AgentEvent::ToolCall { name: call.name.clone(), arguments: arg_value.clone() },
@@ -1847,55 +2424,11 @@ async fn run_agent(
                 break 'steps;
             }
             state.relay_activity("using_tool");
-
-            // Approval gate: read-only tools run automatically; write tools
-            // pause for the user's explicit yes unless auto-approve is on.
-            if !cfg.auto_approve && is_write_tool(&call.name) {
-                if !send(
-                    &ev_tx,
-                    AgentEvent::AwaitingApproval {
-                        name: call.name.clone(),
-                        arguments: arg_value.clone(),
-                    },
-                )
-                .await
-                {
-                    client_gone = true;
-                    break 'steps;
-                }
-                let approved = match state.runs.await_approval(&id, &call.name) {
-                    Some(mut rx) => tokio::select! {
-                        d = &mut rx => d.unwrap_or(false),
-                        _ = cancel_rx.changed() => false,
-                    },
-                    None => false,
-                };
-                if !send(&ev_tx, AgentEvent::Approval { approved }).await {
-                    client_gone = true;
-                    break 'steps;
-                }
-                if !approved {
-                    msgs.push(AgentMsg::tool(
-                        call.id.clone(),
-                        "Tool call denied by the user. Ask the user what to do instead."
-                            .to_string(),
-                    ));
-                    continue;
-                }
-            }
-
-            let started = Instant::now();
-            let exec = execute_builtin(&cfg.cwd, &call.name, &arg_value).await;
-            let duration_ms = started.elapsed().as_millis() as u64;
-            let event_content = cap_text(&exec.content, EVENT_TEXT_CAP);
             if !send(
                 &ev_tx,
-                AgentEvent::ToolResult {
+                AgentEvent::AwaitingApproval {
                     name: call.name.clone(),
-                    ok: exec.ok,
-                    content: event_content,
-                    truncated: exec.truncated,
-                    duration_ms,
+                    arguments: arg_value.clone(),
                 },
             )
             .await
@@ -1903,15 +2436,37 @@ async fn run_agent(
                 client_gone = true;
                 break 'steps;
             }
-            if !exec.ok {
-                // A failed tool means the model is about to try another way.
-                state.relay_activity("debugging");
+            let approved = match state.runs.await_approval(&id, &call.name) {
+                Some(mut rx) => tokio::select! {
+                    d = &mut rx => d.unwrap_or(false),
+                    _ = cancel_rx.changed() => false,
+                },
+                None => false,
+            };
+            if !send(&ev_tx, AgentEvent::Approval { approved }).await {
+                client_gone = true;
+                break 'steps;
             }
-            let mut fed = exec.content;
-            if exec.truncated {
-                fed.push_str("\n[output truncated]");
+            if !approved {
+                msgs.push(AgentMsg::tool(
+                    call.id.clone(),
+                    "Tool call denied by the user. Ask the user what to do instead."
+                        .to_string(),
+                ));
+                continue;
             }
-            msgs.push(AgentMsg::tool(call.id.clone(), fed));
+
+            let started = Instant::now();
+            let exec = execute_builtin(&cfg.cwd, &call.name, &arg_value, &state.bg_jobs).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            if !emit_tool_result(&state, &ev_tx, call, exec, duration_ms, &mut msgs).await {
+                client_gone = true;
+                break 'steps;
+            }
+        }
+        if !flush_reads(&mut reads, &state, &cfg.cwd, &ev_tx, &mut msgs).await {
+            client_gone = true;
+            break 'steps;
         }
     }
 
@@ -1959,11 +2514,11 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_rejects_bad_input() {
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({})).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({}), &JobRegistry::default()).await;
         assert!(!exec.ok);
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "ftp://x/y"})).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "ftp://x/y"}), &JobRegistry::default()).await;
         assert!(!exec.ok && exec.content.contains("not a valid http(s) URL"));
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "http://127.0.0.1:1"})).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "http://127.0.0.1:1"}), &JobRegistry::default()).await;
         assert!(!exec.ok && exec.content.contains("request failed"));
     }
 
@@ -1995,7 +2550,7 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}/");
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({ "url": url })).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({ "url": url }), &JobRegistry::default()).await;
         server.await.unwrap();
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains("Hi"), "{}", exec.content);
@@ -2175,9 +2730,9 @@ mod tests {
     #[tokio::test]
     async fn git_tools_fail_gracefully_outside_a_repo() {
         let root = tmp("git-norepo");
-        let exec = execute_builtin(&root, "git_status", &serde_json::json!({})).await;
+        let exec = execute_builtin(&root, "git_status", &serde_json::json!({}), &JobRegistry::default()).await;
         assert!(!exec.ok && exec.content.contains("git failed"));
-        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({})).await;
+        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({}), &JobRegistry::default()).await;
         assert!(!exec.ok);
     }
 
@@ -2200,11 +2755,11 @@ mod tests {
         run(&["commit", "-qm", "init"]).await.unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
 
-        let exec = execute_builtin(&root, "git_status", &serde_json::json!({})).await;
+        let exec = execute_builtin(&root, "git_status", &serde_json::json!({}), &JobRegistry::default()).await;
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains("a.txt"));
 
-        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({})).await;
+        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({}), &JobRegistry::default()).await;
         assert!(exec.ok);
         assert!(exec.content.contains("+two"));
     }
@@ -2308,6 +2863,10 @@ mod tests {
                 "write_file",
                 "edit_file",
                 "run_bash",
+                "bash_start",
+                "bash_output",
+                "bash_status",
+                "bash_kill",
             ]
         );
         let manifest = tool_manifest(&defs);
@@ -2479,8 +3038,12 @@ mod tests {
         assert!(is_write_tool("write_file"));
         assert!(is_write_tool("edit_file"));
         assert!(is_write_tool("run_bash"));
+        assert!(is_write_tool("bash_start"));
+        assert!(is_write_tool("bash_kill"));
         assert!(!is_write_tool("read_file"));
         assert!(!is_write_tool("git_status"));
+        assert!(!is_write_tool("bash_output"));
+        assert!(!is_write_tool("bash_status"));
     }
 
     // ---- run_bash ----
@@ -2489,7 +3052,7 @@ mod tests {
     async fn run_bash_captures_output_and_exit_code() {
         let root = tmp("bash-out");
         let exec =
-            execute_builtin(&root, "run_bash", &serde_json::json!({ "command": "echo hello" }))
+            execute_builtin(&root, "run_bash", &serde_json::json!({ "command": "echo hello" }), &JobRegistry::default())
                 .await;
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains("exit code: 0"));
@@ -2499,6 +3062,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "echo oops >&2; exit 3" }),
+            &JobRegistry::default(),
         )
         .await;
         assert!(!exec.ok);
@@ -2510,7 +3074,7 @@ mod tests {
     #[tokio::test]
     async fn run_bash_requires_a_command_and_a_root_contained_cwd() {
         let root = tmp("bash-args");
-        let exec = execute_builtin(&root, "run_bash", &serde_json::json!({})).await;
+        let exec = execute_builtin(&root, "run_bash", &serde_json::json!({}), &JobRegistry::default()).await;
         assert!(!exec.ok);
         assert!(exec.content.contains("command"));
 
@@ -2520,6 +3084,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "cat marker.txt", "cwd": "sub" }),
+            &JobRegistry::default(),
         )
         .await;
         assert!(exec.ok, "{}", exec.content);
@@ -2530,6 +3095,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "echo x", "cwd": "/" }),
+            &JobRegistry::default(),
         )
         .await;
         assert!(!exec.ok);
@@ -2544,10 +3110,192 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "sleep 30", "timeout": 1 }),
+            &JobRegistry::default(),
         )
         .await;
         assert!(!exec.ok);
         assert!(exec.content.contains("timed out"), "{}", exec.content);
         assert!(started.elapsed() < Duration::from_secs(10), "timeout took too long to bite");
+    }
+    // ---- parallel read batches ----
+
+    #[tokio::test]
+    async fn flush_reads_streams_tool_events_in_call_order() {
+        let root = tmp("flush-reads");
+        std::fs::write(root.join("a.txt"), "alpha").unwrap();
+        std::fs::write(root.join("b.txt"), "beta").unwrap();
+        let state: crate::api::SharedState = std::sync::Arc::new(crate::api::ApiState::new(
+            ciel_core::engine::Engine::spawn().unwrap(),
+            std::env::temp_dir(),
+        ));
+        let call0 = ToolCallRec { id: "call_0".into(), name: "read_file".into(), arguments: "{}".into() };
+        let call1 = ToolCallRec { id: "call_1".into(), name: "list_dir".into(), arguments: "{}".into() };
+        let call2 = ToolCallRec { id: "call_2".into(), name: "search".into(), arguments: "{}".into() };
+        let mut reads = vec![
+            (&call0, serde_json::json!({ "path": "a.txt" })),
+            (&call1, serde_json::json!({})),
+            (&call2, serde_json::json!({ "query": "beta" })),
+        ];
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let mut msgs = Vec::new();
+        assert!(flush_reads(&mut reads, &state, &root, &ev_tx, &mut msgs).await);
+        assert!(reads.is_empty());
+
+        // All three calls are announced first, then results stream back in
+        // the model's original order — never interleaved.
+        let mut announced = 0;
+        let mut results = Vec::new();
+        while results.len() < 3 {
+            let ev = tokio::time::timeout(Duration::from_secs(10), ev_rx.recv())
+                .await
+                .expect("event timed out")
+                .expect("channel closed");
+            match ev {
+                AgentEvent::ToolCall { .. } => announced += 1,
+                AgentEvent::ToolResult { name, ok, .. } => results.push((name, ok)),
+                _ => {}
+            }
+        }
+        assert_eq!(announced, 3);
+        assert_eq!(
+            results,
+            vec![
+                ("read_file".to_string(), true),
+                ("list_dir".to_string(), true),
+                ("search".to_string(), true),
+            ]
+        );
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].tool_call_id.as_deref(), Some("call_0"));
+        assert!(msgs[0].content.contains("alpha"));
+        assert!(msgs[2].content.contains("b.txt"));
+    }
+
+    // ---- background shell jobs ----
+
+    /// Pull the job id out of a bash_start result.
+    fn job_id_from(exec: &ToolExec) -> String {
+        exec.content
+            .split_whitespace()
+            .find(|w| w.starts_with("job_"))
+            .expect("job id in bash_start result")
+            .to_string()
+    }
+
+    /// Poll until the job leaves the running state (panic after ~10 s).
+    async fn wait_until_done(jobs: &JobRegistry, id: &str) -> JobStatus {
+        for _ in 0..200 {
+            let status = jobs.status_of(id).expect("job vanished");
+            if !status.is_running() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("job {id} still running after 10 s");
+    }
+
+    #[tokio::test]
+    async fn bash_start_captures_output_and_exit_code() {
+        let root = tmp("bg-out");
+        let jobs = JobRegistry::default();
+        let exec = execute_builtin(
+            &root,
+            "bash_start",
+            &serde_json::json!({ "command": "echo hi; echo oops >&2; exit 3" }),
+            &jobs,
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        let id = job_id_from(&exec);
+        assert_eq!(wait_until_done(&jobs, &id).await, JobStatus::Exited(3));
+
+        let out =
+            execute_builtin(&root, "bash_output", &serde_json::json!({ "job": id }), &jobs).await;
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("hi"));
+        assert!(out.content.contains("[stderr]"));
+        assert!(out.content.contains("oops"));
+        assert!(out.content.contains("exited(3)"));
+
+        // A finished job stays readable, and the list shows it with its command.
+        let list = execute_builtin(&root, "bash_status", &serde_json::json!({}), &jobs).await;
+        assert!(list.ok);
+        assert!(list.content.contains(&id), "{}", list.content);
+        assert!(list.content.contains("echo hi"));
+
+        // Unknown ids error instead of panicking.
+        let missing =
+            execute_builtin(&root, "bash_output", &serde_json::json!({ "job": "job_nope" }), &jobs)
+                .await;
+        assert!(!missing.ok);
+        assert!(missing.content.contains("no such background job"));
+    }
+
+    #[tokio::test]
+    async fn bash_kill_stops_a_running_job() {
+        let root = tmp("bg-kill");
+        let jobs = JobRegistry::default();
+        let exec = execute_builtin(
+            &root,
+            "bash_start",
+            &serde_json::json!({ "command": "sleep 30" }),
+            &jobs,
+        )
+        .await;
+        let id = job_id_from(&exec);
+        assert_eq!(jobs.status_of(&id), Some(JobStatus::Running));
+
+        let kill = execute_builtin(&root, "bash_kill", &serde_json::json!({ "job": id }), &jobs)
+            .await;
+        assert!(kill.ok, "{}", kill.content);
+        assert_eq!(wait_until_done(&jobs, &id).await, JobStatus::Killed);
+
+        // Killing an already-finished job errors.
+        let again = execute_builtin(&root, "bash_kill", &serde_json::json!({ "job": id }), &jobs)
+            .await;
+        assert!(!again.ok);
+    }
+
+    #[tokio::test]
+    async fn bash_start_wall_clock_timeout_kills_the_job() {
+        let jobs = JobRegistry::default();
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "bash_start",
+            &serde_json::json!({ "command": "sleep 30", "timeout": 1 }),
+            &jobs,
+        )
+        .await;
+        let id = job_id_from(&exec);
+        assert_eq!(wait_until_done(&jobs, &id).await, JobStatus::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn bash_output_caps_capture_and_tail() {
+        let jobs = JobRegistry::default();
+        // 400 KB of output exceeds the 256 KiB per-stream capture cap.
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "bash_start",
+            &serde_json::json!({ "command": "yes | head -c 400000" }),
+            &jobs,
+        )
+        .await;
+        let id = job_id_from(&exec);
+        wait_until_done(&jobs, &id).await;
+
+        let out = execute_builtin(
+            std::path::Path::new("."),
+            "bash_output",
+            &serde_json::json!({ "job": id, "tail": 4096 }),
+            &jobs,
+        )
+        .await;
+        assert!(out.ok, "{}", out.content);
+        assert!(out.truncated, "capture should report truncation");
+        assert!(out.content.contains("[output truncated"), "{}", out.content);
+        // The body after the truncation note is at most `tail` bytes.
+        let body = out.content.split_once("]\n").map(|(_, b)| b).unwrap_or("");
+        assert!(body.len() <= 4096);
     }
 }
