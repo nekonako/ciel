@@ -86,6 +86,10 @@ ciel ls                      # GGUF files in the server's models directory
 ciel load <file>             # load a model — bare name, ls path, or `org/repo file.gguf`
 ciel unload                  # free the loaded model
 
+ciel sessions                # conversations stored on the server (survive restarts)
+ciel sessions --delete <id>  # drop one stored session
+ciel chat --session <id>     # resume a stored conversation
+
 ciel hub <query>             # search Hugging Face for GGUF models (--page N)
 ciel files <repo>            # list a repository's GGUF files
 ciel pull                    # guided funnel: search -> pick repo -> pick file
@@ -257,8 +261,10 @@ and stop-sequence trimming.
   to GBNF grammars applied as a sampler mask; `auto` mode injects a deterministic tool manifest
   into the system prompt and parses the `{"name", "arguments"}` envelope from the reply.
 - **Agent**: a chat turn (`"agent": true`) runs a tool loop — the model can read
-  files, search, write/edit, and run shell commands within an agent root
-  (writes and `run_bash` pause on an approval prompt), with no step limit.
+  files, search, fetch web pages (`fetch_url`), write/edit, and run shell
+  commands within an agent root (writes and `run_bash` pause on an approval
+  prompt), with no step limit. Conversations persist server-side, so a session
+  (`ciel chat --session <id>`) resumes after a restart.
   The loop pushes activity cues (thinking, using_tool, writing, idle, …) to the
   avatar param relay (`[voice] avatar` in ciel.toml), so
   the rendered face watches the agent work from any channel.

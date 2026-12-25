@@ -17,8 +17,8 @@ Priorities assume a single maintainer and a local-first, no-Python, no-Electron 
   TTS with WebSocket control (sherpa-onnx, shared-lib linking).
 
 Known gaps this roadmap addresses: single loaded model, no server-side config
-file, no CI, no packaging, no session history, no multimodal input, voice
-daemon not exercised in CI or by automated tests.
+file, no CI, no packaging, no multimodal input, voice daemon not exercised in
+CI or by automated tests.
 
 ---
 
@@ -77,9 +77,15 @@ daemon not exercised in CI or by automated tests.
 
 ## Phase 3 — CLI polish (weeks 3–5, parallel with 1–2)
 
-- [ ] **Session persistence & resume** — conversations saved as JSONL under
-      `~/.local/share/ciel/sessions/`; `ciel --continue [id]` resumes,
-      `ciel sessions` lists them. Builds on the existing `/save`.
+- [x] **Session persistence & resume** — each conversation is one JSON file
+      under `~/.local/share/ciel/sessions/` (override with
+      `server.sessions_dir` / `--sessions-dir`, `--no-session-store` for
+      memory-only); written atomically on every turn and reloaded at boot,
+      so `ciel chat --session <id>` resumes exactly where it stopped.
+      `ciel sessions` lists them (newest activity first), `ciel sessions
+      --delete <id>` removes one. The `/api/sessions` REST surface gained
+      `updated` ordering and id sanitization keeps crafted ids from
+      escaping the directory.
 - [ ] **Richer terminal rendering** — markdown-aware output (code blocks,
       lists, tables) using the existing warm-neutral palette; streaming stays
       byte-faithful (render on completed blocks, not mid-token).
@@ -159,6 +165,12 @@ the tool loop until the model stops calling tools, errors, or is canceled.
       relay through the voice crate's bridge, so the face watches agent work
       from any channel (CLI, page, voice). Enable with `[voice] avatar` in
       ciel.toml; no relay configured = silent no-op.
+- [x] **E — web access** — `fetch_url` fetches an http(s) URL and returns it
+      as readable text: HTML/XML is reduced to plain text (markup, script and
+      style content, comments and entities handled), JSON/text pass through
+      lossily. Streamed with a 1 MiB download cap, 64 KiB text cap, 5-redirect
+      limit and 30 s timeout; read-only, so it runs without the approval gate.
+      The model uses it to look up docs when local knowledge is not enough.
 
 ## Explicitly out of scope (for now)
 
