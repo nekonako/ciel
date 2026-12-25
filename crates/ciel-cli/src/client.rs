@@ -167,6 +167,36 @@ impl Client {
             .to_string())
     }
 
+    /// POST /v1/agent/run — SSE stream of agent-run events (`type`-tagged
+    /// JSON: run_start, step, text, tool_call, awaiting_approval, approval,
+    /// tool_result, done, error).
+    pub async fn agent_run_stream(&self, body: Value) -> Result<mpsc::Receiver<ServerEvent>> {
+        let resp = self.post("/v1/agent/run", &body).await?;
+        if !resp.status().is_success() {
+            return Err(self.error_response(resp).await);
+        }
+        Ok(sse_receiver(resp).await)
+    }
+
+    /// POST /v1/agent/runs/{id}/approve — answer a pending approval gate.
+    pub async fn agent_approve(&self, id: &str, approve: bool) -> Result<()> {
+        let resp = self
+            .post(
+                &format!("/v1/agent/runs/{id}/approve"),
+                &json!({ "approve": approve }),
+            )
+            .await?;
+        self.json_ok(resp).await?;
+        Ok(())
+    }
+
+    /// DELETE /v1/agent/runs/{id} — cancel an in-flight agent run.
+    pub async fn agent_cancel(&self, id: &str) -> Result<()> {
+        let resp = self.delete(&format!("/v1/agent/runs/{id}")).await?;
+        self.json_ok(resp).await?;
+        Ok(())
+    }
+
     /// POST /api/download {repo, file} — SSE stream of download events.
     pub async fn download(&self, repo: &str, file: &str) -> Result<mpsc::Receiver<DownloadEvent>> {
         let resp = self
@@ -236,6 +266,15 @@ impl Client {
         self.http
             .post(&url)
             .json(body)
+            .send()
+            .await
+            .map_err(|e| self.transport_error(e))
+    }
+
+    async fn delete(&self, path: &str) -> Result<reqwest::Response> {
+        let url = format!("{}{}", self.base, path);
+        self.http
+            .delete(&url)
             .send()
             .await
             .map_err(|e| self.transport_error(e))

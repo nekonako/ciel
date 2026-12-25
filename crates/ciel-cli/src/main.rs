@@ -10,6 +10,7 @@ use std::io::IsTerminal;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod agent;
 mod assistant;
 mod chat;
 mod client;
@@ -29,8 +30,8 @@ use config::Config;
 
 /// Subcommand names, for the bare-prompt shorthand (`ciel "hello"`).
 const SUBCOMMANDS: &[&str] = &[
-    "chat", "models", "test", "ls", "load", "unload", "hub", "files", "pull", "config",
-    "assistant", "pick-model", "start", "stop", "status", "setup", "help",
+    "chat", "agent", "models", "test", "ls", "load", "unload", "hub", "files", "pull",
+    "config", "assistant", "pick-model", "start", "stop", "status", "setup", "help",
 ];
 
 #[derive(Parser)]
@@ -76,6 +77,34 @@ enum Cmd {
         /// "ciel", matching the voice daemon and the avatar page)
         #[arg(long)]
         session: Option<String>,
+    },
+
+    /// Run a coding-agent task: the server plans, calls tools, and reports
+    /// back with Claude-Code-style activity rendering
+    Agent {
+        /// What the agent should accomplish, e.g. `ciel agent "fix the failing test"`
+        task: Vec<String>,
+
+        /// Working directory for the file tools (default: the server's cwd)
+        #[arg(long)]
+        cwd: Option<String>,
+
+        /// Model override — usually a `provider/model-id` remote preference;
+        /// defaults to whatever the server routes (loaded model or provider default)
+        #[arg(short, long)]
+        model: Option<String>,
+
+        /// Step budget for the agent loop
+        #[arg(long)]
+        max_steps: Option<usize>,
+
+        /// Shared session the final answer is recorded into
+        #[arg(long)]
+        session: Option<String>,
+
+        /// Approve every tool call without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Show the model currently loaded in the server
@@ -345,6 +374,30 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 chat::one_shot(&client, &opts, &input, true).await?;
             }
+            Ok(())
+        }
+
+        Cmd::Agent { task, cwd, model, max_steps, session, yes } => {
+            let task = task.join(" ");
+            let task = task.trim().to_string();
+            if task.is_empty() {
+                anyhow::bail!(
+                    "a task is required — try: ciel agent \"summarise what this repository does\""
+                );
+            }
+            let opts = agent::AgentOptions {
+                cwd,
+                // A `provider/model-id` config preference drives the agent
+                // remotely; a plain local name is what the engine serves.
+                model: model.or_else(|| {
+                    cfg.model.clone().filter(|m| m.contains('/'))
+                }),
+                max_steps,
+                session: session.or_else(|| cfg.session.clone()),
+                // Piped stdin cannot answer prompts: approve everything.
+                auto_approve: yes || !std::io::stdin().is_terminal(),
+            };
+            agent::run_task(&client, &opts, &task).await?;
             Ok(())
         }
 
