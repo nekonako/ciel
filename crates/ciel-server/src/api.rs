@@ -1,6 +1,6 @@
 //! HTTP handlers: OpenAI-compatible endpoints.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::openai::*;
+use crate::providers::{Providers, Resolved};
 use crate::sessions::{SessionStore, SessionTurn};
 
 pub type SharedState = Arc<ApiState>;
@@ -33,6 +34,9 @@ pub struct ApiState {
     pub download_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Conversation sessions shared by every client (voice, CLI, avatar page).
     pub sessions: SessionStore,
+    /// Remote OpenAI-compatible providers (ciel.toml `[providers.*]`);
+    /// empty = local engine only.
+    pub providers: Providers,
     /// Runtime model settings applied by `POST /api/load` for models that
     /// were not given at startup (defaults match the server's CLI flags).
     pub n_ctx: u32,
@@ -58,6 +62,7 @@ impl ApiState {
             models_dir: models_dir.into(),
             download_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sessions: SessionStore::default(),
+            providers: Providers::default(),
             n_ctx: 2048,
             n_gpu_layers: 0,
             cpu_moe: false,
@@ -297,7 +302,7 @@ pub async fn list_models(State(state): State<SharedState>) -> Response {
             )
         }
     };
-    let data = if status.loaded {
+    let mut data = if status.loaded {
         vec![ModelCard {
             id: status
                 .model_name
@@ -306,10 +311,22 @@ pub async fn list_models(State(state): State<SharedState>) -> Response {
             object: "model",
             created: now(),
             root: None,
+            provider: None,
         }]
     } else {
         vec![]
     };
+    // Remote providers join the listing so clients can discover them; ids
+    // carry the `provider/` prefix the chat router expects.
+    for (provider, model_id) in state.providers.list().await {
+        data.push(ModelCard {
+            id: format!("{provider}/{model_id}"),
+            object: "model",
+            created: now(),
+            root: None,
+            provider: Some(provider),
+        });
+    }
     Json(ModelsResponse {
         object: "list",
         data,
@@ -322,7 +339,7 @@ pub async fn chat_completions(
     State(state): State<SharedState>,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let req: ChatCompletionRequest = match parse_json(bytes) {
+    let req: ChatCompletionRequest = match parse_json(bytes.clone()) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -455,6 +472,27 @@ pub async fn chat_completions(
         }
     };
 
+    // ---- remote provider routing ------------------------------------
+    // A model string that resolves to a configured provider is served by
+    // that provider instead of the local engine. With no model named, the
+    // `[provider] default` takes over only while the local engine is idle.
+    let remote = match req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => state.providers.resolve(m).await,
+        None if !state.providers.is_empty() => match state.engine.status().await {
+            Ok(s) if !s.loaded => state.providers.resolve_default().await,
+            _ => None,
+        },
+        None => None,
+    };
+    if let Some(res) = remote {
+        return remote_chat(state, bytes, &req, res, session, tool_mode).await;
+    }
+
     let mut grammar_spec = match req.response_format {
         Some(ResponseFormat::JsonObject) => Some(grammar::json_object_grammar()),
         Some(ResponseFormat::JsonSchema { ref json_schema }) => {
@@ -571,6 +609,167 @@ pub async fn chat_completions(
         )
     } else {
         one_shot_chat(state, name, messages, params, tool_ctx, session).await
+    }
+}
+
+/// Forward a chat request to a remote OpenAI-compatible provider and relay
+/// the answer back. The shared session works exactly as for the local
+/// engine: stored history replaces the client's messages, and the finished
+/// turn is recorded back into the store. Tool calls pass through natively
+/// (remote backends speak OpenAI `tool_calls`); like the local path, turns
+/// made with tools enabled are not recorded.
+async fn remote_chat(
+    state: SharedState,
+    bytes: axum::body::Bytes,
+    req: &ChatCompletionRequest,
+    res: Resolved,
+    session: Option<SessionTurn>,
+    tool_mode: ToolMode,
+) -> Response {
+    // Forward the client's JSON with three edits: the remote model id, the
+    // session history (when a session is set), and no `session` key.
+    let mut fwd: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid request body: {e}"),
+                "invalid_request_error",
+            )
+        }
+    };
+    fwd["model"] = serde_json::json!(res.model_id);
+    if let Some(sess) = &session {
+        let mut msgs: Vec<serde_json::Value> = Vec::new();
+        if let Some(sys) = state.sessions.get(&sess.id).and_then(|s| s.system) {
+            msgs.push(serde_json::json!({ "role": "system", "content": sys }));
+        }
+        for m in state.sessions.history(&sess.id, sess.budget) {
+            msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
+        }
+        msgs.push(serde_json::json!({ "role": "user", "content": sess.user }));
+        fwd["messages"] = serde_json::Value::Array(msgs);
+    }
+    if let Some(obj) = fwd.as_object_mut() {
+        obj.remove("session");
+    }
+
+    let url = format!("{}/chat/completions", res.base_url);
+    let resp = state
+        .providers
+        .http
+        .post(&url)
+        .bearer_auth(&res.api_key)
+        .json(&fwd)
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("provider '{}' unreachable: {e}", res.provider),
+                "server_error",
+            )
+        }
+    };
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Turns made with tools are not recorded (mirrors the local path); plain
+    // answers are, so voice/avatar/CLI keep sharing one memory.
+    let record = session.filter(|_| matches!(tool_mode, ToolMode::Off));
+
+    if req.stream.unwrap_or(false) {
+        // Relay the provider's SSE stream verbatim, accumulating content
+        // deltas so the finished turn can be recorded into the session.
+        let recorder = Arc::new(Mutex::new(TurnRecorder {
+            buf: String::new(),
+            full: String::new(),
+            done: false,
+            turn: record,
+        }));
+        let tap = {
+            let recorder = recorder.clone();
+            resp.bytes_stream().map(move |chunk| {
+                if let Ok(b) = &chunk {
+                    if let Ok(mut r) = recorder.lock() {
+                        r.feed(b);
+                    }
+                }
+                chunk
+            })
+        };
+        return (
+            status,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(tap),
+        )
+            .into_response();
+    }
+
+    // Non-streaming: relay the JSON answer and record the turn.
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/json"));
+    let body = resp.bytes().await.unwrap_or_default();
+    if let Some(sess) = &record {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if let Some(text) = v["choices"][0]["message"]["content"].as_str() {
+                sess.record(text);
+            }
+        }
+    }
+    (status, [(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+/// Accumulates the assistant text of a streamed remote answer so the
+/// finished turn can be recorded into the shared session. SSE lines may
+/// split across chunks, hence the line buffer; recording is idempotent and
+/// fires at `finish_reason` or `[DONE]`.
+struct TurnRecorder {
+    buf: String,
+    full: String,
+    done: bool,
+    turn: Option<SessionTurn>,
+}
+
+impl TurnRecorder {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(nl) = self.buf.find('\n') {
+            let line = self.buf[..nl].trim_end().to_string();
+            self.buf.drain(..=nl);
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                self.finish();
+                continue;
+            }
+            if self.done {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                if let Some(text) = v["choices"][0]["delta"]["content"].as_str() {
+                    self.full.push_str(text);
+                }
+                if v["choices"][0]["finish_reason"].is_string() {
+                    self.finish();
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(turn) = &self.turn {
+            turn.record(&self.full);
+        }
     }
 }
 

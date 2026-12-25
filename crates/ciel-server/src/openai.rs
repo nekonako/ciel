@@ -185,6 +185,10 @@ pub struct ModelCard {
     pub created: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// Set for remote-provider models: the configured provider name (the id
+    /// then carries the `provider/` prefix the chat router expects).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

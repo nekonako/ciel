@@ -26,6 +26,12 @@ struct Args {
     #[arg(long)]
     model: Option<PathBuf>,
 
+    /// Start with no local model at all — overrides `model` in ciel.toml.
+    /// The app's remote-model flow uses this so the brain stays empty
+    /// while a provider serves chat.
+    #[arg(long)]
+    no_model: bool,
+
     /// Bind address (0.0.0.0 listens on all interfaces, e.g. for LAN/Tailscale access).
     /// Default: server.host in ciel.toml, else "0.0.0.0".
     #[arg(long)]
@@ -145,7 +151,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One config file for the whole setup; flags win over it, file over defaults.
     let file = ciel_voice::file_config::load(args.config.as_deref());
     let fs = &file.server;
-    let model = args.model.or_else(|| fs.model.clone());
+    let model = if args.no_model {
+        None
+    } else {
+        args.model.or_else(|| fs.model.clone())
+    };
     let host = args
         .host
         .or_else(|| fs.host.clone())
@@ -268,6 +278,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.kv_q8 = kv_cache_q8;
     state.moe_cache_mib = moe_cache_mib;
     state.moe_cache_auto = moe_cache_auto;
+    // Remote OpenAI-compatible providers (ciel.toml `[providers.*]`): chat
+    // requests whose model resolves to one are forwarded there instead of
+    // running on the local engine.
+    state.providers =
+        ciel_server::providers::Providers::new(&file.provider, &file.providers);
+    if !state.providers.is_empty() {
+        println!(
+            "[ciel] remote providers: {}",
+            state.providers.names().join(", ")
+        );
+    }
+    for (provider, var) in state.providers.missing_keys() {
+        eprintln!(
+            "[ciel] warning: provider '{provider}' reads its API key from {var}, \
+             which is not set — remote requests will fail until it is exported"
+        );
+    }
     let state: SharedState = Arc::new(state);
     let kws_threshold = args.kws_threshold.or(fs.kws_threshold);
     let voice_settings = ciel_server::voice::VoiceSettings {

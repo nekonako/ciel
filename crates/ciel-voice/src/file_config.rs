@@ -61,6 +61,34 @@ impl MoeCacheMib {
 pub struct FileConfig {
     pub server: ServerSection,
     pub voice: VoiceSection,
+    pub provider: ProviderSection,
+    /// `[providers.<name>]` — named remote backends, e.g.
+    /// `[providers.studio]`. Chat requests whose `model` resolves to one are
+    /// forwarded there instead of running on the local engine.
+    pub providers: std::collections::HashMap<String, RemoteProvider>,
+}
+
+/// `[provider]` — routing defaults for the remote backends in `[providers]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProviderSection {
+    /// Provider used when a request names no model and the local engine is
+    /// idle (a loaded local model always wins).
+    pub default: Option<String>,
+}
+
+/// One remote OpenAI-compatible backend.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RemoteProvider {
+    /// API root, e.g. `http://127.0.0.1:8888/v1`.
+    pub base_url: String,
+    /// Inline API key — avoid committing secrets; prefer `api_key_env`.
+    pub api_key: Option<String>,
+    /// Environment variable holding the API key.
+    pub api_key_env: Option<String>,
+    /// Model served when the provider is selected without a model id.
+    pub model: Option<String>,
 }
 
 /// `[server]` — read by the `ciel-server` binary.
@@ -202,5 +230,32 @@ mod moe_cache_tests {
         assert_eq!(m.size_mib(), 2048);
         let s: ServerSection = toml::from_str("").unwrap();
         assert!(s.moe_cache_mib.is_none());
+    }
+}
+
+#[cfg(test)]
+mod provider_config_tests {
+    use super::*;
+
+    #[test]
+    fn parses_provider_section() {
+        let text = r#"
+[server]
+port = 8090
+
+[provider]
+default = "studio"
+
+[providers.studio]
+base_url = "http://127.0.0.1:8888/v1"
+api_key_env = "UNSLOTH_API_KEY"
+model = "unsloth/Qwen4-35B-A3B-GGUF"
+"#;
+        let cfg: FileConfig = toml::from_str(text).expect("provider config must parse");
+        assert_eq!(cfg.provider.default.as_deref(), Some("studio"));
+        let p = cfg.providers.get("studio").expect("studio provider");
+        assert_eq!(p.base_url, "http://127.0.0.1:8888/v1");
+        assert_eq!(p.api_key_env.as_deref(), Some("UNSLOTH_API_KEY"));
+        assert_eq!(p.model.as_deref(), Some("unsloth/Qwen4-35B-A3B-GGUF"));
     }
 }
