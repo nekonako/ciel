@@ -19,7 +19,7 @@ pub const RESET: &str = "\x1b[0m";
 // SGR *attributes*, not colors: bold/dim render with the terminal's own
 // palette, so UI built from these adapts to the user's theme instead of
 // fighting it. Use them wherever the palette colors would look out of
-// place (the model picker, fzf entries, etc.).
+// place (the model picker list, etc.).
 pub const BOLD: &str = "\x1b[1m";
 pub const DIM: &str = "\x1b[2m";
 

@@ -2,14 +2,14 @@
 //! old `scripts/pick-model.sh`.
 //!
 //! Scans the repo's `models/` tree for GGUF files and lets the user choose
-//! one: fzf when it is installed, a plain numbered menu otherwise. The
-//! chosen path goes to **stdout** (callers capture it); all UI goes to
-//! **stderr**, so command substitution never swallows the menu.
+//! one from a plain numbered list (no fzf, no full-screen input field —
+//! just a list where the active model is highlighted). The chosen path
+//! goes to **stdout** (callers capture it); all UI goes to **stderr**, so
+//! command substitution never swallows the menu.
 
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use anyhow::{bail, Result};
 
@@ -102,103 +102,58 @@ pub fn pick(dir: &Path, current: Option<&Path>, mode: Mode) -> Result<PathBuf> {
         bail!("no terminal available and no usable default model — cannot prompt");
     }
 
-    if let Some(p) = try_fzf(&candidates, current)? {
-        return Ok(p);
-    }
-    menu(&candidates, current)
+    menu(dir, &candidates, current)
 }
 
-/// True when `current` is one of the candidates.
+/// True when `current` refers to this candidate. Callers pass many shapes:
+/// an absolute path, a `models/`-relative path, a bare file name, or the
+/// model *name* the server's health reports (no `.gguf` suffix). Matching
+/// on file name — then stem — covers all of them.
 fn is_current(c: &Candidate, current: Option<&Path>) -> bool {
-    current.map(|cur| c.path == cur).unwrap_or(false)
-}
-
-/// fzf picker. Returns `Ok(None)` when fzf is not installed (caller falls
-/// back to the numbered menu), `Ok(Some(path))` on selection, `Err` on
-/// cancel.
-fn try_fzf(candidates: &[Candidate], current: Option<&Path>) -> Result<Option<PathBuf>> {
-    if Command::new("fzf")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        return Ok(None); // not installed
+    let Some(cur) = current else { return false };
+    if c.path == cur {
+        return true;
     }
-
-    let mut entries = String::new();
-    for c in candidates {
-        // path<TAB>human size — fzf shows the second column as the label.
-        // Plain text: fzf paints entries with its own theme, which follows
-        // the terminal's palette instead of hardcoded RGB codes.
-        entries.push_str(&format!(
-            "{}\t{}\n",
-            c.path.display(),
-            colors::human_bytes(c.size)
-        ));
-    }
-    let query = current
-        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_default();
-    let header = format!(
-        "  enter=select · esc=cancel · type to filter (current: {})",
-        current
-            .map(|c| c.display().to_string())
-            .unwrap_or_else(|| "none".into())
-    );
-
-    // No --color: fzf's default theme uses the terminal's own palette, so
-    // the picker stays in sync with whatever colorscheme the user runs.
-    let mut child = Command::new("fzf")
-        .args(["--height=45%", "--reverse", "--prompt=Model> "])
-        .arg(format!("--header={header}"))
-        .arg(format!("--query={query}"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("spawning fzf: {e}"))?;
-    {
-        let stdin = child.stdin.as_mut().expect("fzf stdin piped");
-        stdin.write_all(entries.as_bytes())?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| anyhow::anyhow!("fzf: {e}"))?;
-    if !out.status.success() {
-        bail!("cancelled"); // fzf exits 1 on Esc / empty selection
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let path = line
-        .lines()
-        .next()
-        .and_then(|l| l.split('\t').next())
-        .filter(|s| !s.is_empty());
-    match path {
-        Some(p) => Ok(Some(PathBuf::from(p))),
-        None => bail!("cancelled"),
+    // NB: file_stem() is wrong here — model names contain dots (Qwen2.5,
+    // 0.5B), so the "stem" would cut at the wrong dot. with_extension("")
+    // strips exactly the .gguf suffix and nothing else.
+    match (c.path.file_name(), cur.file_name()) {
+        (Some(a), Some(b)) => a == b || Path::new(a).with_extension("") == Path::new(b),
+        _ => false,
     }
 }
 
-/// Plain numbered menu on /dev/tty; selection printed to stdout by caller.
-fn menu(candidates: &[Candidate], current: Option<&Path>) -> Result<PathBuf> {
+/// Numbered list on /dev/tty; selection printed to stdout by caller.
+///
+/// The active model stands out: a gold ▸ marker plus the path in bold gold,
+/// with a dim `(current)` tag. Everything else renders in the terminal's
+/// default colors (sizes dim), so the list never fights the user's theme —
+/// the only color is ciel's own accent, the same gold used across the CLI.
+fn menu(dir: &Path, candidates: &[Candidate], current: Option<&Path>) -> Result<PathBuf> {
     let mut tty = File::open("/dev/tty")?;
-    // Bold/dim are SGR attributes — the terminal draws them with its own
-    // palette, so the menu matches the user's theme like the fzf picker does.
     eprintln!("{}", colors::bold("Available models:"));
     for (i, c) in candidates.iter().enumerate() {
-        let mark = if is_current(c, current) {
-            colors::dim("  (current)")
+        // Show the path relative to the models dir — the full absolute path
+        // is long noise next to the file name that actually matters.
+        let rel = c.path.strip_prefix(dir).unwrap_or(&c.path);
+        let size = colors::dim(&colors::right(&colors::human_bytes(c.size), 9));
+        if is_current(c, current) {
+            eprintln!(
+                "  {}{:>2})  {}  {} {}",
+                colors::primary("▸"),
+                i + 1,
+                size,
+                colors::bold(&colors::primary(&rel.display().to_string())),
+                colors::dim("(current)")
+            );
         } else {
-            String::new()
-        };
-        eprintln!(
-            "  {:>2})  {}  {}{}",
-            i + 1,
-            colors::dim(&colors::human_bytes(c.size)),
-            colors::bold(&c.path.display().to_string()),
-            mark
-        );
+            eprintln!(
+                "   {:>2})  {}  {}",
+                i + 1,
+                size,
+                rel.display().to_string()
+            );
+        }
     }
     eprint!(
         "\n{}",
@@ -223,4 +178,47 @@ fn menu(candidates: &[Candidate], current: Option<&Path>) -> Result<PathBuf> {
         bail!("out of range: {sel}");
     }
     Ok(candidates[n - 1].path.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(p: &str) -> Candidate {
+        Candidate {
+            path: PathBuf::from(p),
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn is_current_matches_every_shape_callers_use() {
+        let c = cand("/repo/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf");
+        // exact absolute path
+        assert!(is_current(
+            &c,
+            Some(Path::new("/repo/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"))
+        ));
+        // models/-relative path (assistant/server.rs style)
+        assert!(is_current(
+            &c,
+            Some(Path::new("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"))
+        ));
+        // bare file name
+        assert!(is_current(
+            &c,
+            Some(Path::new("Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"))
+        ));
+        // server health model name — no .gguf suffix
+        assert!(is_current(
+            &c,
+            Some(Path::new("Qwen2.5-0.5B-Instruct-Q4_K_M"))
+        ));
+        // nested candidate, matched by name minus .gguf
+        let n = cand("/repo/models/LFM3/LFM3-1.7B-Q4_K_M.gguf");
+        assert!(is_current(&n, Some(Path::new("LFM3-1.7B-Q4_K_M"))));
+        // a different model must not match
+        assert!(!is_current(&c, Some(Path::new("SmolLM2-135M-Instruct-IQ4_XS"))));
+        assert!(!is_current(&c, None));
+    }
 }

@@ -20,7 +20,7 @@ lifecycle, and chat all live in it:
 
 ```bash
 ciel start    # builds if needed, starts the server detached, opens the
-              # model picker when no model is pinned (fzf, or a numbered menu)
+              # model picker when no model is pinned (a numbered list)
 ciel chat     # or just type `ciel` — offers to start the server if none runs,
               # `ciel pull` (no args) is the guided download funnel
 ciel stop     # graceful; `ciel status` shows pid, model, ctx, VRAM, log path
@@ -97,7 +97,7 @@ ciel start [--model F]       # server lifecycle: build if needed, start detached
 ciel stop                    # stop the server `ciel start` spawned
 ciel status                  # running/stopped, pid, model, ctx, VRAM, log tail hint
 ciel pick-model              # interactive picker over the models directory
-                             #   (fzf when available, numbered menu otherwise)
+                             #   (numbered list, active model highlighted)
 
 ciel assistant               # the whole stack in one command: server + voice
                              #   bridge + avatar relay + page

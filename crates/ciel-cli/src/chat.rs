@@ -425,7 +425,7 @@ async fn handle_slash(
         }
         "/model" => match rest.first() {
             // No args: show the current model, then open the interactive
-            // picker (fzf when available, numbered menu otherwise) and load
+            // picker (numbered list, active model highlighted) and load
             // whatever is chosen — same picker as `ciel pick-model`.
             None => {
                 match client.health().await {
