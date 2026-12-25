@@ -20,7 +20,7 @@
 //!    (tolerant: fences and stray text are stripped, see
 //!    [`crate::api::parse_tool_call`]).
 //! 3. An envelope becomes a [`ToolCallRec`]. Read-only tools execute at
-//!    once; write tools (`write_file`, `edit_file`) pause on
+//!    once; write tools (`write_file`, `edit_file`, `run_bash`) pause on
 //!    `awaiting_approval` until the client answers
 //!    `POST /v1/agent/runs/{id}/approve`.
 //! 4. The tool executes inside the agent root (paths that escape it are
@@ -42,8 +42,8 @@
 //! wander — that is a model problem, not a loop problem.
 //!
 //! Read-only tools (`read_file`, `list_dir`, `search`, `git_status`,
-//! `git_diff`) run automatically; write tools (`write_file`, `edit_file`)
-//! always pause for the user's approval.
+//! `git_diff`) run automatically; write tools (`write_file`, `edit_file`,
+//! `run_bash`) always pause for the user's approval.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,12 @@ const SEARCH_BYTE_CAP: usize = 32 * 1024;
 const GIT_BYTE_CAP: usize = 32 * 1024;
 /// Write tools refuse content larger than this.
 const WRITE_BYTE_CAP: usize = 1024 * 1024;
+/// `run_bash` output cap and wall-clock timeout bounds (seconds): the
+/// default is generous enough for a build, the clamp keeps a hung command
+/// from pinning the loop forever.
+const BASH_BYTE_CAP: usize = 32 * 1024;
+const RUN_BASH_TIMEOUT_DEFAULT: u64 = 120;
+const RUN_BASH_TIMEOUT_MAX: u64 = 600;
 const LIST_CAP: usize = 500;
 /// Tool output is echoed to the SSE stream capped; the model gets the full
 /// (tool-capped) output either way.
@@ -92,10 +98,11 @@ const SEARCH_FILE_CAP: usize = 2 * 1024 * 1024;
 /// that discusses with the user and codes in the repository with its tools.
 const SYSTEM_PROMPT: &str = "\
 You are Ciel, the user's assistant, working in the user's repository.
-You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, write_file, edit_file.
+You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, write_file, edit_file, run_bash.
 Use them whenever a question or task involves files or code; answer directly otherwise and never invent file contents.
 When the user asks you to code, write the code with the tools: edit_file for surgical changes to existing files, write_file for new or rewritten files. Read a file before you edit it.
-Call one tool at a time and keep arguments precise. Reads run automatically; writes pause for the user's approval, so only propose a write when it moves the task forward.
+Use run_bash for builds, tests, and anything the file tools cannot do — keep commands non-interactive, they run under a wall-clock timeout.
+Call one tool at a time and keep arguments precise. Reads run automatically; writes and run_bash pause for the user's approval, so only propose those when they move the task forward.
 Narrate briefly: before starting and between tool batches, say in one short sentence what you are doing and why — the user watches your activity live and should never be left guessing.
 There is no step limit: take as many steps as the task needs, but prefer targeted reads over broad exploration and skip obviously irrelevant files.
 When you have the answer, reply in plain prose — no JSON envelope.";
@@ -356,6 +363,24 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                 "required": ["path", "old_text", "new_text"],
             }),
         },
+        BuiltinTool {
+            name: "run_bash",
+            write: true,
+            description: "Run a shell command (bash, falling back to sh) and return its \
+                stdout/stderr and exit code. `cwd` is a directory inside the agent root \
+                (default: the agent root); `timeout` is a wall-clock limit in seconds \
+                (default 120, max 600) — the command is killed when it expires. Pauses \
+                for the user's approval before running.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "the shell command line to run" },
+                    "cwd": { "type": "string", "description": "working directory, relative to the agent root" },
+                    "timeout": { "type": "integer", "description": "wall-clock timeout in seconds (default: 120, max: 600)" },
+                },
+                "required": ["command"],
+            }),
+        },
     ]
 }
 
@@ -418,6 +443,7 @@ pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::
         "search" => blocking_tool(root, args, search).await,
         "write_file" => blocking_tool(root, args, write_file).await,
         "edit_file" => blocking_tool(root, args, edit_file).await,
+        "run_bash" => run_bash(root, args).await,
         "git_status" => git(root, &["status", "--porcelain=v1", "--branch"]).await,
         "git_diff" => git_diff(root, args).await,
         other => err(&format!("unknown tool: {other}")),
@@ -426,7 +452,7 @@ pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::
 
 /// Write tools pause on the approval gate; everything else is read-only.
 pub fn is_write_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file")
+    matches!(name, "write_file" | "edit_file" | "run_bash")
 }
 
 /// Run a sync builtin on the blocking pool, mapping JoinError to a tool error.
@@ -810,6 +836,94 @@ fn edit_file(root: &Path, args: &serde_json::Value) -> ToolExec {
         },
         Err(e) => err(&format!("write failed: {e}")),
     }
+}
+
+/// One `run_shell` attempt: finished, timed out, or could not spawn.
+enum ShellRun {
+    Done(std::process::Output),
+    Timeout,
+    Io(std::io::Error),
+}
+
+async fn run_shell(shell: &str, cmd: &str, cwd: &Path, timeout_secs: u64) -> ShellRun {
+    let fut = tokio::process::Command::new(shell)
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        // Dropping the future (timeout expiry) kills the child too, not just
+        // the shell wrapper around it.
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+        Ok(Ok(out)) => ShellRun::Done(out),
+        Ok(Err(e)) => ShellRun::Io(e),
+        Err(_) => ShellRun::Timeout,
+    }
+}
+
+/// Run a shell command inside the agent root. Like the other write tools it
+/// pauses on the approval gate, so the user sees the exact command line
+/// before anything executes; `cwd` stays root-contained and the wall clock
+/// kills the whole process tree when it expires.
+async fn run_bash(root: &Path, args: &serde_json::Value) -> ToolExec {
+    let cmd = match args.get("command").and_then(serde_json::Value::as_str) {
+        Some(c) if !c.trim().is_empty() => c.trim(),
+        _ => return err("missing required argument: command"),
+    };
+    let cwd = match args.get("cwd").and_then(serde_json::Value::as_str).map(str::trim) {
+        Some(c) if !c.is_empty() => match resolve_within(root, c) {
+            Ok(p) => p,
+            Err(e) => return err(&e),
+        },
+        _ => root.to_path_buf(),
+    };
+    let timeout = args
+        .get("timeout")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(RUN_BASH_TIMEOUT_DEFAULT)
+        .clamp(1, RUN_BASH_TIMEOUT_MAX);
+
+    // Prefer bash; fall back to sh on hosts where bash is not installed.
+    let mut run = run_shell("bash", cmd, &cwd, timeout).await;
+    if matches!(run, ShellRun::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound) {
+        run = run_shell("sh", cmd, &cwd, timeout).await;
+    }
+
+    let out = match run {
+        ShellRun::Done(out) => out,
+        ShellRun::Timeout => {
+            return err(&format!("command timed out after {timeout}s and was killed"))
+        }
+        ShellRun::Io(e) => return err(&format!("cannot run command: {e}")),
+    };
+
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(stderr.trim_end_matches('\n'));
+    }
+    let truncated = text.len() > BASH_BYTE_CAP;
+    let mut end = BASH_BYTE_CAP.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    if text.trim().is_empty() {
+        text = "(no output)".to_string();
+    }
+    let ok = out.status.success();
+    let code = out.status.code().unwrap_or(-1);
+    let header = if ok {
+        "exit code: 0\n".to_string()
+    } else {
+        format!("command failed (exit code {code}):\n")
+    };
+    ToolExec { ok, content: format!("{header}{text}"), truncated }
 }
 
 // ---------- run registry ----------
@@ -1863,6 +1977,7 @@ mod tests {
                 "git_diff",
                 "write_file",
                 "edit_file",
+                "run_bash",
             ]
         );
         let manifest = tool_manifest(&defs);
@@ -2033,7 +2148,76 @@ mod tests {
     fn is_write_tool_flags_only_the_write_tools() {
         assert!(is_write_tool("write_file"));
         assert!(is_write_tool("edit_file"));
+        assert!(is_write_tool("run_bash"));
         assert!(!is_write_tool("read_file"));
         assert!(!is_write_tool("git_status"));
+    }
+
+    // ---- run_bash ----
+
+    #[tokio::test]
+    async fn run_bash_captures_output_and_exit_code() {
+        let root = tmp("bash-out");
+        let exec =
+            execute_builtin(&root, "run_bash", &serde_json::json!({ "command": "echo hello" }))
+                .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("exit code: 0"));
+        assert!(exec.content.contains("hello"), "{}", exec.content);
+
+        let exec = execute_builtin(
+            &root,
+            "run_bash",
+            &serde_json::json!({ "command": "echo oops >&2; exit 3" }),
+        )
+        .await;
+        assert!(!exec.ok);
+        assert!(exec.content.contains("exit code 3"), "{}", exec.content);
+        assert!(exec.content.contains("[stderr]"));
+        assert!(exec.content.contains("oops"));
+    }
+
+    #[tokio::test]
+    async fn run_bash_requires_a_command_and_a_root_contained_cwd() {
+        let root = tmp("bash-args");
+        let exec = execute_builtin(&root, "run_bash", &serde_json::json!({})).await;
+        assert!(!exec.ok);
+        assert!(exec.content.contains("command"));
+
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/marker.txt"), "m").unwrap();
+        let exec = execute_builtin(
+            &root,
+            "run_bash",
+            &serde_json::json!({ "command": "cat marker.txt", "cwd": "sub" }),
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains('m'));
+
+        // A cwd outside the root is rejected like any other escape.
+        let exec = execute_builtin(
+            &root,
+            "run_bash",
+            &serde_json::json!({ "command": "echo x", "cwd": "/" }),
+        )
+        .await;
+        assert!(!exec.ok);
+        assert!(exec.content.contains("escapes"), "{}", exec.content);
+    }
+
+    #[tokio::test]
+    async fn run_bash_timeout_kills_the_command() {
+        let root = tmp("bash-timeout");
+        let started = Instant::now();
+        let exec = execute_builtin(
+            &root,
+            "run_bash",
+            &serde_json::json!({ "command": "sleep 30", "timeout": 1 }),
+        )
+        .await;
+        assert!(!exec.ok);
+        assert!(exec.content.contains("timed out"), "{}", exec.content);
+        assert!(started.elapsed() < Duration::from_secs(10), "timeout took too long to bite");
     }
 }
