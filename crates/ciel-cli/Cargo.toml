@@ -21,3 +21,5 @@ rustyline = "16"
 toml = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "io-std", "io-util", "time"] }
 tokio-tungstenite = "0.26"
+terminal_size = "0.4.4"
+unicode-width = "0.2.3"

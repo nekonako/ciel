@@ -18,6 +18,7 @@ mod config;
 mod hub;
 mod picker;
 mod relay;
+mod render;
 mod server;
 mod setup;
 

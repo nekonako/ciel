@@ -4,7 +4,7 @@
 //! and understands a few slash commands. Piped stdin and `ciel chat "prompt"`
 //! both take the one-shot path with no decoration.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::{
     client::{Client, ServerEvent},
     colors::{self, paint},
-    relay,
+    relay, render,
 };
 
 /// Per-invocation chat settings, resolved from flags + config + defaults.
@@ -115,7 +115,13 @@ async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -
 
     if !opts.stream {
         let reply = client.chat_oneshot(body).await?;
-        println!("{reply}");
+        if std::io::stdout().is_terminal() && colors::wants_color() {
+            // Same Markdown treatment as the REPL, just without the spinner.
+            let mut stream = render::Stream::new();
+            stream.finish(&reply)?;
+        } else {
+            println!("{reply}");
+        }
         std::io::stdout().flush()?;
         return Ok(reply);
     }
@@ -126,12 +132,28 @@ async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -
     let started = Instant::now();
     let mut cancelled = false;
 
+    // Production rendering when attached to a terminal: a spinner while the
+    // first token is in flight, then live Markdown redraw. Piped output keeps
+    // the plain streaming path so scripts never see escape codes.
+    let pretty = std::io::stdout().is_terminal();
+    let mut renderer = pretty.then(render::Stream::new);
+    let mut spinner = pretty.then(render::Spinner::new);
+    let mut first_token = false;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         let event = tokio::select! {
             maybe = rx.recv() => match maybe {
                 Some(ev) => ev,
                 None => break,
             },
+            _ = tick.tick(), if !first_token => {
+                if let Some(sp) = &mut spinner {
+                    sp.tick();
+                }
+                continue;
+            }
             _ = tokio::signal::ctrl_c() => {
                 cancelled = true;
                 break;
@@ -143,9 +165,19 @@ async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -
                     .pointer("/choices/0/delta/content")
                     .and_then(Value::as_str)
                 {
-                    print!("{text}");
-                    std::io::stdout().flush()?;
+                    if !first_token {
+                        first_token = true;
+                        if let Some(sp) = &mut spinner {
+                            sp.stop();
+                        }
+                    }
                     reply.push_str(text);
+                    if let Some(r) = &mut renderer {
+                        r.update(&reply)?;
+                    } else {
+                        print!("{text}");
+                        std::io::stdout().flush()?;
+                    }
                 }
                 if let Some(tokens) = v
                     .pointer("/usage/completion_tokens")
@@ -162,7 +194,11 @@ async fn stream_reply(client: &Client, opts: &ChatOptions, messages: &[Value]) -
     if cancelled {
         println!("\n{}", paint(colors::DANGER, "(cancelled)"));
     } else {
-        println!();
+        if let Some(r) = &mut renderer {
+            r.finish(&reply)?;
+        } else {
+            println!();
+        }
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let stats = match usage {
             Some(tokens) => format!(
@@ -329,16 +365,31 @@ async fn handle_slash(
     match cmd {
         "/help" => {
             println!("  {}", colors::strong("commands"));
-            println!("    /help          show this help");
-            println!("    /clear         reset the conversation");
-            println!("    /model [file]  show or load a model");
-            println!("    /save [path]   save the transcript as Markdown");
-            println!("    /stats         conversation statistics");
-            println!("    /quit          leave (also Ctrl-D)");
+            for (cmd, desc) in [
+                ("/help", "show this help"),
+                ("/clear", "reset the conversation and clear the screen"),
+                ("/model [file]", "show or load a model"),
+                ("/save [path]", "save the transcript as Markdown"),
+                ("/stats", "conversation statistics"),
+                ("/quit", "leave (also Ctrl-D)"),
+            ] {
+                let pad = " ".repeat(19usize.saturating_sub(cmd.chars().count()));
+                println!("    {}{}{}", colors::primary(cmd), pad, colors::muted(desc));
+            }
+            println!();
+            println!(
+                "  {}",
+                colors::faint("messages are remembered by the shared \"ciel\" session — voice and the avatar page see the same conversation")
+            );
             Ok(SlashAction::Continue)
         }
         "/clear" => {
             messages.clear();
+            // Wipe the screen too, like every production chat client does.
+            if std::io::stdout().is_terminal() {
+                print!("\x1b[2J\x1b[3J\x1b[H");
+                let _ = std::io::stdout().flush();
+            }
             println!("  {}", colors::success("conversation cleared"));
             Ok(SlashAction::Continue)
         }
