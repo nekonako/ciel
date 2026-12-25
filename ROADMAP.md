@@ -88,6 +88,15 @@ daemon not exercised in CI or by automated tests.
       killing the REPL; `/stats` shows KV-cache hit rate.
 - [ ] **Download resume** — `/api/download` continues partial files instead of
       restarting (Range requests; HF supports them).
+- [ ] **Drop the Node runtime dependency (avatar)** — the avatar relay is a
+      67-line WebSocket hub run via `npm run server`, and the page runs on the
+      vite dev server; both force a Node install at runtime, against the
+      zero-external-deps policy (Rust crates + nvidia-smi/driver-tier things
+      only). Port both to Rust: relay as an axum `ws` route inside
+      ciel-server (axum already carries the `ws` feature), page served as
+      static assets from the same server — `vite build` stays a dev-time
+      step. Target: `ciel assistant` needs nothing installed beyond the Rust
+      toolchain to build and the NVIDIA driver for GPU.
 
 ## Phase 4 — Voice to usable (weeks 5–7)
 
