@@ -42,8 +42,10 @@
 //! wander — that is a model problem, not a loop problem.
 //!
 //! Read-only tools (`read_file`, `list_dir`, `search`, `git_status`,
-//! `git_diff`, `fetch_url`) run automatically; write tools (`write_file`,
-//! `edit_file`, `run_bash`) always pause for the user's approval.
+//! `git_diff`, `git_log`, `git_branch`, `fetch_url`, `web_search`, `recall`)
+//! run automatically; write tools (`write_file`, `edit_file`, `run_bash`,
+//! `git_commit`, `git_checkout`, `remember`, `forget`) always pause for the
+//! user's approval.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +72,7 @@ use crate::openai::{
     ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessageResp,
     ChunkChoice, ChunkDelta, ToolDef, ToolFunctionDef, Usage,
 };
+use crate::memory::MemoryStore;
 use crate::providers::Resolved;
 use crate::sessions::SessionTurn;
 
@@ -102,6 +105,16 @@ const FETCH_TEXT_CAP: usize = 64 * 1024;
 const FETCH_REDIRECTS: usize = 5;
 const FETCH_USER_AGENT: &str = "ciel-agent/1.0 (+local assistant tool)";
 
+/// `web_search` limits: DuckDuckGo's JavaScript-free HTML endpoint (a plain
+/// form POST, no API key) with the lightweight endpoint as fallback.
+const WEB_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+const WEB_SEARCH_BODY_CAP: usize = 512 * 1024;
+const WEB_SEARCH_DEFAULT_RESULTS: usize = 5;
+const WEB_SEARCH_MAX_RESULTS: usize = 10;
+const WEB_SEARCH_TEXT_CAP: usize = 24 * 1024;
+const DDG_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+const DDG_LITE_ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
+
 /// Background-job ceilings: per-stream capture, default/returned tail, and
 /// wall-clock bounds in seconds (a background job is unattended, so it gets
 /// a longer leash than run_bash's 600 s max).
@@ -116,8 +129,10 @@ const BG_JOB_KEEP_FINISHED: usize = 32;
 /// that discusses with the user and codes in the repository with its tools.
 const SYSTEM_PROMPT: &str = "\
 You are Ciel, the user's assistant, working in the user's repository.
-You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, fetch_url, write_file, edit_file, run_bash — and background shell jobs via bash_start, bash_output, bash_status and bash_kill.
-Use fetch_url to look up documentation, library references, or any web page when local knowledge is not enough; it returns readable text (HTML is reduced to plain text).
+You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, git_log, git_branch, fetch_url, web_search, recall, write_file, edit_file, run_bash — to commit and switch branches with git_commit and git_checkout, and to run background shell jobs via bash_start, bash_output, bash_status and bash_kill.
+Use web_search to discover pages on the web (titles, URLs, snippets), then fetch_url the best hit to read it in full — web_search finds, fetch_url reads. Neither needs an API key; prefer them over guessing when local knowledge is not enough.
+git_log and git_branch are read-only history/branch inspection; git_commit and git_checkout change the repository and pause for the user's approval like the other write tools.
+Your persistent memory (the 'Persistent memory' section when present) carries facts across sessions. When the user states a durable preference, correction or project decision worth keeping, offer to store it with remember; forget removes an entry by id. Store at most one short fact per remember call and never store secrets.
 Use them whenever a question or task involves files or code; answer directly otherwise and never invent file contents.
 When the user asks you to code, write the code with the tools: edit_file for surgical changes to existing files, write_file for new or rewritten files. Read a file before you edit it.
 Use run_bash for builds, tests, and anything the file tools cannot do — keep commands non-interactive, they run under a wall-clock timeout.
@@ -352,6 +367,56 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
             }),
         },
         BuiltinTool {
+            name: "git_log",
+            write: false,
+            description: "Show recent git commits, most recent first, one line each: \
+                short hash, date, subject.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "n": { "type": "integer", "description": "how many commits (default 10, max 100)" },
+                    "path": { "type": "string", "description": "limit history to one file or directory" },
+                },
+            }),
+        },
+        BuiltinTool {
+            name: "git_branch",
+            write: false,
+            description: "List local and remote branches with tracking info and last commit.",
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+        BuiltinTool {
+            name: "git_commit",
+            write: true,
+            description: "Commit changes with a message. With `files`, stage those paths \
+                first; without, commit whatever is already staged. Pauses for the user's \
+                approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "commit message" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "paths to stage before committing (optional)" },
+                },
+                "required": ["message"],
+            }),
+        },
+        BuiltinTool {
+            name: "git_checkout",
+            write: true,
+            description: "Switch branches: `create` makes a new branch and checks it out, \
+                `delete` removes a branch, otherwise `name` must be an existing ref. \
+                Pauses for the user's approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "create": { "type": "boolean" },
+                    "delete": { "type": "boolean" },
+                },
+                "required": ["name"],
+            }),
+        },
+        BuiltinTool {
             name: "fetch_url",
             write: false,
             description: "Fetch an http(s) URL and return its content as readable text \
@@ -364,6 +429,21 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                     "url": { "type": "string", "description": "absolute http(s) URL to fetch" },
                 },
                 "required": ["url"],
+            }),
+        },
+        BuiltinTool {
+            name: "web_search",
+            write: false,
+            description: "Search the web (DuckDuckGo, no API key) and return the top hits \
+                as title + URL + snippet. Use it to find pages, then fetch_url the best \
+                hit to read it in full.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "search query" },
+                    "max_results": { "type": "integer", "description": "number of hits (default 5, max 10)" },
+                },
+                "required": ["query"],
             }),
         },
         BuiltinTool {
@@ -476,6 +556,42 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                 "required": ["job"],
             }),
         },
+        BuiltinTool {
+            name: "recall",
+            write: false,
+            description: "List the persistent cross-session memory: every stored fact and \
+                preference with its id. The freshest entries are already injected into \
+                your system prompt; recall shows the complete list.",
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+        BuiltinTool {
+            name: "remember",
+            write: true,
+            description: "Store a durable fact, preference or project decision in the \
+                persistent memory that is injected into every future session. One short, \
+                self-contained sentence per entry; never store secrets. Pauses for the \
+                user's approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "the fact to remember" },
+                },
+                "required": ["content"],
+            }),
+        },
+        BuiltinTool {
+            name: "forget",
+            write: true,
+            description: "Delete one persistent memory entry by its id (as shown by \
+                recall or remember). Pauses for the user's approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "memory entry id, e.g. m3" },
+                },
+                "required": ["id"],
+            }),
+        },
     ]
 }
 
@@ -528,12 +644,14 @@ fn resolve_within(root: &Path, arg: &str) -> Result<PathBuf, String> {
 
 /// Dispatch one tool call. The caller checks `name` against the registry;
 /// anything unknown gets an error result rather than a panic. `jobs` is the
-/// server-wide background-job registry the bash_* tools share.
+/// server-wide background-job registry the bash_* tools share; `mem` is the
+/// cross-session memory store the recall/remember/forget tools edit.
 pub(crate) async fn execute_builtin(
     root: &Path,
     name: &str,
     args: &serde_json::Value,
     jobs: &JobRegistry,
+    mem: &MemoryStore,
 ) -> ToolExec {
     // The file tools are synchronous walkers; run them on the blocking pool
     // so a slow tree never stalls a tokio worker — and `duration_ms` reflects
@@ -551,14 +669,23 @@ pub(crate) async fn execute_builtin(
         "bash_kill" => bash_kill(jobs, args),
         "git_status" => git(root, &["status", "--porcelain=v1", "--branch"]).await,
         "git_diff" => git_diff(root, args).await,
+        "git_log" => git_log(root, args).await,
+        "git_branch" => git(root, &["branch", "-a", "-vv"]).await,
+        "git_commit" => git_commit(root, args).await,
+        "git_checkout" => git_checkout(root, args).await,
         "fetch_url" => fetch_url(args).await,
+        "web_search" => web_search(args).await,
+        "recall" => memory_recall(mem),
+        "remember" => memory_remember(mem, args),
+        "forget" => memory_forget(mem, args),
         other => err(&format!("unknown tool: {other}")),
     }
 }
 
 /// Write tools pause on the approval gate; everything else is read-only.
+/// Single source of truth: the `write` flag on the tool registry itself.
 pub fn is_write_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file" | "run_bash" | "bash_start" | "bash_kill")
+    builtin_tools().iter().any(|t| t.name == name && t.write)
 }
 
 /// Run a sync builtin on the blocking pool, mapping JoinError to a tool error.
@@ -865,6 +992,98 @@ async fn fetch_url(args: &serde_json::Value) -> ToolExec {
     }
 }
 
+/// `git log`, newest first, one line per commit.
+async fn git_log(root: &Path, args: &serde_json::Value) -> ToolExec {
+    let n = args
+        .get("n")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 100);
+    let mut argv: Vec<String> = vec![
+        "log".to_string(),
+        "--pretty=format:%h %ad %s".to_string(),
+        "--date=short".to_string(),
+        "-n".to_string(),
+        n.to_string(),
+    ];
+    if let Some(p) =
+        args.get("path").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        match resolve_within(root, p) {
+            Ok(abs) => argv.push(abs.to_string_lossy().into_owned()),
+            Err(e) => return err(&e),
+        }
+    }
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    git(root, &argv).await
+}
+
+/// git prints nothing on stdout for successful checkouts/commits of some
+/// kinds; [`git`] turns empty output into "(clean)" which only makes sense
+/// for reads. Rewrite it for write commands.
+fn git_done(exec: ToolExec) -> ToolExec {
+    if exec.ok && exec.content.trim() == "(clean)" {
+        return ToolExec { ok: true, content: "(done)".to_string(), truncated: false };
+    }
+    exec
+}
+
+/// Stage optional paths, then commit. Staged paths may not exist yet (new
+/// files), so they go through [`resolve_write_within`], not `resolve_within`.
+async fn git_commit(root: &Path, args: &serde_json::Value) -> ToolExec {
+    let message =
+        args.get("message").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    if message.is_empty() {
+        return err("git_commit requires a non-empty \"message\" argument");
+    }
+    let files = match args.get("files") {
+        None | Some(serde_json::Value::Null) => return git_done(git(root, &["commit", "-m", message]).await),
+        Some(serde_json::Value::Array(f)) if f.is_empty() => {
+            return git_done(git(root, &["commit", "-m", message]).await)
+        }
+        Some(serde_json::Value::Array(f)) => f,
+        Some(_) => return err("git_commit: \"files\" must be an array of paths"),
+    };
+    let mut argv: Vec<String> = vec!["add".to_string(), "--".to_string()];
+    for f in files {
+        let Some(p) = f.as_str() else {
+            return err("git_commit: \"files\" entries must be strings");
+        };
+        match resolve_write_within(root, p) {
+            Ok(abs) => argv.push(abs.to_string_lossy().into_owned()),
+            Err(e) => return err(&e),
+        }
+    }
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let exec = git(root, &refs).await;
+    if !exec.ok {
+        return exec;
+    }
+    git_done(git(root, &["commit", "-m", message]).await)
+}
+
+async fn git_checkout(root: &Path, args: &serde_json::Value) -> ToolExec {
+    let name = args.get("name").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    if name.is_empty() {
+        return err("git_checkout requires a non-empty \"name\" argument");
+    }
+    if name.starts_with('-') {
+        return err("git_checkout: branch name must not start with '-'");
+    }
+    let create = args.get("create").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let delete = args.get("delete").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    if create && delete {
+        return err("git_checkout: \"create\" and \"delete\" are mutually exclusive");
+    }
+    if delete {
+        git_done(git(root, &["branch", "-d", name]).await)
+    } else if create {
+        git_done(git(root, &["checkout", "-b", name]).await)
+    } else {
+        git_done(git(root, &["checkout", name]).await)
+    }
+}
+
 /// Reduce an HTML document to readable text: comments, `<!doctype>` and
 /// `<?…?>` instructions are dropped, script/style/noscript/textarea content
 /// is skipped entirely, block-level boundaries become newlines, remaining
@@ -980,6 +1199,285 @@ fn html_to_text(html: &str) -> String {
 
 fn is_tag_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')
+}
+
+// ---- web_search (DuckDuckGo, no API key) ----
+
+/// One search hit: title, resolved target URL and snippet text.
+#[derive(Debug, Clone, PartialEq)]
+struct SearchHit {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+/// Find `needle` at or after `pos`; absolute index or None.
+fn find_at(haystack: &str, pos: usize, needle: &str) -> Option<usize> {
+    haystack.get(pos..)?.find(needle).map(|i| pos + i)
+}
+
+/// Read the value of attribute `name` inside the tag that starts at
+/// `tag_from` (the scan stops at the tag's closing `>`).
+fn attr(html: &str, tag_from: usize, name: &str) -> Option<String> {
+    let tag_end = html[tag_from..].find('>')? + tag_from;
+    let window = html.get(tag_from..tag_end)?;
+    let needle = format!("{name}=\"");
+    let at = window.find(&needle)? + tag_from + needle.len();
+    let end = html[at..].find('"')? + at;
+    html.get(at..end).map(str::to_string)
+}
+
+/// Text of the anchor whose tag contains `from`: between the tag's `>` and
+/// the next `</a>`. Returns the raw text and the index after `</a>`.
+fn anchor_text(html: &str, from: usize) -> Option<(String, usize)> {
+    let gt = html[from..].find('>')? + from + 1;
+    let end = html[gt..].find("</a>")? + gt;
+    Some((html.get(gt..end)?.to_string(), end))
+}
+
+/// DuckDuckGo wraps result URLs in a redirect (`//duckduckgo.com/l/?uddg=
+/// <percent-encoded>`); unwrap it and keep only absolute http(s) targets.
+fn ddg_target(href: &str) -> Option<String> {
+    if let Some(at) = href.find("uddg=") {
+        let enc = href[at + 5..].split('&').next().unwrap_or("");
+        let url = percent_decode(enc);
+        return if url.starts_with("http://") || url.starts_with("https://") {
+            Some(url)
+        } else {
+            None
+        };
+    }
+    if href.starts_with("http://") || href.starts_with("https://") {
+        Some(href.to_string())
+    } else {
+        None
+    }
+}
+
+/// Percent-decode a query-component value (`%2F` → `/`, `+` → space).
+fn percent_decode(s: &str) -> String {
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h << 4 | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decode the handful of entities DDG emits inside titles/snippets. `&amp;`
+/// goes last so `&amp;lt;` does not double-decode.
+fn decode_entities(s: &str) -> String {
+    let mut out = s.replace("&lt;", "<");
+    out = out.replace("&gt;", ">");
+    out = out.replace("&quot;", "\"");
+    out = out.replace("&#x27;", "'").replace("&#39;", "'");
+    out.replace("&amp", "&")
+}
+
+/// Title/snippet text: drop inline markup (`<b>` et al), decode entities,
+/// collapse whitespace.
+fn clean_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    collapse_ws(&decode_entities(&out))
+}
+
+/// Parse `html.duckduckgo.com/html/` markup: result titles are anchors with
+/// `class="result__a"` whose href is a `uddg=` redirect; the snippet is the
+/// next `class="result__snippet"` anchor's text.
+fn parse_ddg_html(html: &str) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut pos = 0;
+    while let Some(cls) = find_at(html, pos, "class=\"result__a\"") {
+        pos = cls + 1;
+        let Some(href) = attr(html, cls, "href") else { continue };
+        let Some(url) = ddg_target(&href) else { continue };
+        let Some((title, after_title)) = anchor_text(html, cls) else { continue };
+        let snippet = find_at(html, after_title, "class=\"result__snippet\"")
+            .and_then(|s| anchor_text(html, s))
+            .map(|(text, _)| clean_inline(&text))
+            .unwrap_or_default();
+        hits.push(SearchHit { title: clean_inline(&title), url, snippet });
+    }
+    hits
+}
+
+/// Parse `lite.duckduckgo.com/lite/` markup: title anchors live in `td`s
+/// with `class="result-link"`, snippets in `class="result-snippet"` cells.
+fn parse_ddg_lite(html: &str) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut pos = 0;
+    while let Some(link) = find_at(html, pos, "result-link") {
+        pos = link + 1;
+        let Some(a_tag) = find_at(html, link, "<a") else { continue };
+        let Some(href) = attr(html, a_tag, "href") else { continue };
+        if !(href.starts_with("http://") || href.starts_with("https://")) {
+            continue;
+        }
+        let Some((title, after_title)) = anchor_text(html, a_tag) else { continue };
+        let snippet = find_at(html, after_title, "result-snippet")
+            .and_then(|s| html[s..].find('>').map(|k| s + k + 1))
+            .map(|gt| {
+                let end = html[gt..].find("</td>").map(|k| gt + k).unwrap_or(html.len());
+                clean_inline(&html[gt..end])
+            })
+            .unwrap_or_default();
+        hits.push(SearchHit { title: clean_inline(&title), url: href, snippet });
+    }
+    hits
+}
+
+/// POST/GET one DuckDuckGo endpoint and parse its result list.
+async fn fetch_ddg(
+    client: &reqwest::Client,
+    endpoint: &str,
+    query: &str,
+    lite: bool,
+) -> Result<Vec<SearchHit>, String> {
+    let sent = if lite {
+        client.get(endpoint).query(&[("q", query)]).send().await
+    } else {
+        client.post(endpoint).form(&[("q", query)]).send().await
+    };
+    let resp = sent.map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status} from {endpoint}"));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("reading body failed: {e}"))?;
+    let cap = bytes.len().min(WEB_SEARCH_BODY_CAP);
+    let html = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+    Ok(if lite { parse_ddg_lite(&html) } else { parse_ddg_html(&html) })
+}
+
+/// Search DuckDuckGo and hand the model title + URL + snippet per hit.
+/// The primary HTML endpoint is tried first; the lightweight one is the
+/// fallback when the primary errors out or serves an empty (challenged)
+/// page. No API key, no browser — option 1 of the web-access design.
+async fn web_search(args: &serde_json::Value) -> ToolExec {
+    let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    if query.is_empty() {
+        return err("web_search requires a non-empty \"query\" argument");
+    }
+    let max = args
+        .get("max_results")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(WEB_SEARCH_DEFAULT_RESULTS as u64)
+        .clamp(1, WEB_SEARCH_MAX_RESULTS as u64) as usize;
+    let client = match reqwest::Client::builder()
+        .timeout(WEB_SEARCH_TIMEOUT)
+        .user_agent(FETCH_USER_AGENT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return err(&format!("web_search: client error: {e}")),
+    };
+    let mut result = fetch_ddg(&client, DDG_HTML_ENDPOINT, query, false).await;
+    let primary_hit = result.as_ref().map(|h| !h.is_empty()).unwrap_or(false);
+    if !primary_hit {
+        let fallback = fetch_ddg(&client, DDG_LITE_ENDPOINT, query, true).await;
+        if fallback.as_ref().map(|h| !h.is_empty()).unwrap_or(false) {
+            result = fallback;
+        }
+    }
+    let hits = match result {
+        Ok(h) => h,
+        Err(e) => return err(&format!("web_search: {e}")),
+    };
+    let hits: Vec<SearchHit> = hits.into_iter().take(max).collect();
+    if hits.is_empty() {
+        return ToolExec {
+            ok: true,
+            content: format!("no results for '{query}'"),
+            truncated: false,
+        };
+    }
+    let mut out = format!("Web search results for \"{query}\":\n\n");
+    for (i, h) in hits.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n   {}\n", i + 1, h.title, h.url));
+        if !h.snippet.is_empty() {
+            out.push_str(&format!("   {}\n", h.snippet));
+        }
+        out.push('\n');
+    }
+    out.push_str("Use fetch_url with any URL to read the full page.");
+    let mut end = WEB_SEARCH_TEXT_CAP.min(out.len());
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = out.len() > end;
+    out.truncate(end);
+    ToolExec { ok: true, content: out, truncated }
+}
+
+// ---- memory tools (cross-session persistent facts) ----
+
+fn memory_recall(mem: &MemoryStore) -> ToolExec {
+    let entries = mem.recall();
+    if entries.is_empty() {
+        return ToolExec {
+            ok: true,
+            content: "the persistent memory is empty — nothing stored yet".to_string(),
+            truncated: false,
+        };
+    }
+    let mut out = format!("Persistent memory ({} entries):\n", entries.len());
+    for e in &entries {
+        out.push_str(&format!("- [{}] {}\n", e.id, e.content));
+    }
+    ToolExec { ok: true, content: out, truncated: false }
+}
+
+fn memory_remember(mem: &MemoryStore, args: &serde_json::Value) -> ToolExec {
+    let content =
+        args.get("content").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    if content.is_empty() {
+        return err("remember requires a non-empty \"content\" argument");
+    }
+    match mem.remember(content) {
+        Ok(e) => ToolExec {
+            ok: true,
+            content: format!("Remembered as [{}]: {}", e.id, e.content),
+            truncated: false,
+        },
+        Err(e) => err(&format!("remember failed: {e}")),
+    }
+}
+
+fn memory_forget(mem: &MemoryStore, args: &serde_json::Value) -> ToolExec {
+    let id = args.get("id").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        return err("forget requires a non-empty \"id\" argument");
+    }
+    match mem.forget(id) {
+        Ok(()) => ToolExec { ok: true, content: format!("Forgot [{id}]"), truncated: false },
+        Err(e) => err(&e),
+    }
 }
 
 /// Collapse whitespace: runs of spaces/tabs become one space, runs of
@@ -2067,6 +2565,7 @@ async fn flush_reads(
     }
     state.relay_activity("using_tool");
     let jobs = &state.bg_jobs;
+    let mem = &state.memory;
     let batch = std::mem::take(reads);
     let results = futures_util::future::join_all(batch.iter().map(|(call, arg_value)| {
         let cwd = cwd.to_path_buf();
@@ -2074,7 +2573,7 @@ async fn flush_reads(
         let arg_value = arg_value.clone();
         async move {
             let started = Instant::now();
-            let exec = execute_builtin(&cwd, &name, &arg_value, jobs).await;
+            let exec = execute_builtin(&cwd, &name, &arg_value, jobs, mem).await;
             (exec, started.elapsed().as_millis() as u64)
         }
     }))
@@ -2120,6 +2619,9 @@ async fn run_agent(
 
     // ---- initial conversation ----
     let mut system = String::from(SYSTEM_PROMPT);
+    // Cross-session memory rides in every system prompt, right after the
+    // persona; session history and extra instructions follow below.
+    system.push_str(&state.memory.prompt_section());
     if let Some(extra) = cfg.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         system.push_str("\n\nAdditional instructions:\n");
         system.push_str(extra);
@@ -2457,7 +2959,14 @@ async fn run_agent(
             }
 
             let started = Instant::now();
-            let exec = execute_builtin(&cfg.cwd, &call.name, &arg_value, &state.bg_jobs).await;
+            let exec = execute_builtin(
+                &cfg.cwd,
+                &call.name,
+                &arg_value,
+                &state.bg_jobs,
+                &state.memory,
+            )
+            .await;
             let duration_ms = started.elapsed().as_millis() as u64;
             if !emit_tool_result(&state, &ev_tx, call, exec, duration_ms, &mut msgs).await {
                 client_gone = true;
@@ -2514,11 +3023,11 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_rejects_bad_input() {
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({}), &JobRegistry::default()).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(!exec.ok);
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "ftp://x/y"}), &JobRegistry::default()).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "ftp://x/y"}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(!exec.ok && exec.content.contains("not a valid http(s) URL"));
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "http://127.0.0.1:1"}), &JobRegistry::default()).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "http://127.0.0.1:1"}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(!exec.ok && exec.content.contains("request failed"));
     }
 
@@ -2550,7 +3059,7 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}/");
-        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({ "url": url }), &JobRegistry::default()).await;
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({ "url": url }), &JobRegistry::default(), &MemoryStore::default()).await;
         server.await.unwrap();
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains("Hi"), "{}", exec.content);
@@ -2730,9 +3239,9 @@ mod tests {
     #[tokio::test]
     async fn git_tools_fail_gracefully_outside_a_repo() {
         let root = tmp("git-norepo");
-        let exec = execute_builtin(&root, "git_status", &serde_json::json!({}), &JobRegistry::default()).await;
+        let exec = execute_builtin(&root, "git_status", &serde_json::json!({}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(!exec.ok && exec.content.contains("git failed"));
-        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({}), &JobRegistry::default()).await;
+        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(!exec.ok);
     }
 
@@ -2755,11 +3264,11 @@ mod tests {
         run(&["commit", "-qm", "init"]).await.unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
 
-        let exec = execute_builtin(&root, "git_status", &serde_json::json!({}), &JobRegistry::default()).await;
+        let exec = execute_builtin(&root, "git_status", &serde_json::json!({}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains("a.txt"));
 
-        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({}), &JobRegistry::default()).await;
+        let exec = execute_builtin(&root, "git_diff", &serde_json::json!({}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(exec.ok);
         assert!(exec.content.contains("+two"));
     }
@@ -2859,7 +3368,12 @@ mod tests {
                 "search",
                 "git_status",
                 "git_diff",
+                "git_log",
+                "git_branch",
+                "git_commit",
+                "git_checkout",
                 "fetch_url",
+                "web_search",
                 "write_file",
                 "edit_file",
                 "run_bash",
@@ -2867,6 +3381,9 @@ mod tests {
                 "bash_output",
                 "bash_status",
                 "bash_kill",
+                "recall",
+                "remember",
+                "forget",
             ]
         );
         let manifest = tool_manifest(&defs);
@@ -3052,7 +3569,7 @@ mod tests {
     async fn run_bash_captures_output_and_exit_code() {
         let root = tmp("bash-out");
         let exec =
-            execute_builtin(&root, "run_bash", &serde_json::json!({ "command": "echo hello" }), &JobRegistry::default())
+            execute_builtin(&root, "run_bash", &serde_json::json!({ "command": "echo hello" }), &JobRegistry::default(), &MemoryStore::default())
                 .await;
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains("exit code: 0"));
@@ -3062,8 +3579,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "echo oops >&2; exit 3" }),
-            &JobRegistry::default(),
-        )
+            &JobRegistry::default(), &MemoryStore::default())
         .await;
         assert!(!exec.ok);
         assert!(exec.content.contains("exit code 3"), "{}", exec.content);
@@ -3074,7 +3590,7 @@ mod tests {
     #[tokio::test]
     async fn run_bash_requires_a_command_and_a_root_contained_cwd() {
         let root = tmp("bash-args");
-        let exec = execute_builtin(&root, "run_bash", &serde_json::json!({}), &JobRegistry::default()).await;
+        let exec = execute_builtin(&root, "run_bash", &serde_json::json!({}), &JobRegistry::default(), &MemoryStore::default()).await;
         assert!(!exec.ok);
         assert!(exec.content.contains("command"));
 
@@ -3084,8 +3600,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "cat marker.txt", "cwd": "sub" }),
-            &JobRegistry::default(),
-        )
+            &JobRegistry::default(), &MemoryStore::default())
         .await;
         assert!(exec.ok, "{}", exec.content);
         assert!(exec.content.contains('m'));
@@ -3095,8 +3610,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "echo x", "cwd": "/" }),
-            &JobRegistry::default(),
-        )
+            &JobRegistry::default(), &MemoryStore::default())
         .await;
         assert!(!exec.ok);
         assert!(exec.content.contains("escapes"), "{}", exec.content);
@@ -3110,8 +3624,7 @@ mod tests {
             &root,
             "run_bash",
             &serde_json::json!({ "command": "sleep 30", "timeout": 1 }),
-            &JobRegistry::default(),
-        )
+            &JobRegistry::default(), &MemoryStore::default())
         .await;
         assert!(!exec.ok);
         assert!(exec.content.contains("timed out"), "{}", exec.content);
@@ -3194,6 +3707,148 @@ mod tests {
         panic!("job {id} still running after 10 s");
     }
 
+    // ---- web_search ----
+
+    #[tokio::test]
+    async fn web_search_requires_a_query() {
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "web_search",
+            &serde_json::json!({}),
+            &JobRegistry::default(),
+            &MemoryStore::default(),
+        )
+        .await;
+        assert!(!exec.ok);
+        assert!(exec.content.contains("requires"), "{}", exec.content);
+    }
+
+    #[tokio::test]
+    async fn web_search_parses_ddg_html_format() {
+        // Test the parser directly with mock HTML
+        let html = r#"<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage">Example Title</a>
+        <a class="result__snippet">This is a test snippet</a>"#;
+        let hits = parse_ddg_html(html);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Example Title");
+        assert_eq!(hits[0].url, "https://example.com/page");
+        assert_eq!(hits[0].snippet, "This is a test snippet");
+    }
+
+    #[tokio::test]
+    async fn git_commit_and_log_tools() {
+        let root = tmp("git-commit-test");
+        let run = |argv: &[&str]| {
+            tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(argv)
+                .output()
+        };
+        run(&["init", "-q", "-b", "main"]).await.unwrap();
+        run(&["config", "user.email", "t@t"]).await.unwrap();
+        run(&["config", "user.name", "t"]).await.unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]).await.unwrap();
+
+        // git_commit
+        let exec = execute_builtin(
+            &root,
+            "git_commit",
+            &serde_json::json!({ "message": "first commit" }),
+            &JobRegistry::default(),
+            &MemoryStore::default(),
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+
+        // git_log
+        let exec = execute_builtin(
+            &root,
+            "git_log",
+            &serde_json::json!({ "n": 5 }),
+            &JobRegistry::default(),
+            &MemoryStore::default(),
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("first commit"), "{}", exec.content);
+
+        // git_branch
+        let exec = execute_builtin(
+            &root,
+            "git_branch",
+            &serde_json::json!({}),
+            &JobRegistry::default(),
+            &MemoryStore::default(),
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("main"), "{}", exec.content);
+    }
+
+    // ---- persistent memory ----
+
+    #[tokio::test]
+    async fn memory_tools_remember_recall_forget() {
+        let mem = MemoryStore::memory_only();
+
+        // remember
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "remember",
+            &serde_json::json!({ "content": "user prefers tabs over spaces" }),
+            &JobRegistry::default(),
+            &mem,
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("m1"), "{}", exec.content);
+
+        // recall
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "recall",
+            &serde_json::json!({}),
+            &JobRegistry::default(),
+            &mem,
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("tabs over spaces"), "{}", exec.content);
+
+        // forget
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "forget",
+            &serde_json::json!({ "id": "m1" }),
+            &JobRegistry::default(),
+            &mem,
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+
+        // recall again — should be empty
+        let exec = execute_builtin(
+            std::path::Path::new("."),
+            "recall",
+            &serde_json::json!({}),
+            &JobRegistry::default(),
+            &mem,
+        )
+        .await;
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("empty"), "{}", exec.content);
+    }
+
+    #[tokio::test]
+    async fn memory_deduplicates_identical_content() {
+        let mem = MemoryStore::memory_only();
+        mem.remember("same fact").unwrap();
+        let err = mem.remember("same fact").unwrap_err();
+        assert!(err.contains("already remembered"), "{err}");
+    }
+
     #[tokio::test]
     async fn bash_start_captures_output_and_exit_code() {
         let root = tmp("bg-out");
@@ -3202,15 +3857,14 @@ mod tests {
             &root,
             "bash_start",
             &serde_json::json!({ "command": "echo hi; echo oops >&2; exit 3" }),
-            &jobs,
-        )
+            &jobs, &MemoryStore::default())
         .await;
         assert!(exec.ok, "{}", exec.content);
         let id = job_id_from(&exec);
         assert_eq!(wait_until_done(&jobs, &id).await, JobStatus::Exited(3));
 
         let out =
-            execute_builtin(&root, "bash_output", &serde_json::json!({ "job": id }), &jobs).await;
+            execute_builtin(&root, "bash_output", &serde_json::json!({ "job": id }), &jobs, &MemoryStore::default()).await;
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("hi"));
         assert!(out.content.contains("[stderr]"));
@@ -3218,14 +3872,14 @@ mod tests {
         assert!(out.content.contains("exited(3)"));
 
         // A finished job stays readable, and the list shows it with its command.
-        let list = execute_builtin(&root, "bash_status", &serde_json::json!({}), &jobs).await;
+        let list = execute_builtin(&root, "bash_status", &serde_json::json!({}), &jobs, &MemoryStore::default()).await;
         assert!(list.ok);
         assert!(list.content.contains(&id), "{}", list.content);
         assert!(list.content.contains("echo hi"));
 
         // Unknown ids error instead of panicking.
         let missing =
-            execute_builtin(&root, "bash_output", &serde_json::json!({ "job": "job_nope" }), &jobs)
+            execute_builtin(&root, "bash_output", &serde_json::json!({ "job": "job_nope" }), &jobs, &MemoryStore::default())
                 .await;
         assert!(!missing.ok);
         assert!(missing.content.contains("no such background job"));
@@ -3239,19 +3893,18 @@ mod tests {
             &root,
             "bash_start",
             &serde_json::json!({ "command": "sleep 30" }),
-            &jobs,
-        )
+            &jobs, &MemoryStore::default())
         .await;
         let id = job_id_from(&exec);
         assert_eq!(jobs.status_of(&id), Some(JobStatus::Running));
 
-        let kill = execute_builtin(&root, "bash_kill", &serde_json::json!({ "job": id }), &jobs)
+        let kill = execute_builtin(&root, "bash_kill", &serde_json::json!({ "job": id }), &jobs, &MemoryStore::default())
             .await;
         assert!(kill.ok, "{}", kill.content);
         assert_eq!(wait_until_done(&jobs, &id).await, JobStatus::Killed);
 
         // Killing an already-finished job errors.
-        let again = execute_builtin(&root, "bash_kill", &serde_json::json!({ "job": id }), &jobs)
+        let again = execute_builtin(&root, "bash_kill", &serde_json::json!({ "job": id }), &jobs, &MemoryStore::default())
             .await;
         assert!(!again.ok);
     }
@@ -3263,8 +3916,7 @@ mod tests {
             std::path::Path::new("."),
             "bash_start",
             &serde_json::json!({ "command": "sleep 30", "timeout": 1 }),
-            &jobs,
-        )
+            &jobs, &MemoryStore::default())
         .await;
         let id = job_id_from(&exec);
         assert_eq!(wait_until_done(&jobs, &id).await, JobStatus::TimedOut);
@@ -3278,8 +3930,7 @@ mod tests {
             std::path::Path::new("."),
             "bash_start",
             &serde_json::json!({ "command": "yes | head -c 400000" }),
-            &jobs,
-        )
+            &jobs, &MemoryStore::default())
         .await;
         let id = job_id_from(&exec);
         wait_until_done(&jobs, &id).await;
@@ -3288,8 +3939,7 @@ mod tests {
             std::path::Path::new("."),
             "bash_output",
             &serde_json::json!({ "job": id, "tail": 4096 }),
-            &jobs,
-        )
+            &jobs, &MemoryStore::default())
         .await;
         assert!(out.ok, "{}", out.content);
         assert!(out.truncated, "capture should report truncation");

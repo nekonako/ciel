@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::agent;
+use crate::memory::MemoryStore;
 use crate::openai::*;
 use crate::providers::{Providers, Resolved};
 use crate::sessions::{SessionStore, SessionTurn};
@@ -43,6 +44,9 @@ pub struct ApiState {
     /// Background shell jobs (bash_start/bash_output/bash_status/bash_kill).
     /// Server-wide, so a job outlives the chat turn that started it.
     pub bg_jobs: crate::agent::JobRegistry,
+    /// Cross-session persistent memory (recall/remember/forget tools),
+    /// injected into every agent system prompt.
+    pub memory: MemoryStore,
     /// Runtime model settings applied by `POST /api/load` for models that
     /// were not given at startup (defaults match the server's CLI flags).
     pub n_ctx: u32,
@@ -75,6 +79,7 @@ impl ApiState {
             providers: Providers::default(),
             runs: crate::agent::AgentRegistry::default(),
             bg_jobs: crate::agent::JobRegistry::default(),
+            memory: MemoryStore::memory_only(),
             n_ctx: 2048,
             n_gpu_layers: 0,
             cpu_moe: false,
@@ -1821,6 +1826,38 @@ async fn clear_session(State(state): State<SharedState>, Path(id): Path<String>)
     }
 }
 
+// ---------- cross-session memory ----------
+
+/// GET /api/memory — list the persistent memory entries.
+async fn list_memory(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let entries = state.memory.recall();
+    Json(serde_json::json!({ "entries": entries }))
+}
+
+/// POST /api/memory — store a new fact outside of a chat turn.
+async fn add_memory(
+    State(state): State<SharedState>,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let content = req.get("content").and_then(serde_json::Value::as_str).unwrap_or("");
+    match state.memory.remember(content) {
+        Ok(entry) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "entry": entry })),
+        )
+            .into_response(),
+        Err(e) => error_response(StatusCode::BAD_REQUEST, &e, "invalid_request_error"),
+    }
+}
+
+/// DELETE /api/memory/{id} — forget one entry.
+async fn delete_memory(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
+    match state.memory.forget(&id) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => error_response(StatusCode::NOT_FOUND, &e, "invalid_request_error"),
+    }
+}
+
 // ---------- router ----------
 
 /// Build the full API router. Shared by `main` and integration tests.
@@ -1844,6 +1881,8 @@ pub fn router(state: SharedState) -> Router {
             get(get_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/clear", post(clear_session))
+        .route("/api/memory", get(list_memory).post(add_memory))
+        .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/v1/agent/runs/{id}/approve", post(agent::approve_run))
         .route("/v1/agent/runs/{id}", axum::routing::delete(agent::cancel_run))
         .layer(tower_http::cors::CorsLayer::permissive())

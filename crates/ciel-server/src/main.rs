@@ -298,8 +298,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // so `ciel chat --session <id>` resumes after a restart. Fall back to
     // memory-only when the directory cannot be prepared — a broken data
     // dir must never keep the server from starting.
-    if let Some(dir) = sessions_dir {
-        match ciel_server::sessions::SessionStore::persisted(dir.clone()) {
+    let memory_dir = sessions_dir
+        .as_ref()
+        .and_then(|d| {
+            let parent = d.parent().filter(|p| !p.as_os_str().is_empty());
+            parent.map(|p| p.to_path_buf())
+        });
+    match &sessions_dir {
+        Some(dir) => match ciel_server::sessions::SessionStore::persisted(dir.clone()) {
             Ok(store) => {
                 println!("[ciel] sessions persist in {}", dir.display());
                 state.sessions = store;
@@ -308,9 +314,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "[ciel] warning: sessions stay in memory only ({} not writable: {e})",
                 dir.display()
             ),
-        }
-    } else {
-        println!("[ciel] sessions: memory only (--no-session-store)");
+        },
+        None => println!("[ciel] sessions: memory only (--no-session-store)"),
+    }
+    // Cross-session memory (facts/preferences injected into every session)
+    // lives next to the session files: ~/.local/share/ciel/memory.json by
+    // default. It follows the same persistence switch as sessions.
+    match &memory_dir {
+        Some(dir) => match ciel_server::memory::MemoryStore::persisted(dir) {
+            Ok(store) => {
+                println!("[ciel] memory persists in {}", dir.join("memory.json").display());
+                state.memory = store;
+            }
+            Err(e) => eprintln!("[ciel] warning: memory stays in-memory only ({e})"),
+        },
+        None => println!("[ciel] memory: in-memory only"),
     }
     // Runtime settings reused by POST /api/load for models fetched later.
     state.n_ctx = ctx_size;
