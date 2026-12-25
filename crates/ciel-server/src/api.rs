@@ -38,7 +38,7 @@ pub struct ApiState {
     /// Remote OpenAI-compatible providers (ciel.toml `[providers.*]`);
     /// empty = local engine only.
     pub providers: Providers,
-    /// Live `/v1/agent/run` tasks (approval slots, cancellation handles).
+    /// Live agent chat runs (approval slots, cancellation handles).
     pub runs: crate::agent::AgentRegistry,
     /// Runtime model settings applied by `POST /api/load` for models that
     /// were not given at startup (defaults match the server's CLI flags).
@@ -1822,7 +1822,6 @@ pub fn router(state: SharedState) -> Router {
             get(get_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/clear", post(clear_session))
-        .route("/v1/agent/run", post(agent::agent_run))
         .route("/v1/agent/runs/{id}/approve", post(agent::approve_run))
         .route("/v1/agent/runs/{id}", axum::routing::delete(agent::cancel_run))
         .layer(tower_http::cors::CorsLayer::permissive())

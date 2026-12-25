@@ -1,30 +1,34 @@
-//! The autonomous agent loop behind `POST /v1/agent/run`.
+//! The server-side tool loop behind chat (`agent: true` on a chat completion).
 //!
 //! A chat completion answers once and hands `tool_calls` back to the caller.
-//! An agent needs the full cycle — model → tool → observe → model — to run
-//! without a client in the loop. Following the "one brain" architecture the
-//! loop lives **server-side**: tools execute where the repo is (the agent
-//! root, the server's cwd unless the request overrides it), and every client
-//! (CLI, voice, avatar page) consumes the same run through one SSE stream of
-//! typed [`AgentEvent`]s.
+//! A chat turn that runs through the loop gets the full cycle — model → tool
+//! → observe → model — so the assistant can discuss *and* code in the user's
+//! repository without a client in the loop. Following the "one brain"
+//! architecture the loop lives **server-side**: tools execute where the repo
+//! is (the agent root, the server's cwd unless the request overrides it),
+//! and every client (CLI, voice, avatar page) consumes the same run through
+//! one SSE stream of typed [`AgentEvent`]s.
 //!
 //! # Flow
 //!
-//! 1. `POST /v1/agent/run { task, cwd?, model?, max_steps?, ... }` registers
-//!    a run in [`AgentRegistry`] and returns an SSE stream.
+//! 1. `POST /v1/chat/completions` with `agent: true` registers a run in
+//!    [`AgentRegistry`] and answers on the same stream: prose as ordinary
+//!    OpenAI chunks, tool activity as frames tagged `"ciel": "agent"`.
 //! 2. Each step generates one assistant turn — streamed token-by-token when
 //!    the local engine drives it, whole when a remote provider does — and
 //!    parses a `{"name": ..., "arguments": {...}}` envelope out of it
 //!    (tolerant: fences and stray text are stripped, see
 //!    [`crate::api::parse_tool_call`]).
-//! 3. An envelope becomes a [`ToolCallRec`]; unless `auto_approve` is on, the
-//!    run pauses on `awaiting_approval` until the client answers
+//! 3. An envelope becomes a [`ToolCallRec`]. Read-only tools execute at
+//!    once; write tools (`write_file`, `edit_file`) pause on
+//!    `awaiting_approval` until the client answers
 //!    `POST /v1/agent/runs/{id}/approve`.
 //! 4. The tool executes inside the agent root (paths that escape it are
 //!    rejected), and its output is fed back as a `role: "tool"` message.
-//! 5. Plain prose with no envelope ends the run (`done`); the step budget,
-//!    cancellation (`DELETE /v1/agent/runs/{id}` or a dropped stream) and
-//!    generation errors also end it.
+//! 5. Plain prose with no envelope ends the turn (`done`). There is no step
+//!    budget — a run lasts as long as the task needs; cancellation
+//!    (`DELETE /v1/agent/runs/{id}` or a dropped stream) and generation
+//!    errors also end it.
 //!
 //! # Model routing
 //!
@@ -37,9 +41,9 @@
 //! and manifest machinery mitigates bad JSON, but a 0.5B model will still
 //! wander — that is a model problem, not a loop problem.
 //!
-//! Phase A tools are strictly **read-only** (`read_file`, `list_dir`,
-//! `search`, `git_status`, `git_diff`), so `auto_approve` defaults to true.
-//! Write tools and the approval-by-default policy land with Phase C.
+//! Read-only tools (`read_file`, `list_dir`, `search`, `git_status`,
+//! `git_diff`) run automatically; write tools (`write_file`, `edit_file`)
+//! always pause for the user's approval.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,16 +73,14 @@ use crate::openai::{
 use crate::providers::Resolved;
 use crate::sessions::SessionTurn;
 
-/// Assistant turns generated per run before it gives up.
-const DEFAULT_MAX_STEPS: usize = 16;
-const MAX_STEPS_CAP: usize = 64;
-
 /// Per-tool output ceilings — the context window is a shared resource.
 const READ_BYTE_CAP: usize = 64 * 1024;
 const READ_LINE_DEFAULT: usize = 400;
 const SEARCH_MATCH_CAP: usize = 200;
 const SEARCH_BYTE_CAP: usize = 32 * 1024;
 const GIT_BYTE_CAP: usize = 32 * 1024;
+/// Write tools refuse content larger than this.
+const WRITE_BYTE_CAP: usize = 1024 * 1024;
 const LIST_CAP: usize = 500;
 /// Tool output is echoed to the SSE stream capped; the model gets the full
 /// (tool-capped) output either way.
@@ -86,51 +88,17 @@ const EVENT_TEXT_CAP: usize = 4096;
 /// Files larger than this are never content-searched.
 const SEARCH_FILE_CAP: usize = 2 * 1024 * 1024;
 
-const AGENT_SYSTEM_PROMPT: &str = "\
-You are Ciel, a coding agent working in the user's repository.
-Investigate before answering: use the tools to read files, list directories and search the codebase instead of guessing.
-Call one tool at a time and keep arguments precise.
-When you have the final answer, reply in plain prose — no JSON envelope.";
-
-/// Chat turns that run through the agent loop get an assistant-first persona:
-/// the repo tools are there when the question needs them, invisible otherwise.
-const CHAT_SYSTEM_PROMPT: &str = "\
-You are Ciel, the user's assistant.
-You have tools to inspect the user's repository — read files, list directories, search the codebase, check git state.
-Use them whenever a question involves files or code; answer directly otherwise and never invent file contents.
-Call one tool at a time and keep arguments precise.
+/// The persona for chat turns that run through the tool loop: an assistant
+/// that discusses with the user and codes in the repository with its tools.
+const SYSTEM_PROMPT: &str = "\
+You are Ciel, the user's assistant, working in the user's repository.
+You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, write_file, edit_file.
+Use them whenever a question or task involves files or code; answer directly otherwise and never invent file contents.
+When the user asks you to code, write the code with the tools: edit_file for surgical changes to existing files, write_file for new or rewritten files. Read a file before you edit it.
+Call one tool at a time and keep arguments precise. Reads run automatically; writes pause for the user's approval, so only propose a write when it moves the task forward.
 Narrate briefly: before starting and between tool batches, say in one short sentence what you are doing and why — the user watches your activity live and should never be left guessing.
-Work efficiently: you have a limited step budget, so prefer targeted reads over broad exploration, skip obviously irrelevant files, and always keep the last step for the final answer. If you are warned that steps are running low, stop exploring and answer with what you have.
+There is no step limit: take as many steps as the task needs, but prefer targeted reads over broad exploration and skip obviously irrelevant files.
 When you have the answer, reply in plain prose — no JSON envelope.";
-
-// ---------- request ----------
-
-#[derive(Debug, Deserialize)]
-pub struct AgentRunRequest {
-    /// What the agent should accomplish (the user message that starts it).
-    pub task: String,
-    /// Extra system instructions appended to the agent prompt.
-    #[serde(default)]
-    pub system: Option<String>,
-    /// Remote model (`provider/model-id` or a configured default); absent =
-    /// the local engine must have a model loaded.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Working root for the file tools (default: the server's cwd).
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub max_steps: Option<usize>,
-    #[serde(default)]
-    pub temperature: Option<f32>,
-    /// Phase A: every tool is read-only, so runs auto-approve by default.
-    /// Phase C flips this once write tools exist.
-    #[serde(default)]
-    pub auto_approve: Option<bool>,
-    /// Shared session to read history from and record the final answer into.
-    #[serde(default)]
-    pub session: Option<String>,
-}
 
 #[derive(Debug)]
 struct RunConfig {
@@ -138,18 +106,10 @@ struct RunConfig {
     system: Option<String>,
     cwd: PathBuf,
     n_ctx: u32,
-    max_steps: usize,
     temperature: f32,
     auto_approve: bool,
     /// `(session id, history budget)` — recorded on a final answer.
     session: Option<(String, usize)>,
-    /// Chat turns (`agent: true` on a chat completion) get the assistant
-    /// persona instead of the coding-agent prompt.
-    chat_mode: bool,
-}
-
-fn clamp_steps(n: Option<usize>) -> usize {
-    n.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, MAX_STEPS_CAP)
 }
 
 // ---------- events ----------
@@ -164,7 +124,6 @@ pub enum AgentEvent {
         model: String,
         cwd: String,
         tools: Vec<String>,
-        max_steps: usize,
         auto_approve: bool,
     },
     /// An assistant turn is being generated.
@@ -195,7 +154,7 @@ pub enum AgentEvent {
     },
     Done {
         steps: usize,
-        /// `"answer" | "max_steps" | "canceled" | "error"`.
+        /// `"answer" | "canceled" | "error"`.
         finish: &'static str,
     },
     Error {
@@ -290,10 +249,12 @@ fn remote_messages(msgs: &[AgentMsg]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-// ---------- built-in tools (phase A: read-only) ----------
+// ---------- built-in tools ----------
 
 pub struct BuiltinTool {
     pub name: &'static str,
+    /// Write tools pause on the approval gate; reads run automatically.
+    pub write: bool,
     pub description: &'static str,
     pub parameters: serde_json::Value,
 }
@@ -302,6 +263,7 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
     vec![
         BuiltinTool {
             name: "read_file",
+            write: false,
             description: "Read a text file inside the agent root. Returns at most 400 lines \
                 (default) and 64 KiB; use `offset` and `limit_lines` for larger files.",
             parameters: serde_json::json!({
@@ -316,6 +278,7 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
         },
         BuiltinTool {
             name: "list_dir",
+            write: false,
             description: "List the entries of a directory inside the agent root \
                 (directories end with '/'). At most 500 entries.",
             parameters: serde_json::json!({
@@ -327,6 +290,7 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
         },
         BuiltinTool {
             name: "search",
+            write: false,
             description: "Search file contents under a directory for a substring \
                 (case-insensitive by default). Skips .git/target/node_modules and binary files. \
                 Returns `path:line: snippet` matches, at most 200.",
@@ -342,11 +306,13 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
         },
         BuiltinTool {
             name: "git_status",
+            write: false,
             description: "Show the git status of the agent root (branch, staged, unstaged, untracked).",
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
         },
         BuiltinTool {
             name: "git_diff",
+            write: false,
             description: "Show the git diff of the agent root. Set `cached` for staged \
                 changes, `path` to limit to one file.",
             parameters: serde_json::json!({
@@ -355,6 +321,38 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                     "cached": { "type": "boolean" },
                     "path": { "type": "string" },
                 },
+            }),
+        },
+        BuiltinTool {
+            name: "write_file",
+            write: true,
+            description: "Create or overwrite a text file inside the agent root \
+                (parent directories are created as needed). Pauses for the \
+                user's approval before writing.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "file path relative to the agent root" },
+                    "content": { "type": "string", "description": "the full file content to write" },
+                },
+                "required": ["path", "content"],
+            }),
+        },
+        BuiltinTool {
+            name: "edit_file",
+            write: true,
+            description: "Replace an exact text fragment in a file inside the \
+                agent root. `old_text` must appear exactly once unless \
+                `replace_all` is true. Pauses for the user's approval.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "file path relative to the agent root" },
+                    "old_text": { "type": "string", "description": "the exact text to replace" },
+                    "new_text": { "type": "string", "description": "the text to put in its place" },
+                    "replace_all": { "type": "boolean", "description": "replace every occurrence (default: false)" },
+                },
+                "required": ["path", "old_text", "new_text"],
             }),
         },
     ]
@@ -417,10 +415,17 @@ pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::
         "read_file" => blocking_tool(root, args, read_file).await,
         "list_dir" => blocking_tool(root, args, list_dir).await,
         "search" => blocking_tool(root, args, search).await,
+        "write_file" => blocking_tool(root, args, write_file).await,
+        "edit_file" => blocking_tool(root, args, edit_file).await,
         "git_status" => git(root, &["status", "--porcelain=v1", "--branch"]).await,
         "git_diff" => git_diff(root, args).await,
         other => err(&format!("unknown tool: {other}")),
     }
+}
+
+/// Write tools pause on the approval gate; everything else is read-only.
+pub fn is_write_tool(name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file")
 }
 
 /// Run a sync builtin on the blocking pool, mapping JoinError to a tool error.
@@ -658,6 +663,154 @@ async fn git_diff(root: &Path, args: &serde_json::Value) -> ToolExec {
     git(root, &argv).await
 }
 
+/// Resolve a *write* target inside the agent root. Unlike [`resolve_within`],
+/// the final path need not exist yet; its deepest existing ancestor must, and
+/// every component is checked to stay inside the root. The caller creates
+/// missing parent directories before writing.
+fn resolve_write_within(root: &Path, arg: &str) -> Result<PathBuf, String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return Err("empty path".to_string());
+    }
+    let joined = if Path::new(arg).is_absolute() {
+        PathBuf::from(arg)
+    } else {
+        root.join(arg)
+    };
+    // Walk up to the deepest existing ancestor, remembering the missing tail,
+    // then re-join it on the canonicalized path so symlinks can't smuggle a
+    // write out of the root.
+    let mut ancestor = joined.as_path();
+    let mut missing: Vec<String> = Vec::new();
+    while !ancestor.exists() {
+        let name = ancestor
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("bad path: {arg}"))?;
+        missing.push(name);
+        ancestor = ancestor.parent().ok_or_else(|| format!("bad path: {arg}"))?;
+    }
+    let canon = ancestor.canonicalize().map_err(|_| format!("path not found: {arg}"))?;
+    if !canon.starts_with(root) {
+        return Err(format!(
+            "path escapes the agent root ({}): {arg}",
+            root.display()
+        ));
+    }
+    let mut target = canon;
+    for name in missing.iter().rev() {
+        target = target.join(name);
+    }
+    if target.is_dir() {
+        return Err(format!("path is a directory: {arg}"));
+    }
+    Ok(target)
+}
+
+fn write_file(root: &Path, args: &serde_json::Value) -> ToolExec {
+    let path = match args.get("path").and_then(serde_json::Value::as_str) {
+        Some(p) => p,
+        None => return err("missing required argument: path"),
+    };
+    let content = match args.get("content").and_then(serde_json::Value::as_str) {
+        Some(c) => c,
+        None => return err("missing required argument: content"),
+    };
+    if content.len() > WRITE_BYTE_CAP {
+        return err(&format!(
+            "content too large ({} bytes, cap {WRITE_BYTE_CAP})",
+            content.len()
+        ));
+    }
+    let target = match resolve_write_within(root, path) {
+        Ok(t) => t,
+        Err(e) => return err(&e),
+    };
+    if let Some(parent) = target.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return err(&format!("cannot create parent directories: {e}"));
+        }
+    }
+    let existed = target.exists();
+    match std::fs::write(&target, content) {
+        Ok(()) => ToolExec {
+            ok: true,
+            content: format!(
+                "{} {} ({} bytes, {} lines)",
+                if existed { "updated" } else { "created" },
+                path.trim(),
+                content.len(),
+                content.lines().count()
+            ),
+            truncated: false,
+        },
+        Err(e) => err(&format!("write failed: {e}")),
+    }
+}
+
+fn edit_file(root: &Path, args: &serde_json::Value) -> ToolExec {
+    let path = match args.get("path").and_then(serde_json::Value::as_str) {
+        Some(p) => p,
+        None => return err("missing required argument: path"),
+    };
+    let old_text = match args.get("old_text").and_then(serde_json::Value::as_str) {
+        Some(t) if !t.is_empty() => t,
+        Some(_) => return err("old_text must not be empty"),
+        None => return err("missing required argument: old_text"),
+    };
+    let new_text = match args.get("new_text").and_then(serde_json::Value::as_str) {
+        Some(t) => t,
+        None => return err("missing required argument: new_text"),
+    };
+    let replace_all = args
+        .get("replace_all")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let target = match resolve_write_within(root, path) {
+        Ok(t) => t,
+        Err(e) => return err(&e),
+    };
+    let original = match std::fs::read_to_string(&target) {
+        Ok(s) => s,
+        Err(e) => return err(&format!("read failed: {e}")),
+    };
+    if original.len() > WRITE_BYTE_CAP {
+        return err(&format!(
+            "file too large to edit ({} bytes, cap {WRITE_BYTE_CAP})",
+            original.len()
+        ));
+    }
+    let count = original.matches(old_text).count();
+    if count == 0 {
+        return err("old_text not found in the file");
+    }
+    if count > 1 && !replace_all {
+        return err(&format!(
+            "old_text appears {count} times — make it unique or set replace_all"
+        ));
+    }
+    let updated = if replace_all {
+        original.replace(old_text, new_text)
+    } else {
+        original.replacen(old_text, new_text, 1)
+    };
+    let replacements = if replace_all { count } else { 1 };
+    match std::fs::write(&target, &updated) {
+        Ok(()) => ToolExec {
+            ok: true,
+            content: format!(
+                "edited {} ({} replacement{})",
+                path.trim(),
+                replacements,
+                if replacements > 1 { "s" } else { "" }
+            ),
+            truncated: false,
+        },
+        Err(e) => err(&format!("write failed: {e}")),
+    }
+}
+
 // ---------- run registry ----------
 
 /// Live runs: cancellation flags and pending approval slots, keyed by run id.
@@ -737,123 +890,6 @@ impl Drop for RunGuard {
 }
 
 // ---------- HTTP handlers ----------
-
-/// `POST /v1/agent/run` — start a run, stream its events as SSE.
-pub async fn agent_run(State(state): State<SharedState>, bytes: axum::body::Bytes) -> Response {
-    let req: AgentRunRequest = match parse_json(bytes) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    let task = req.task.trim().to_string();
-    if task.is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "`task` must not be empty",
-            "invalid_request_error",
-        );
-    }
-
-    // Working root for the file tools.
-    let cwd = match req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        Some(c) => match Path::new(c).canonicalize() {
-            Ok(p) if p.is_dir() => p,
-            _ => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("`cwd` is not an existing directory: {c}"),
-                    "invalid_request_error",
-                )
-            }
-        },
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    };
-
-    let max_steps = clamp_steps(req.max_steps);
-    let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
-    let auto_approve = req.auto_approve.unwrap_or(true);
-
-    // Model routing: an explicit (or configured-default) remote model drives
-    // the loop; otherwise the local engine must have a model loaded.
-    let status = state.engine.status().await;
-    let model_req = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
-    let remote = match model_req {
-        Some(m) => state.providers.resolve(m).await,
-        None if !state.providers.is_empty() => match &status {
-            Ok(s) if !s.loaded => state.providers.resolve_default().await,
-            _ => None,
-        },
-        None => None,
-    };
-    let (model_label, n_ctx) = match (&remote, &status) {
-        (Some(res), _) => (format!("{}/{}", res.provider, res.model_id), 8192),
-        (None, Ok(s)) if s.loaded => (
-            s.model_name.clone().unwrap_or_else(|| "ciel-local".to_string()),
-            s.n_ctx,
-        ),
-        (None, Ok(_)) => {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no model loaded",
-                "server_error",
-            )
-        }
-        (None, Err(e)) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &e.to_string(),
-                "server_error",
-            )
-        }
-    };
-
-    let session = req
-        .session
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|id| (id.to_string(), (n_ctx / 2).max(512) as usize));
-
-    let cfg = RunConfig {
-        task,
-        system: req.system,
-        cwd,
-        n_ctx,
-        max_steps,
-        temperature,
-        auto_approve,
-        session,
-        chat_mode: false,
-    };
-    let id = request_id();
-    let cancel_rx = state.runs.start(&id);
-
-    let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(256);
-    let task_state = state.clone();
-    tokio::spawn(run_agent(
-        task_state,
-        id.clone(),
-        model_label,
-        cfg,
-        remote,
-        cancel_rx,
-        ev_tx,
-    ));
-
-    let stream = ReceiverStream::new(ev_rx)
-        .map(|ev| {
-            Ok::<String, axum::BoxError>(sse(
-                &serde_json::to_string(&ev).unwrap_or_else(|_| "{\"type\":\"error\"}".to_string()),
-            ))
-        })
-        .chain(futures_util::stream::iter(vec![Ok::<String, axum::BoxError>(
-            "data: [DONE]\n\n".to_string(),
-        )]));
-    (
-        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
-        Body::from_stream(stream),
-    )
-        .into_response()
-}
 
 #[derive(Deserialize)]
 struct ApproveBody {
@@ -985,7 +1021,7 @@ pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Respo
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
 
-    // Model routing — identical to `agent_run`: an explicit (or configured
+    // Model routing — an explicit (or configured
     // default) remote model drives the loop, otherwise the local engine.
     let status = state.engine.status().await;
     let model_req = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
@@ -1031,13 +1067,10 @@ pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Respo
         system,
         cwd,
         n_ctx,
-        max_steps: clamp_steps(None),
         temperature: req.temperature.unwrap_or(0.3).clamp(0.0, 2.0),
-        // Phase A tools are read-only; Phase C flips the approval policy for
-        // write tools without touching any client.
-        auto_approve: true,
+        // Reads run automatically; write tools pause on the approval gate.
+        auto_approve: false,
         session,
-        chat_mode: true,
     };
 
     let id = request_id();
@@ -1143,7 +1176,6 @@ async fn run_agent(
             model: model_label,
             cwd: cfg.cwd.display().to_string(),
             tools: names.clone(),
-            max_steps: cfg.max_steps,
             auto_approve: cfg.auto_approve,
         },
     )
@@ -1153,11 +1185,7 @@ async fn run_agent(
     }
 
     // ---- initial conversation ----
-    let mut system = String::from(if cfg.chat_mode {
-        CHAT_SYSTEM_PROMPT
-    } else {
-        AGENT_SYSTEM_PROMPT
-    });
+    let mut system = String::from(SYSTEM_PROMPT);
     if let Some(extra) = cfg.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         system.push_str("\n\nAdditional instructions:\n");
         system.push_str(extra);
@@ -1203,10 +1231,14 @@ async fn run_agent(
         .collect();
 
     let mut steps = 0usize;
-    let mut finish = "max_steps";
+    let mut finish = "error";
     let mut client_gone = false;
+    let mut step = 0usize;
 
-    'steps: for step in 1..=cfg.max_steps {
+    // No step budget: the loop runs until the model stops calling tools,
+    // the run is canceled, or generation fails.
+    'steps: loop {
+        step += 1;
         if *cancel_rx.borrow_and_update() {
             finish = "canceled";
             break;
@@ -1217,18 +1249,7 @@ async fn run_agent(
             break;
         }
 
-        // Transient budget warning — shown to the model for this turn only,
-        // never recorded in history, so it stops burning steps on exploration.
-        let remaining = cfg.max_steps.saturating_sub(step);
-        let mut req_msgs = msgs.clone();
-        if remaining <= 2 && step > 1 {
-            let note = if remaining == 0 {
-                "[ciel] This is your last step. Stop exploring and write your final answer now with what you have.".to_string()
-            } else {
-                format!("[ciel] Step budget: {remaining} step(s) left. Stop exploring and write your final answer now with what you have.")
-            };
-            req_msgs.push(AgentMsg::user(note));
-        }
+        let req_msgs = msgs.clone();
 
         // ---- one assistant turn ----
         let (content, calls): (String, Vec<ToolCallRec>) = match &remote {
@@ -1438,9 +1459,9 @@ async fn run_agent(
                 break 'steps;
             }
 
-            // Approval gate. Phase A tools are read-only (auto-approve
-            // default); Phase C write tools flip the default.
-            if !cfg.auto_approve {
+            // Approval gate: read-only tools run automatically; write tools
+            // pause for the user's explicit yes unless auto-approve is on.
+            if !cfg.auto_approve && is_write_tool(&call.name) {
                 if !send(
                     &ev_tx,
                     AgentEvent::AwaitingApproval {
@@ -1498,104 +1519,6 @@ async fn run_agent(
                 fed.push_str("\n[output truncated]");
             }
             msgs.push(AgentMsg::tool(call.id.clone(), fed));
-        }
-    }
-
-    // ---- budget exhausted without an answer: force one wrap-up turn ----
-    // The user must always get a report, even if the model spent every step
-    // exploring. This turn carries no tools, so no further calls are possible.
-    if finish == "max_steps" && !client_gone {
-        let mut req_msgs = msgs.clone();
-        req_msgs.push(AgentMsg::user(
-            "[ciel] Step budget exhausted. Based on everything you have gathered, write the final answer for the user now — plain prose, no tool calls."
-                .to_string(),
-        ));
-        let mut forced = String::new();
-        let mut failed = false;
-        match &remote {
-            None => {
-                let params = GenerationParams {
-                    temperature: cfg.temperature,
-                    max_tokens: clamp_max_tokens(Some(1024), cfg.n_ctx),
-                    ..Default::default()
-                };
-                match state.engine.generate(local_messages(&req_msgs), params) {
-                    Ok(mut rx) => loop {
-                        tokio::select! {
-                            ev = rx.recv() => match ev {
-                                Some(GenEvent::Token { piece }) => {
-                                    forced.push_str(&piece);
-                                    if !send(&ev_tx, AgentEvent::Text { text: piece }).await {
-                                        client_gone = true;
-                                        break;
-                                    }
-                                }
-                                Some(GenEvent::Done { .. }) => break,
-                                Some(GenEvent::Error { message }) => {
-                                    let _ = send(&ev_tx, AgentEvent::Error { message }).await;
-                                    failed = true;
-                                    break;
-                                }
-                                None => break,
-                            },
-                            _ = cancel_rx.changed() => {
-                                if *cancel_rx.borrow_and_update() {
-                                    break;
-                                }
-                            }
-                        }
-                    },
-                    Err(_) => failed = true,
-                }
-            }
-            Some(res) => {
-                let body = serde_json::json!({
-                    "model": res.model_id,
-                    "messages": remote_messages(&req_msgs),
-                    "stream": false,
-                    "temperature": cfg.temperature,
-                });
-                let url = format!("{}/chat/completions", res.base_url);
-                let sent = state
-                    .providers
-                    .http
-                    .post(&url)
-                    .bearer_auth(&res.api_key)
-                    .json(&body)
-                    .send()
-                    .await;
-                match sent {
-                    Ok(resp) => {
-                        if !resp.status().is_success() {
-                            failed = true;
-                        } else {
-                            let text = resp.text().await.unwrap_or_default();
-                            match serde_json::from_str::<serde_json::Value>(&text) {
-                                Ok(v) => {
-                                    forced = v["choices"][0]["message"]["content"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string()
-                                }
-                                Err(_) => failed = true,
-                            }
-                        }
-                    }
-                    Err(_) => failed = true,
-                }
-                if !failed
-                    && !forced.is_empty()
-                    && !send(&ev_tx, AgentEvent::Text { text: forced.clone() }).await
-                {
-                    client_gone = true;
-                }
-            }
-        }
-        if !failed && !client_gone && !forced.trim().is_empty() {
-            if let Some(sess) = &session {
-                sess.record(&forced);
-            }
-            finish = "answer";
         }
     }
 
@@ -1903,18 +1826,21 @@ mod tests {
     // ---- misc ----
 
     #[test]
-    fn clamp_steps_bounds() {
-        assert_eq!(clamp_steps(None), DEFAULT_MAX_STEPS);
-        assert_eq!(clamp_steps(Some(0)), 1);
-        assert_eq!(clamp_steps(Some(5)), 5);
-        assert_eq!(clamp_steps(Some(9999)), MAX_STEPS_CAP);
-    }
-
-    #[test]
     fn builtin_tool_names_match_the_manifest() {
         let defs = tool_defs();
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
-        assert_eq!(names, vec!["read_file", "list_dir", "search", "git_status", "git_diff"]);
+        assert_eq!(
+            names,
+            vec![
+                "read_file",
+                "list_dir",
+                "search",
+                "git_status",
+                "git_diff",
+                "write_file",
+                "edit_file",
+            ]
+        );
         let manifest = tool_manifest(&defs);
         for n in names {
             assert!(manifest.contains(n), "manifest must mention {n}");
@@ -1948,17 +1874,6 @@ mod tests {
     }
 
     #[test]
-    fn request_defaults_parse() {
-        let req: AgentRunRequest = serde_json::from_str(r#"{"task":"fix the tests"}"#).unwrap();
-        assert_eq!(req.task, "fix the tests");
-        assert_eq!(req.max_steps, None);
-        assert_eq!(req.auto_approve, None);
-
-        let bad = serde_json::from_str::<AgentRunRequest>(r#"{"nope":1}"#);
-        assert!(bad.is_err());
-    }
-
-    #[test]
     fn agent_frame_tags_ciel_and_keeps_type() {
         let ev = AgentEvent::ToolCall {
             name: "read_file".into(),
@@ -1985,14 +1900,116 @@ mod tests {
         assert!(v.get("ciel").is_none());
     }
 
-    /// Synchronous dispatch for the read-only fs tools (the git ones stay
-    /// async). Keeps the fs tests free of a runtime.
+    /// Synchronous dispatch for the fs tools (the git ones stay async).
+    /// Keeps the fs tests free of a runtime.
     fn execute_block(root: &Path, name: &str, args: serde_json::Value) -> ToolExec {
         match name {
             "read_file" => read_file(root, &args),
             "list_dir" => list_dir(root, &args),
             "search" => search(root, &args),
+            "write_file" => write_file(root, &args),
+            "edit_file" => edit_file(root, &args),
             other => unreachable!("test used async tool {other}"),
         }
+    }
+
+    // ---- write tools ----
+
+    #[test]
+    fn write_file_creates_and_updates_within_root() {
+        let root = tmp("write");
+        let out = execute_block(
+            &root,
+            "write_file",
+            serde_json::json!({ "path": "src/new.rs", "content": "fn main() {}\n" }),
+        );
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.starts_with("created"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/new.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+        let out = execute_block(
+            &root,
+            "write_file",
+            serde_json::json!({ "path": "src/new.rs", "content": "// v2\n" }),
+        );
+        assert!(out.ok);
+        assert!(out.content.starts_with("updated"));
+    }
+
+    #[test]
+    fn write_file_rejects_escapes_and_oversized_content() {
+        let root = tmp("write-esc");
+        let out = execute_block(
+            &root,
+            "write_file",
+            serde_json::json!({ "path": "../escaped.rs", "content": "x" }),
+        );
+        assert!(!out.ok);
+        let out = execute_block(
+            &root,
+            "write_file",
+            serde_json::json!({ "path": "big.txt", "content": "x".repeat(WRITE_BYTE_CAP + 1) }),
+        );
+        assert!(!out.ok);
+        assert!(out.content.contains("too large"));
+    }
+
+    #[test]
+    fn edit_file_replaces_unique_text() {
+        let root = tmp("edit");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() {\n    println!(\"old\");\n}\n",
+        )
+        .unwrap();
+        let out = execute_block(
+            &root,
+            "edit_file",
+            serde_json::json!({
+                "path": "src/main.rs",
+                "old_text": "println!(\"old\");",
+                "new_text": "println!(\"new\");",
+            }),
+        );
+        assert!(out.ok, "{}", out.content);
+        let text = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
+        assert!(text.contains("new"));
+        assert!(!text.contains("old"));
+    }
+
+    #[test]
+    fn edit_file_requires_unique_match_unless_replace_all() {
+        let root = tmp("edit-amb");
+        std::fs::write(root.join("a.txt"), "aa aa\n").unwrap();
+        let out = execute_block(
+            &root,
+            "edit_file",
+            serde_json::json!({ "path": "a.txt", "old_text": "aa", "new_text": "b" }),
+        );
+        assert!(!out.ok);
+        assert!(out.content.contains("2 times"));
+        let out = execute_block(
+            &root,
+            "edit_file",
+            serde_json::json!({
+                "path": "a.txt",
+                "old_text": "aa",
+                "new_text": "b",
+                "replace_all": true,
+            }),
+        );
+        assert!(out.ok);
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "b b\n");
+    }
+
+    #[test]
+    fn is_write_tool_flags_only_the_write_tools() {
+        assert!(is_write_tool("write_file"));
+        assert!(is_write_tool("edit_file"));
+        assert!(!is_write_tool("read_file"));
+        assert!(!is_write_tool("git_status"));
     }
 }
