@@ -355,6 +355,12 @@ pub async fn chat_completions(
             "invalid_request_error",
         );
     }
+    // Ciel extension: `agent: true` runs the turn through the agent loop —
+    // the assistant answers directly or works in the repo with its tools,
+    // all on one stream (see `agent::agent_chat`).
+    if req.agent.unwrap_or(false) {
+        return crate::agent::agent_chat(state, req).await;
+    }
     let mut messages = match build_messages(&req.messages) {
         Ok(m) => m,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),

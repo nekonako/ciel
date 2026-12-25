@@ -110,17 +110,40 @@ fn build_messages(opts: &ChatOptions, user_text: &str) -> Vec<Value> {
 /// Send `messages` and render the streamed reply to stdout. Returns the full
 /// reply text. Decoration (the model/ctx header) is the caller's business —
 /// `one_shot` prints it to stderr when not quiet.
+///
+/// Chat turns run through the agent loop (`agent: true`): the assistant
+/// answers directly or works in the repo with its tools — tool activity
+/// renders inline in the same stream, Claude-style. No separate command.
 async fn stream_reply(
     client: &Client,
     opts: &ChatOptions,
     model: Option<&str>,
     messages: &[Value],
 ) -> Result<String> {
+    // The agent persona lives server-side; don't mix the plain-chat default
+    // system prompt into it. An explicit --system still applies.
+    let msgs: Vec<Value> = if opts.system.is_none() {
+        messages
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+            .cloned()
+            .collect()
+    } else {
+        messages.to_vec()
+    };
+
     let mut body = json!({
-        "messages": messages,
+        "messages": msgs,
         "stream": opts.stream,
         "stream_options": { "include_usage": true },
+        // Chat = agent: the model may inspect (and later edit) the repo
+        // mid-conversation; activity frames render inline below.
+        "agent": true,
     });
+    // The agent works in whatever directory the user is chatting from.
+    if let Ok(dir) = std::env::current_dir() {
+        body["cwd"] = json!(dir.to_string_lossy());
+    }
     // A `provider/model-id` model routes the request to a remote provider;
     // plain local names are ignored by the server's router.
     if let Some(m) = model {
@@ -159,9 +182,26 @@ async fn stream_reply(
     // first token is in flight, then live Markdown redraw. Piped output keeps
     // the plain streaming path so scripts never see escape codes.
     let pretty = std::io::stdout().is_terminal();
-    let mut renderer = pretty.then(render::Stream::new);
+    // Prose arrives in segments — the model may think out loud between tool
+    // calls — and each segment gets its own renderer so activity lines below
+    // never collide with a stale cursor (same treatment as `ciel agent`).
+    let mut segment = String::new();
+    let mut seg_render: Option<render::Stream> = None;
     let mut spinner = pretty.then(render::Spinner::new);
     let mut first_token = false;
+    // Run id from the agent's `run_start` frame, for Ctrl-C cancellation.
+    let mut run_id: Option<String> = None;
+    let mut steps = 0u64;
+    let mut finish = String::new();
+    // Activity decoration goes to stderr when piped, so scripts reading
+    // stdout get the answer alone; a tty sees everything on stdout.
+    let act = |line: String| {
+        if pretty {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(80));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -182,48 +222,147 @@ async fn stream_reply(
                 break;
             }
         };
-        match event {
-            ServerEvent::Data(v) => {
-                if let Some(text) = v
-                    .pointer("/choices/0/delta/content")
-                    .and_then(Value::as_str)
-                {
-                    if !first_token {
-                        first_token = true;
-                        if let Some(sp) = &mut spinner {
-                            sp.stop();
+        let ServerEvent::Data(v) = event else { break };
+
+        // Agent activity frames ride the same stream as the text chunks.
+        if v.get("ciel").and_then(Value::as_str) == Some("agent") {
+            match v.get("type").and_then(Value::as_str).unwrap_or_default() {
+                "run_start" => {
+                    run_id = v.get("id").and_then(Value::as_str).map(str::to_string);
+                }
+                "tool_call" | "awaiting_approval" => {
+                    if let Some(sp) = &mut spinner {
+                        sp.stop();
+                    }
+                    first_token = true;
+                    // Prose before a tool call is the model thinking out loud.
+                    crate::agent::flush_segment(&mut segment, seg_render.as_mut(), pretty).await?;
+                    seg_render = None;
+                    let name = v.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let args = v.get("arguments").cloned().unwrap_or(json!({}));
+                    act(format!(
+                        "  {} {} {}",
+                        colors::primary("\u{2699}"),
+                        colors::strong(name),
+                        colors::faint(&crate::agent::compact_args(&args))
+                    ));
+                    if v.get("type").and_then(Value::as_str) == Some("awaiting_approval") {
+                        if let Some(id) = run_id.clone() {
+                            match crate::agent::prompt_approval(&id, client, pretty).await? {
+                                crate::agent::GateAnswer::Interrupted => {
+                                    cancelled = true;
+                                    break;
+                                }
+                                crate::agent::GateAnswer::Decided => {}
+                            }
                         }
                     }
-                    reply.push_str(text);
-                    if let Some(r) = &mut renderer {
-                        r.update(&reply)?;
-                    } else {
-                        print!("{text}");
-                        std::io::stdout().flush()?;
+                }
+                "approval" => {
+                    let approved = v.get("approved").and_then(Value::as_bool).unwrap_or(false);
+                    if !approved {
+                        act(format!("  {} {}", colors::danger("\u{2717}"), "denied"));
                     }
                 }
-                if let Some(tokens) = v
-                    .pointer("/usage/completion_tokens")
-                    .and_then(Value::as_u64)
-                {
-                    usage = Some(tokens);
+                "tool_result" => {
+                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    let ms = v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+                    let content = v.get("content").and_then(Value::as_str).unwrap_or("");
+                    let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                    if ok {
+                        act(format!(
+                            "  {} {}{}",
+                            colors::success("\u{2713}"),
+                            colors::muted(&crate::agent::one_line(content, 100)),
+                            if truncated {
+                                colors::faint(" (truncated)")
+                            } else {
+                                colors::faint(&format!(" \u{b7} {ms}ms"))
+                            }
+                        ));
+                    } else {
+                        act(format!(
+                            "  {} {} {}",
+                            colors::danger("\u{2717}"),
+                            colors::muted(&crate::agent::one_line(content, 100)),
+                            colors::faint(&format!("{ms}ms"))
+                        ));
+                    }
+                }
+                "error" => {
+                    if let Some(sp) = &mut spinner {
+                        sp.stop();
+                    }
+                    let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+                    act(format!("  {} {msg}", colors::danger("\u{2717}")));
+                }
+                "done" => {
+                    steps = v.get("steps").and_then(Value::as_u64).unwrap_or(0);
+                    finish = v.get("finish").and_then(Value::as_str).unwrap_or("").to_string();
+                }
+                _ => {} // forward-compatible: ignore unknown agent events
+            }
+            continue;
+        }
+
+        // Ordinary chat chunk: prose (the first segment, or a later one).
+        if let Some(text) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+            if !first_token {
+                first_token = true;
+                if let Some(sp) = &mut spinner {
+                    sp.stop();
                 }
             }
-            ServerEvent::Done => break,
+            reply.push_str(text);
+            segment.push_str(text);
+            if let Some(r) = &mut seg_render {
+                r.update(&segment)?;
+            } else if pretty {
+                let mut s = render::Stream::new();
+                s.update(&segment)?;
+                seg_render = Some(s);
+            } else {
+                print!("{text}");
+                std::io::stdout().flush()?;
+            }
+        }
+        if let Some(tokens) = v
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+        {
+            usage = Some(tokens);
         }
     }
 
+    // End the last prose segment (the final answer when tools were used).
+    crate::agent::flush_segment(&mut segment, seg_render.as_mut(), pretty).await?;
     std::io::stdout().flush()?;
     if cancelled {
-        println!("\n{}", paint(colors::DANGER, "(cancelled)"));
-    } else {
-        if let Some(r) = &mut renderer {
-            r.finish(&reply)?;
-        } else {
-            println!();
+        // Stop the server-side run too, not just our own view of it.
+        if let Some(id) = run_id {
+            let _ = client.agent_cancel(&id).await; // best-effort
         }
-        let elapsed = started.elapsed().as_secs_f64().max(0.001);
-        let stats = match usage {
+        println!("\n{}", paint(colors::DANGER, "(cancelled)"));
+        return Ok(reply);
+    }
+    if !pretty && !reply.trim().is_empty() {
+        println!(); // the streamed text had no trailing newline
+    }
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let note = match finish.as_str() {
+        "max_steps" => format!("  {}", paint(colors::DANGER, "step budget reached")),
+        "canceled" => format!("  {}", paint(colors::DANGER, "canceled")),
+        _ => String::new(),
+    };
+    let stats = if steps > 0 {
+        format!(
+            "{} {} steps · {:.1}s{note}",
+            paint(colors::FAINT, "—"),
+            steps,
+            elapsed
+        )
+    } else {
+        match usage {
             Some(tokens) => format!(
                 "{} {:.1}s · {:.0} tok/s",
                 paint(colors::FAINT, "—"),
@@ -231,9 +370,9 @@ async fn stream_reply(
                 tokens as f64 / elapsed
             ),
             None => format!("{} {:.1}s", paint(colors::FAINT, "—"), elapsed),
-        };
-        eprintln!("{stats}");
-    }
+        }
+    };
+    eprintln!("{stats}");
     Ok(reply)
 }
 /// Interactive chat session.
@@ -405,7 +544,7 @@ async fn handle_slash(
                 ("/help", "show this help"),
                 ("/clear", "reset the conversation and clear the screen"),
                 ("/model [model]", "show, load, or select a remote model"),
-                ("/agent <task>", "run a coding-agent task with tool activity"),
+                ("/agent <task>", "run a longer coding-agent task (chat already has repo tools)"),
                 ("/save [path]", "save the transcript as Markdown"),
                 ("/stats", "conversation statistics"),
                 ("/quit", "leave (also Ctrl-D)"),

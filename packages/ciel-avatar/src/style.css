@@ -71,6 +71,8 @@ input[type="range"] { width: 100%; accent-color: #C5A477; }
 .chat-text { white-space: pre-wrap; word-break: break-word; color: #D0C3B7; }
 .chat-user .chat-text { color: #E9DCCB; }
 .chat-error .chat-text { color: #B88991; }
+/* Inline agent activity (tool calls, results) — quieter than chat text. */
+.chat-act .chat-text { color: #8A7F76; font-size: 11px; }
 #chat-form { display: flex; gap: 6px; margin-bottom: 8px; }
 #chat-input {
   flex: 1;

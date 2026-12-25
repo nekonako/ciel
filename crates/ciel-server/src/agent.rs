@@ -59,10 +59,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::api::{
-    SharedState, clamp_max_tokens, error_response, parse_json, parse_tool_call, request_id, sse,
-    tool_call_id, tool_manifest,
+    SharedState, clamp_max_tokens, error_response, now, parse_json, parse_tool_call, request_id,
+    sse, tool_call_id, tool_manifest,
 };
-use crate::openai::{ToolDef, ToolFunctionDef};
+use crate::openai::{
+    ChatChoice, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessageResp,
+    ChunkChoice, ChunkDelta, ToolDef, ToolFunctionDef, Usage,
+};
 use crate::providers::Resolved;
 use crate::sessions::SessionTurn;
 
@@ -88,6 +91,15 @@ You are Ciel, a coding agent working in the user's repository.
 Investigate before answering: use the tools to read files, list directories and search the codebase instead of guessing.
 Call one tool at a time and keep arguments precise.
 When you have the final answer, reply in plain prose — no JSON envelope.";
+
+/// Chat turns that run through the agent loop get an assistant-first persona:
+/// the repo tools are there when the question needs them, invisible otherwise.
+const CHAT_SYSTEM_PROMPT: &str = "\
+You are Ciel, the user's assistant.
+You have tools to inspect the user's repository — read files, list directories, search the codebase, check git state.
+Use them whenever a question involves files or code; answer directly otherwise and never invent file contents.
+Call one tool at a time and keep arguments precise.
+When you have the answer, reply in plain prose — no JSON envelope.";
 
 // ---------- request ----------
 
@@ -129,6 +141,9 @@ struct RunConfig {
     auto_approve: bool,
     /// `(session id, history budget)` — recorded on a final answer.
     session: Option<(String, usize)>,
+    /// Chat turns (`agent: true` on a chat completion) get the assistant
+    /// persona instead of the coding-agent prompt.
+    chat_mode: bool,
 }
 
 fn clamp_steps(n: Option<usize>) -> usize {
@@ -779,6 +794,7 @@ pub async fn agent_run(State(state): State<SharedState>, bytes: axum::body::Byte
         temperature,
         auto_approve,
         session,
+        chat_mode: false,
     };
     let id = request_id();
     let cancel_rx = state.runs.start(&id);
@@ -848,6 +864,232 @@ pub async fn cancel_run(
     axum::Json(serde_json::json!({ "ok": true, "was_running": was_running })).into_response()
 }
 
+// ---------- chat-as-agent ----------
+
+/// One SSE frame for an agent chat turn: activity events keep their agent
+/// shape plus the `"ciel": "agent"` tag so clients can tell them apart from
+/// chat chunks riding the same stream.
+fn agent_frame_sse(ev: &AgentEvent) -> String {
+    let mut v = serde_json::to_value(ev).unwrap_or_else(|_| serde_json::json!({"type": "error"}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("ciel".to_string(), serde_json::json!("agent"));
+    }
+    sse(&v.to_string())
+}
+
+/// One SSE frame carrying a text delta as an ordinary OpenAI chunk, so
+/// existing chat clients render agent replies without any changes.
+fn text_chunk_sse(
+    id: &str,
+    created: i64,
+    model: &str,
+    role: Option<&'static str>,
+    text: &str,
+) -> String {
+    let chunk = ChatCompletionChunk {
+        id: id.to_string(),
+        object: "chat.completion.chunk",
+        created,
+        model: model.to_string(),
+        choices: vec![ChunkChoice {
+            index: 0,
+            delta: ChunkDelta {
+                role,
+                content: Some(text.to_string()),
+                tool_calls: None,
+            },
+            finish_reason: None,
+        }],
+        usage: None,
+    };
+    sse(&serde_json::to_string(&chunk).unwrap())
+}
+
+/// `POST /v1/chat/completions` with the Ciel `agent: true` extension: the
+/// turn runs through the agent loop, so the assistant can inspect the repo
+/// (and, with Phase C write tools, edit it) instead of handing tool calls
+/// back to the client. One conversation, Claude-style — no separate agent
+/// command to remember.
+///
+/// The wire format stays a chat completion: prose arrives as ordinary OpenAI
+/// chunks, and tool activity rides the same stream as frames tagged
+/// `"ciel": "agent"`. Ciel clients (CLI, avatar page) render those inline.
+/// Approvals and cancellation reuse the run machinery
+/// (`/v1/agent/runs/*`), and a non-empty `session` records the exchange like
+/// any other chat turn.
+pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Response {
+    // The task is the last user message; earlier messages are history the
+    // session store (when present) or the client already owns.
+    let task = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let Some(task) = task else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "`messages` must contain a user message",
+            "invalid_request_error",
+        );
+    };
+    let system = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "system")
+        .map(|m| m.content.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Working root for the file tools — same rules as a dedicated run.
+    let cwd = match req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => match Path::new(c).canonicalize() {
+            Ok(p) if p.is_dir() => p,
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("`cwd` is not an existing directory: {c}"),
+                    "invalid_request_error",
+                )
+            }
+        },
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+
+    // Model routing — identical to `agent_run`: an explicit (or configured
+    // default) remote model drives the loop, otherwise the local engine.
+    let status = state.engine.status().await;
+    let model_req = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let remote = match model_req {
+        Some(m) => state.providers.resolve(m).await,
+        None if !state.providers.is_empty() => match &status {
+            Ok(s) if !s.loaded => state.providers.resolve_default().await,
+            _ => None,
+        },
+        None => None,
+    };
+    let (model_label, n_ctx) = match (&remote, &status) {
+        (Some(res), _) => (format!("{}/{}", res.provider, res.model_id), 8192),
+        (None, Ok(s)) if s.loaded => (
+            s.model_name.clone().unwrap_or_else(|| "ciel-local".to_string()),
+            s.n_ctx,
+        ),
+        (None, Ok(_)) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no model loaded",
+                "server_error",
+            )
+        }
+        (None, Err(e)) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &e.to_string(),
+                "server_error",
+            )
+        }
+    };
+
+    let session = req
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| (id.to_string(), (n_ctx / 2).max(512) as usize));
+
+    let cfg = RunConfig {
+        task,
+        system,
+        cwd,
+        n_ctx,
+        max_steps: clamp_steps(None),
+        temperature: req.temperature.unwrap_or(0.3).clamp(0.0, 2.0),
+        // Phase A tools are read-only; Phase C flips the approval policy for
+        // write tools without touching any client.
+        auto_approve: true,
+        session,
+        chat_mode: true,
+    };
+
+    let id = request_id();
+    let cancel_rx = state.runs.start(&id);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
+    tokio::spawn(run_agent(
+        state.clone(),
+        id.clone(),
+        model_label.clone(),
+        cfg,
+        remote,
+        cancel_rx,
+        ev_tx,
+    ));
+
+    let created = now();
+
+    // Non-streaming: buffer the whole answer into one completion.
+    if req.stream == Some(false) {
+        let mut text = String::new();
+        let mut err: Option<String> = None;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                AgentEvent::Text { text: t } => text.push_str(&t),
+                AgentEvent::Error { message } => err = Some(message),
+                _ => {}
+            }
+        }
+        if let Some(m) = err {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &m, "server_error");
+        }
+        return axum::Json(ChatCompletionResponse {
+            id: request_id(),
+            object: "chat.completion",
+            created,
+            model: model_label,
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatMessageResp {
+                    role: "assistant",
+                    content: Some(text),
+                    tool_calls: None,
+                },
+                finish_reason: "stop",
+            }],
+            usage: Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            },
+        })
+        .into_response();
+    }
+
+    // Streaming: text deltas become ordinary OpenAI chunks; activity frames
+    // keep the agent-event shape plus the `ciel` tag.
+    let chunk_id = request_id();
+    let mut first = true;
+    let stream = ReceiverStream::new(ev_rx)
+        .map(move |ev| {
+            let frame = match ev {
+                AgentEvent::Text { text } => {
+                    let role = if first { Some("assistant") } else { None };
+                    first = false;
+                    text_chunk_sse(&chunk_id, created, &model_label, role, &text)
+                }
+                other => agent_frame_sse(&other),
+            };
+            Ok::<String, axum::BoxError>(frame)
+        })
+        .chain(futures_util::stream::iter(vec![Ok::<String, axum::BoxError>(
+            "data: [DONE]\n\n".to_string(),
+        )]));
+    (
+        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 // ---------- the loop ----------
 
 async fn run_agent(
@@ -883,7 +1125,11 @@ async fn run_agent(
     }
 
     // ---- initial conversation ----
-    let mut system = String::from(AGENT_SYSTEM_PROMPT);
+    let mut system = String::from(if cfg.chat_mode {
+        CHAT_SYSTEM_PROMPT
+    } else {
+        AGENT_SYSTEM_PROMPT
+    });
     if let Some(extra) = cfg.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         system.push_str("\n\nAdditional instructions:\n");
         system.push_str(extra);
@@ -1553,6 +1799,33 @@ mod tests {
 
         let bad = serde_json::from_str::<AgentRunRequest>(r#"{"nope":1}"#);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn agent_frame_tags_ciel_and_keeps_type() {
+        let ev = AgentEvent::ToolCall {
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "Cargo.toml"}),
+        };
+        let frame = agent_frame_sse(&ev);
+        assert!(frame.starts_with("data: "));
+        let v: serde_json::Value =
+            serde_json::from_str(frame.trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(v["ciel"], "agent");
+        assert_eq!(v["type"], "tool_call");
+        assert_eq!(v["name"], "read_file");
+    }
+
+    #[test]
+    fn text_chunk_is_plain_openai_delta() {
+        let frame = text_chunk_sse("chatcmpl-1", 0, "test/model", Some("assistant"), "hi");
+        let v: serde_json::Value =
+            serde_json::from_str(frame.trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(v["object"], "chat.completion.chunk");
+        assert_eq!(v["choices"][0]["delta"]["content"], "hi");
+        assert_eq!(v["choices"][0]["delta"]["role"], "assistant");
+        // No `ciel` tag: chat clients read this as ordinary prose.
+        assert!(v.get("ciel").is_none());
     }
 
     /// Synchronous dispatch for the read-only fs tools (the git ones stay

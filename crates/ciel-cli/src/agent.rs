@@ -242,7 +242,7 @@ pub async fn run_task(client: &Client, opts: &AgentOptions, task: &str) -> Resul
 }
 
 /// End the current prose segment: finish its renderer (tty) or just newline.
-async fn flush_segment(
+pub(crate) async fn flush_segment(
     segment: &mut String,
     stream: Option<&mut render::Stream>,
     pretty: bool,
@@ -264,7 +264,7 @@ async fn flush_segment(
 }
 
 /// Outcome of an approval prompt.
-enum GateAnswer {
+pub(crate) enum GateAnswer {
     /// The user answered the gate.
     Decided,
     /// Ctrl-C arrived while the prompt was open: cancel the whole run.
@@ -273,7 +273,11 @@ enum GateAnswer {
 
 /// Ask the user about a pending approval gate; answers via the approve API.
 /// Ctrl-C cancels the run instead of answering.
-async fn prompt_approval(id: &str, client: &Client, pretty: bool) -> Result<GateAnswer> {
+pub(crate) async fn prompt_approval(
+    id: &str,
+    client: &Client,
+    pretty: bool,
+) -> Result<GateAnswer> {
     if !pretty {
         // Piped stdin cannot ask: deny so the loop can wrap up cleanly.
         let _ = client.agent_approve(id, false).await;
@@ -311,7 +315,7 @@ async fn prompt_approval(id: &str, client: &Client, pretty: bool) -> Result<Gate
 
 /// `key=value` pairs, values shortened to one line — what Claude Code shows
 /// next to a tool name.
-fn compact_args(args: &Value) -> String {
+pub(crate) fn compact_args(args: &Value) -> String {
     let Some(obj) = args.as_object() else {
         return args.to_string();
     };
@@ -328,7 +332,7 @@ fn compact_args(args: &Value) -> String {
 }
 
 /// First non-empty line of `s`, cut to `cap` chars with an ellipsis.
-fn one_line(s: &str, cap: usize) -> String {
+pub(crate) fn one_line(s: &str, cap: usize) -> String {
     let first = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if first.chars().count() <= cap {
         return first.to_string();

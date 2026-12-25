@@ -51,6 +51,15 @@ pub struct ChatCompletionRequest {
     /// `{"function": {"name": "..."}}` to force a specific tool.
     #[serde(default)]
     pub tool_choice: Option<ToolChoice>,
+    /// Ciel extension: run this chat turn through the agent loop — the model
+    /// gets the built-in repo tools and may call them mid-conversation. Prose
+    /// still arrives as ordinary OpenAI chunks; tool activity rides the same
+    /// stream as frames tagged `"ciel": "agent"` (see `agent::agent_chat`).
+    #[serde(default)]
+    pub agent: Option<bool>,
+    /// Ciel extension: working root for the agent tools (default: server cwd).
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 impl ChatCompletionRequest {

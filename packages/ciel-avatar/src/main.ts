@@ -359,6 +359,9 @@ async function boot(): Promise<void> {
           messages: [{ role: "user", content: text }],
           session: sessionId,
           stream: true,
+          // Chat runs through the agent loop: the assistant may inspect the
+          // repo mid-conversation; activity renders inline like the CLI.
+          agent: true,
         }),
       });
       if (!res.ok || !res.body) throw new Error(`server returned ${res.status}`);
@@ -380,8 +383,18 @@ async function boot(): Promise<void> {
             if (!data || data === "[DONE]") continue;
             try {
               const j = JSON.parse(data) as {
+                ciel?: string;
+                type?: string;
+                name?: string;
+                ok?: boolean;
+                content?: string;
+                message?: string;
                 choices?: { delta?: { content?: string } }[];
               };
+              if (j.ciel === "agent") {
+                agentActivity(j);
+                continue;
+              }
               const d = j.choices?.[0]?.delta?.content;
               if (d) {
                 acc += d;
@@ -398,6 +411,56 @@ async function boot(): Promise<void> {
       body.parentElement?.classList.add("chat-error");
     } finally {
       setTypedSpeaking(false);
+    }
+  }
+
+  /** One inline line of agent activity from the chat-as-agent loop. */
+  function actLine(text: string): void {
+    const line = document.createElement("div");
+    line.className = "chat-line chat-act";
+    const span = document.createElement("span");
+    span.className = "chat-text";
+    span.textContent = text;
+    line.appendChild(span);
+    chatLog.appendChild(line);
+    chatLog.scrollTop = chatLog.scrollHeight;
+  }
+
+  /** First non-empty line, cut to ~90 chars — same rule as the CLI. */
+  function oneLine(s: string): string {
+    const first = s.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "";
+    return first.length > 90 ? `${first.slice(0, 89)}…` : first;
+  }
+
+  /** Agent activity frames riding the chat stream: render inline. */
+  function agentActivity(j: Record<string, unknown>): void {
+    switch (j.type) {
+      case "run_start":
+        chatStatus.textContent = "page: working";
+        break;
+      case "tool_call":
+      case "awaiting_approval": {
+        const name = typeof j.name === "string" ? j.name : "tool";
+        plexus.setActivity("thinking");
+        chatStatus.textContent = `page: ${name}`;
+        actLine(`⚙ ${name}`);
+        break;
+      }
+      case "tool_result": {
+        const ok = j.ok !== false;
+        const text = oneLine(String(j.content ?? ""));
+        actLine(ok ? `✓ ${text}` : `✗ ${text}`);
+        break;
+      }
+      case "error":
+        actLine(`✗ ${String(j.message ?? "error")}`);
+        break;
+      case "done":
+        if (plexus.currentActivity === "thinking") plexus.setActivity("neutral");
+        chatStatus.textContent = "";
+        break;
+      default:
+        break;
     }
   }
 }
