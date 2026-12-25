@@ -186,8 +186,13 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
     let history_path = history_path();
     let _ = rl.load_history(&history_path);
 
-    let mut model = client.health().await.ok().and_then(|h| h.model);
-    print_banner(client.base(), model.as_deref());
+    let health = client.health().await.ok();
+    let mut model = health.as_ref().and_then(|h| h.model.clone());
+    print_banner(
+        client.base(),
+        model.as_deref(),
+        health.as_ref().map(|h| h.n_ctx),
+    );
 
     // Preferred model from config: load it when nothing is served yet.
     if model.is_none() {
@@ -368,20 +373,57 @@ async fn handle_slash(
             Ok(SlashAction::Continue)
         }
         "/model" => match rest.first() {
+            // No args: show the current model, then open the interactive
+            // picker (fzf when available, numbered menu otherwise) and load
+            // whatever is chosen — same picker as `ciel pick-model`.
             None => {
                 match client.health().await {
-                    Ok(h) => match h.model {
+                    Ok(h) => match &h.model {
                         Some(m) => println!(
-                            "  {} {}",
+                            "  {} {} (ctx {})",
                             colors::muted("current model"),
-                            colors::strong(&m)
+                            colors::strong(m),
+                            h.n_ctx
                         ),
                         None => println!(
-                            "  {} nothing loaded — usage: /model <file>",
+                            "  {} nothing loaded",
                             colors::muted("current model")
                         ),
                     },
-                    Err(e) => println!("  {} {e}", colors::danger("✗")),
+                    Err(e) => {
+                        println!("  {} {e}", colors::danger("✗"));
+                        return Ok(SlashAction::Continue);
+                    }
+                }
+                let dir = crate::assistant::repo_root()
+                    .map(|r| r.join("models"))
+                    .unwrap_or_else(|_| std::path::PathBuf::from("models"));
+                let current = client.health().await.ok().and_then(|h| h.model);
+                match crate::picker::pick(
+                    &dir,
+                    current.as_deref().map(std::path::Path::new),
+                    crate::picker::Mode::Auto,
+                ) {
+                    Ok(path) => {
+                        let name = path.display().to_string();
+                        match client.load(&name).await {
+                            Ok(v) => {
+                                let loaded = v
+                                    .get("model")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&name)
+                                    .to_string();
+                                println!(
+                                    "  {} loaded {}",
+                                    colors::success("✓"),
+                                    colors::strong(&loaded)
+                                );
+                                return Ok(SlashAction::Model(loaded));
+                            }
+                            Err(e) => println!("  {} {e}", colors::danger("✗")),
+                        }
+                    }
+                    Err(e) => println!("  {} {e:#}", colors::danger("✗")),
                 }
                 Ok(SlashAction::Continue)
             }
@@ -413,24 +455,43 @@ async fn handle_slash(
     }
 }
 
-/// Print the welcome banner of an interactive session.
-fn print_banner(url: &str, model: Option<&str>) {
+/// Print the welcome banner of an interactive session: one status line for
+/// the server and the loaded model, plus the next actions when nothing is
+/// loaded yet. The shared-session note sells the app's best feature.
+fn print_banner(url: &str, model: Option<&str>, n_ctx: Option<u64>) {
     println!();
     println!(
         "  {}  {} — terminal chat for local models",
         colors::primary("✦"),
         colors::strong("ciel")
     );
-    println!("  {} {}", colors::faint("server"), colors::muted(url));
+    println!(
+        "  {} {} {}",
+        colors::faint("server"),
+        colors::success("✓"),
+        colors::muted(url)
+    );
     match model {
-        Some(m) => println!("  {} {}", colors::faint("model"), colors::strong(m)),
+        Some(m) => match n_ctx {
+            Some(ctx) => println!(
+                "  {} {} {}",
+                colors::faint("model "),
+                colors::strong(m),
+                colors::muted(&format!("(ctx {ctx})"))
+            ),
+            None => println!("  {} {}", colors::faint("model "), colors::strong(m)),
+        },
         None => println!(
-            "  {} {} (nothing loaded yet — {}",
-            colors::faint("model"),
-            colors::danger("—"),
-            colors::muted("/model <file>, or `ciel pull` then load")
+            "  {} {} — {}",
+            colors::faint("model "),
+            colors::danger("nothing loaded"),
+            colors::muted("`/model` to pick one · `ciel pull` to download one")
         ),
     }
+    println!(
+        "  {}",
+        colors::faint("this session is shared with voice + the avatar page")
+    );
     println!("  {}", colors::faint("/help for commands · Ctrl-D to quit"));
     println!();
 }

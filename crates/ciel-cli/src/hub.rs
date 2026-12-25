@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use std::io::IsTerminal as _;
 
 use crate::{
     client::{Client, DownloadEvent},
@@ -82,15 +83,20 @@ async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
         .context("decoding Hugging Face API response")
 }
 
-/// Search GGUF models by free text, one page at a time (trending first).
-pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
+/// Search GGUF models by free text (trending first), one page of results.
+async fn search_models(query: Option<&str>, page: u32) -> Result<Vec<HubModel>> {
     let limit = 18u32;
     let skip = page.saturating_sub(1) * limit;
     let mut url = format!("{HF_API}/models?library=gguf&sort=downloads&limit={limit}&skip={skip}");
     if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
         url.push_str(&format!("&search={}", url_encode(q)));
     }
-    let models: Vec<HubModel> = get_json(&url).await?;
+    get_json(&url).await
+}
+
+/// Search GGUF models by free text, one page at a time (trending first).
+pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
+    let models = search_models(query, page).await?;
     if models.is_empty() {
         println!(
             "No GGUF models found{}.",
@@ -101,7 +107,28 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
         );
         return Ok(());
     }
+    print_models(&models);
+    let limit = 18u32;
+    let hint = if models.len() as u32 == limit {
+        format!(
+            "{} — next page: `ciel hub --page {}`",
+            colors::faint("more results"),
+            page + 1
+        )
+    } else {
+        colors::faint("end of results")
+    };
+    println!("\n  {hint}");
+    println!(
+        "  {}",
+        colors::faint("inspect a repo's files with `ciel files <repo>`")
+    );
+    Ok(())
+}
 
+/// Print a page of search results as the aligned REPO / DOWNLOADS / LIKES
+/// table used by `ciel hub`.
+fn print_models(models: &[HubModel]) {
     // REPO column: as wide as the longest name on the page, capped at 46,
     // so every row lines up under the header.
     const REPO_MAX: usize = 46;
@@ -118,7 +145,7 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
         colors::muted(&colors::right("DOWNLOADS", 10)),
         colors::muted(&colors::right("LIKES", 7))
     );
-    for m in &models {
+    for m in models {
         let tags: Vec<&str> = m
             .tags
             .iter()
@@ -137,21 +164,6 @@ pub async fn search(query: Option<&str>, page: u32) -> Result<()> {
             colors::faint(&tags.join(", ")),
         );
     }
-    let hint = if models.len() as u32 == limit {
-        format!(
-            "{} — next page: `ciel hub --page {}`",
-            colors::faint("more results"),
-            page + 1
-        )
-    } else {
-        colors::faint("end of results")
-    };
-    println!("\n  {hint}");
-    println!(
-        "  {}",
-        colors::faint("inspect a repo's files with `ciel files <repo>`")
-    );
-    Ok(())
 }
 
 /// List the GGUF files of one repo (tree API, recursive).
@@ -260,18 +272,107 @@ pub async fn pull(client: &Client, repo_arg: &str, file: Option<&str>) -> Result
         );
         return Ok(());
     }
+    pull_repo(client, &repo, file).await
+}
+
+/// The heart of `ciel pull`: pick the file when needed, download through the
+/// server, then load the fresh model so chat works immediately.
+async fn pull_repo(client: &Client, repo: &str, file: Option<String>) -> Result<()> {
     let file = match file {
-        Some(f) => f.to_string(),
+        Some(f) => f,
         None => {
-            let list = list_repo_gguf(&repo).await?;
+            let list = list_repo_gguf(repo).await?;
             match list.len() {
                 0 => bail!("no .gguf files found in {repo}"),
                 1 => list[0].0.clone(),
-                _ => choose_file(&repo, &list)?,
+                _ => choose_file(repo, &list)?,
             }
         }
     };
-    download(client, &repo, &file).await
+    match download(client, repo, &file).await? {
+        Some(path) => {
+            load_after_download(client, &path).await;
+            Ok(())
+        }
+        None => Ok(()), // cancelled by the user
+    }
+}
+
+/// `ciel pull` with no arguments — the whole funnel: search -> pick repo ->
+/// pick file (via `pull_repo`) -> download -> load. One vocabulary, zero
+/// knowledge of Makefile variables or HF repository naming.
+pub async fn funnel(client: &Client) -> Result<()> {
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !tty {
+        bail!(
+            "`ciel pull` with no arguments needs a terminal — search with `ciel hub <query>`, then `ciel pull <owner>/<repo> [file.gguf]`"
+        );
+    }
+    println!();
+    println!("  {} {} — guided download", colors::primary("✦"), colors::strong("ciel pull"));
+    print!("  {} ", colors::faint("search Hugging Face (Enter = trending GGUFs):"));
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("reading your search")?;
+    let query = line.trim().to_string();
+    let query_opt = if query.is_empty() { None } else { Some(query.as_str()) };
+
+    let models = search_models(query_opt, 0).await?;
+    if models.is_empty() {
+        println!("  {} try different words.", colors::muted("no GGUF results"));
+        return Ok(());
+    }
+    println!();
+    for (i, m) in models.iter().enumerate() {
+        println!(
+            "    {}. {}  {}  ↓ {}  ♥ {}",
+            i + 1,
+            colors::primary(&truncate(&m.id, 60)),
+            colors::muted(&format!("{:>6}", format_downloads(m.downloads))),
+            colors::muted(&format!("{:>6}", m.likes)),
+            colors::muted(&m.tags.iter().filter(|t| t.starts_with("gguf") || t.starts_with("transformer")).take(1).cloned().collect::<Vec<_>>().join(",")),
+        );
+    }
+    print!("  {} ", colors::faint(&format!("pick [1-{}] or type a repo id:", models.len())));
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("reading your choice")?;
+    let choice = line.trim();
+    let repo = if let Ok(n) = choice.parse::<usize>() {
+        models
+            .get(n.wrapping_sub(1))
+            .map(|m| m.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("{} is not between 1 and {}", n, models.len()))?
+    } else if choice.is_empty() {
+        models[0].id.clone()
+    } else {
+        choice.to_string()
+    };
+    let repo = clean_repo(&repo);
+    println!();
+    pull_repo(client, &repo, None).await
+}
+
+/// Load the freshly downloaded model so the user lands straight in chat.
+async fn load_after_download(client: &Client, path: &str) {
+    match client.load(path).await {
+        Ok(v) => {
+            let name = v
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(path);
+            println!(
+                "  {} loaded {} — start chatting: `ciel chat`",
+                colors::success("✓"),
+                colors::strong(name)
+            );
+        }
+        Err(e) => println!(
+            "  {} on disk; load later with `ciel load {path}` ({e:#})",
+            colors::muted("saved")
+        ),
+    }
 }
 
 /// Interactive file picker; falls back to an explicit error when not a TTY.
@@ -345,7 +446,8 @@ fn choose_file(repo: &str, list: &[(String, u64)]) -> Result<String> {
 }
 
 /// Download `repo/file` through the server, rendering SSE progress.
-async fn download(client: &Client, repo: &str, file: &str) -> Result<()> {
+/// Returns the saved path on completion, or `None` when the user cancels.
+async fn download(client: &Client, repo: &str, file: &str) -> Result<Option<String>> {
     let mut rx = client.download(repo, file).await?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut last_step: u64 = 0;
@@ -365,7 +467,7 @@ async fn download(client: &Client, repo: &str, file: &str) -> Result<()> {
                     "  {}",
                     colors::danger("cancelled — the server keeps the download running")
                 );
-                return Ok(());
+                return Ok(None);
             }
         };
         match ev {
@@ -405,11 +507,7 @@ async fn download(client: &Client, repo: &str, file: &str) -> Result<()> {
                     colors::strong(&d.path),
                     colors::muted(&human_size(d.bytes)),
                 );
-                println!(
-                    "  {}",
-                    colors::faint(&format!("load it with:  ciel load {}", d.path))
-                );
-                return Ok(());
+                return Ok(Some(d.path));
             }
             DownloadEvent::Error(e) => {
                 if tty {

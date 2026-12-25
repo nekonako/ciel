@@ -257,7 +257,7 @@ impl Client {
         if e.is_connect() {
             anyhow!(
                 "cannot reach the ciel server at {} — \n  \
-                 start it with `ciel-server --model <file.gguf>` (or `make serve`), \n  \
+                 start it with `ciel start` (full stack with voice + avatar: `ciel assistant`), \n  \
                  or point this CLI elsewhere: `ciel config set url <URL>` / CIEL_URL",
                 self.base
             )

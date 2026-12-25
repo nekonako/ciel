@@ -15,6 +15,20 @@ is a native client over the OpenAI-compatible API and the server's model-managem
 
 ## Quick start
 
+The `ciel` binary is the single front door — server lifecycle, model
+lifecycle, and chat all live in it:
+
+```bash
+ciel start    # builds if needed, starts the server detached, opens the
+              # model picker when no model is pinned (fzf, or a numbered menu)
+ciel chat     # or just type `ciel` — offers to start the server if none runs,
+              # `ciel pull` (no args) is the guided download funnel
+ciel stop     # graceful; `ciel status` shows pid, model, ctx, VRAM, log path
+```
+
+Under the hood it is a client/server pair; you can also drive the pieces
+directly:
+
 ```bash
 # 1. download a small model (< 1 GB) — any GGUF works
 ./target/debug/ciel-get bartowski/Qwen2.5-0.5B-Instruct-GGUF Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
@@ -74,7 +88,22 @@ ciel unload                  # free the loaded model
 
 ciel hub <query>             # search Hugging Face for GGUF models (--page N)
 ciel files <repo>            # list a repository's GGUF files
+ciel pull                    # guided funnel: search -> pick repo -> pick file
+                             #   -> download -> auto-load
 ciel pull <repo> [file]      # download through the server (omit file to pick)
+
+ciel start [--model F]       # server lifecycle: build if needed, start detached
+                             #   (pidfile + log in run/assistant/server.*)
+ciel stop                    # stop the server `ciel start` spawned
+ciel status                  # running/stopped, pid, model, ctx, VRAM, log tail hint
+ciel pick-model              # interactive picker over the models directory
+                             #   (fzf when available, numbered menu otherwise)
+
+ciel assistant               # the whole stack in one command: server + voice
+                             #   bridge + avatar relay + page
+ciel assistant status|stop   # inspect / stop that stack
+ciel setup voice             # guided voice assets: pick an ASR size with
+                             #   plain-language presets, download, done
 
 ciel config                  # show the effective configuration and its sources
 ciel config set <key> <val>  # url | model | system | temperature | max_tokens

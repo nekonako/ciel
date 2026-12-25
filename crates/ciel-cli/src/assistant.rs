@@ -27,7 +27,7 @@ use crate::picker;
 const MEMBERS: [&str; 4] = ["server", "voice", "relay", "page"];
 
 /// Fallback model when nothing is pinned and there is no terminal to pick.
-const DEFAULT_MODEL: &str = "models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf";
+pub(crate) const DEFAULT_MODEL: &str = "models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf";
 
 #[derive(clap::Args)]
 pub struct StartArgs {
@@ -101,19 +101,19 @@ pub fn repo_root() -> Result<PathBuf> {
 
 // ---------- run-dir bookkeeping ----------
 
-fn run_dir(root: &Path) -> PathBuf {
+pub(crate) fn run_dir(root: &Path) -> PathBuf {
     root.join("run/assistant")
 }
-fn pid_file(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn pid_file(root: &Path, name: &str) -> PathBuf {
     run_dir(root).join(format!("{name}.pid"))
 }
-fn log_file(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn log_file(root: &Path, name: &str) -> PathBuf {
     run_dir(root).join(format!("{name}.log"))
 }
 
 /// True when `pid` exists (stale pidfiles read as not-alive; a recycled pid
 /// is indistinguishable without /proc start-time bookkeeping — fine here).
-fn alive(pid: i32) -> bool {
+pub(crate) fn alive(pid: i32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
@@ -133,7 +133,7 @@ fn signal_group(pid: i32, sig: &str) {
         .status();
 }
 
-fn member_pid(root: &Path, name: &str) -> Option<i32> {
+pub(crate) fn member_pid(root: &Path, name: &str) -> Option<i32> {
     std::fs::read_to_string(pid_file(root, name))
         .ok()?
         .trim()
@@ -142,7 +142,7 @@ fn member_pid(root: &Path, name: &str) -> Option<i32> {
 }
 
 /// TERM the member's process group, wait up to 5s, KILL it, drop the pidfile.
-fn stop_member(root: &Path, name: &str) {
+pub(crate) fn stop_member(root: &Path, name: &str) {
     let Some(pid) = member_pid(root, name) else {
         let _ = std::fs::remove_file(pid_file(root, name));
         return;
@@ -163,7 +163,7 @@ fn stop_member(root: &Path, name: &str) {
     let _ = std::fs::remove_file(pid_file(root, name));
 }
 
-fn start_member(
+pub(crate) fn start_member(
     root: &Path,
     name: &str,
     prog: &str,
@@ -198,7 +198,7 @@ fn start_member(
     Ok(pid)
 }
 
-fn tail_log(root: &Path, name: &str, n: usize) {
+pub(crate) fn tail_log(root: &Path, name: &str, n: usize) {
     let Ok(text) = std::fs::read_to_string(log_file(root, name)) else {
         return;
     };
@@ -215,8 +215,25 @@ fn tail_log(root: &Path, name: &str, n: usize) {
     }
 }
 
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     eprintln!("{} {msg}", colors::faint("[assistant]"));
+}
+
+/// Free VRAM in MiB, if an NVIDIA GPU reports one.
+pub(crate) fn gpu_vram_used_mib() -> Option<u64> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout)
+        .ok()?
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 // ---------- GPU policy ----------
@@ -240,7 +257,7 @@ fn gpu_free_mib() -> Option<u64> {
 /// True when the GPU should stay visible to the server. llama.cpp grabs a
 /// CUDA scratch buffer even at n_gpu_layers=0, so a crowded GPU fails
 /// context creation — the auto policy hides the GPU below the threshold.
-fn gpu_visible(policy: &str, min_free_mib: u64) -> bool {
+pub(crate) fn gpu_visible(policy: &str, min_free_mib: u64) -> bool {
     match policy {
         "0" => false,
         "1" => true,
@@ -283,34 +300,42 @@ fn check_voice_assets(root: &Path, voice_models: &str) -> Result<()> {
     Ok(())
 }
 
+/// Build the server release binary if missing (shared by `ciel assistant`
+/// and `ciel start`).
+pub(crate) fn ensure_server_built(root: &Path, no_build: bool, cpu_build: bool) -> Result<()> {
+    let server = root.join("target/release/ciel-server");
+    if server.exists() {
+        return Ok(());
+    }
+    if no_build {
+        bail!(
+            "{} missing — run `make release` or drop --no-build",
+            server.display()
+        );
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.args(["build", "--release", "-p", "ciel-server"]);
+    if !cpu_build {
+        cmd.args(["--features", "ciel-core/cuda"]);
+    }
+    log("building ciel-server (release) — this can take a while...");
+    let st = cmd
+        .current_dir(root)
+        .status()
+        .context("spawning cargo (server build)")?;
+    if !st.success() {
+        bail!("cargo build failed for ciel-server");
+    }
+    Ok(())
+}
+
 /// Build whatever is missing (server release binary, voice debug binary,
 /// avatar node_modules). Prints progress; inherits cargo/npm output so a
 /// long first build stays visible.
 fn ensure_built(root: &Path, no_build: bool, cpu_build: bool) -> Result<()> {
-    let server = root.join("target/release/ciel-server");
+    ensure_server_built(root, no_build, cpu_build)?;
     let voice = root.join("target/debug/ciel-voice");
 
-    if !server.exists() {
-        if no_build {
-            bail!(
-                "{} missing — run `make release` or drop --no-build",
-                server.display()
-            );
-        }
-        let mut cmd = Command::new("cargo");
-        cmd.args(["build", "--release", "-p", "ciel-server"]);
-        if !cpu_build {
-            cmd.args(["--features", "ciel-core/cuda"]);
-        }
-        log("building ciel-server (release) — this can take a while...");
-        let st = cmd
-            .current_dir(root)
-            .status()
-            .context("spawning cargo (server build)")?;
-        if !st.success() {
-            bail!("cargo build failed for ciel-server");
-        }
-    }
     if !voice.exists() {
         if no_build {
             bail!(
@@ -357,7 +382,7 @@ fn ensure_built(root: &Path, no_build: bool, cpu_build: bool) -> Result<()> {
 
 // ---------- waits ----------
 
-async fn wait_health(port: u16, timeout: Duration) -> bool {
+pub(crate) async fn wait_health(port: u16, timeout: Duration) -> bool {
     let client = crate::client::Client::new(&format!("http://127.0.0.1:{port}")).ok();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

@@ -18,6 +18,8 @@ mod config;
 mod hub;
 mod picker;
 mod relay;
+mod server;
+mod setup;
 
 use chat::ChatOptions;
 use client::Client;
@@ -26,7 +28,7 @@ use config::Config;
 /// Subcommand names, for the bare-prompt shorthand (`ciel "hello"`).
 const SUBCOMMANDS: &[&str] = &[
     "chat", "models", "test", "ls", "load", "unload", "hub", "files", "pull", "config",
-    "assistant", "pick-model", "help",
+    "assistant", "pick-model", "start", "stop", "status", "setup", "help",
 ];
 
 #[derive(Parser)]
@@ -109,11 +111,12 @@ enum Cmd {
         repo: String,
     },
 
-    /// Download a GGUF file through the server
+    /// Download a GGUF model; with no arguments, opens the guided funnel
+    /// (search -> pick repo -> pick file -> download -> load)
     Pull {
         /// Repository (`owner/name`), a full `owner/name/file.gguf` path,
-        /// or a search query
-        repo: String,
+        /// or a search query (omit entirely for the guided funnel)
+        repo: Option<String>,
         /// File name inside the repository (omit to pick interactively)
         file: Option<String>,
     },
@@ -140,6 +143,31 @@ enum Cmd {
         /// "explicit" (use current as-is when it exists) or "auto" (picker)
         mode: Option<String>,
     },
+
+    /// Build if needed and start the server (detached); opens the model
+    /// picker when no model is pinned
+    Start {
+        #[command(flatten)]
+        opts: server::ServeArgs,
+    },
+
+    /// Stop the server started by `ciel start`
+    Stop,
+
+    /// Show server state: pid, model, ctx, VRAM, log location
+    Status,
+
+    /// Guided setup wizards
+    Setup {
+        #[command(subcommand)]
+        what: SetupWhat,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetupWhat {
+    /// Download and verify the voice models (VAD + ASR + TTS)
+    Voice,
 }
 
 #[derive(Subcommand)]
@@ -297,6 +325,9 @@ async fn run(cli: Cli) -> Result<()> {
                 if !opts.session_enabled() {
                     opts.session.get_or_insert_with(|| "ciel".into());
                 }
+                // First-run wiring: an unreachable server becomes an offer to
+                // start one instead of a dead end.
+                server::ensure_reachable(&client).await?;
                 chat::repl(&client, &mut opts).await?;
             } else {
                 // Piped stdin: read it all and answer once, no decoration.
@@ -457,7 +488,22 @@ async fn run(cli: Cli) -> Result<()> {
 
         Cmd::Files { repo } => hub::files(&repo).await,
 
-        Cmd::Pull { repo, file } => hub::pull(&client, &repo, file.as_deref()).await,
+        Cmd::Pull { repo, file } => {
+            match repo.as_deref() {
+                Some(r) => hub::pull(&client, r, file.as_deref()).await,
+                None => hub::funnel(&client).await,
+            }
+        }
+
+        Cmd::Start { opts } => server::start(&opts).await,
+
+        Cmd::Stop => server::stop(),
+
+        Cmd::Status => server::status(&url).await,
+
+        Cmd::Setup { what } => match what {
+            SetupWhat::Voice => setup::voice(),
+        },
 
         Cmd::Assistant { action, opts } => match action {
             None => assistant::start(&opts).await,
