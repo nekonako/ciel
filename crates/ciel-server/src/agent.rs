@@ -42,8 +42,8 @@
 //! wander — that is a model problem, not a loop problem.
 //!
 //! Read-only tools (`read_file`, `list_dir`, `search`, `git_status`,
-//! `git_diff`) run automatically; write tools (`write_file`, `edit_file`,
-//! `run_bash`) always pause for the user's approval.
+//! `git_diff`, `fetch_url`) run automatically; write tools (`write_file`,
+//! `edit_file`, `run_bash`) always pause for the user's approval.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -94,11 +94,20 @@ const EVENT_TEXT_CAP: usize = 4096;
 /// Files larger than this are never content-searched.
 const SEARCH_FILE_CAP: usize = 2 * 1024 * 1024;
 
+/// `fetch_url` limits: 30 s per request, at most 1 MiB downloaded, and at
+/// most 64 KiB of extracted text handed back to the model.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const FETCH_BODY_CAP: usize = 1024 * 1024;
+const FETCH_TEXT_CAP: usize = 64 * 1024;
+const FETCH_REDIRECTS: usize = 5;
+const FETCH_USER_AGENT: &str = "ciel-agent/1.0 (+local assistant tool)";
+
 /// The persona for chat turns that run through the tool loop: an assistant
 /// that discusses with the user and codes in the repository with its tools.
 const SYSTEM_PROMPT: &str = "\
 You are Ciel, the user's assistant, working in the user's repository.
-You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, write_file, edit_file, run_bash.
+You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, fetch_url, write_file, edit_file, run_bash.
+Use fetch_url to look up documentation, library references, or any web page when local knowledge is not enough; it returns readable text (HTML is reduced to plain text).
 Use them whenever a question or task involves files or code; answer directly otherwise and never invent file contents.
 When the user asks you to code, write the code with the tools: edit_file for surgical changes to existing files, write_file for new or rewritten files. Read a file before you edit it.
 Use run_bash for builds, tests, and anything the file tools cannot do — keep commands non-interactive, they run under a wall-clock timeout.
@@ -332,6 +341,21 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
             }),
         },
         BuiltinTool {
+            name: "fetch_url",
+            write: false,
+            description: "Fetch an http(s) URL and return its content as readable text \
+                (HTML pages are reduced to plain text, JSON/text pass through). At most \
+                1 MiB is downloaded and 64 KiB of text returned; 30 s timeout. Use it to \
+                look up documentation or web pages when local knowledge is not enough.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "absolute http(s) URL to fetch" },
+                },
+                "required": ["url"],
+            }),
+        },
+        BuiltinTool {
             name: "write_file",
             write: true,
             description: "Create or overwrite a text file inside the agent root \
@@ -446,6 +470,7 @@ pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::
         "run_bash" => run_bash(root, args).await,
         "git_status" => git(root, &["status", "--porcelain=v1", "--branch"]).await,
         "git_diff" => git_diff(root, args).await,
+        "fetch_url" => fetch_url(args).await,
         other => err(&format!("unknown tool: {other}")),
     }
 }
@@ -671,6 +696,241 @@ async fn git(root: &Path, args: &[&str]) -> ToolExec {
         text = "(clean)".to_string();
     }
     ToolExec { ok: true, content: text, truncated }
+}
+
+/// Fetch a URL and return readable text. reqwest is already a server
+/// dependency (the providers use it), so no new crate. Caps: 1 MiB
+/// downloaded, 64 KiB of text returned, 30 s timeout, 5 redirects.
+async fn fetch_url(args: &serde_json::Value) -> ToolExec {
+    let url = args
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if url.is_empty() {
+        return err("fetch_url requires a non-empty \"url\" argument");
+    }
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => return err(&format!("fetch_url: '{url}' is not a valid http(s) URL")),
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(FETCH_REDIRECTS))
+        .user_agent(FETCH_USER_AGENT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return err(&format!("fetch_url: client error: {e}")),
+    };
+    let resp = match client.get(parsed).send().await {
+        Ok(r) => r,
+        Err(e) => return err(&format!("fetch_url: request failed: {e}")),
+    };
+    let status = resp.status();
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // Stream the body with a hard cap so a huge download cannot balloon
+    // memory; one byte past the cap is enough to know it was truncated.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    let mut overflow = false;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(c) => {
+                bytes.extend_from_slice(&c);
+                if bytes.len() > FETCH_BODY_CAP {
+                    overflow = true;
+                    break;
+                }
+            }
+            Err(e) => return err(&format!("fetch_url: reading body failed: {e}")),
+        }
+    }
+    bytes.truncate(FETCH_BODY_CAP);
+    if bytes.is_empty() {
+        return ToolExec {
+            ok: status.is_success(),
+            content: format!("HTTP {status} (empty body)"),
+            truncated: false,
+        };
+    }
+    // HTML/XML becomes readable text; everything else passes through
+    // lossily (JSON, plain text, source code all survive).
+    let is_markup = ctype.contains("html")
+        || ctype.contains("xml")
+        || bytes.starts_with(b"<!DOCTYPE")
+        || bytes.starts_with(b"<html");
+    let lossy = String::from_utf8_lossy(&bytes).into_owned();
+    let text = if is_markup {
+        html_to_text(&lossy)
+    } else {
+        lossy
+    };
+    let mut end = FETCH_TEXT_CAP.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    let truncated = overflow || text.len() >= FETCH_TEXT_CAP;
+    ToolExec {
+        ok: status.is_success(),
+        content: format!("HTTP {status} {ctype}\n\n{text}"),
+        truncated,
+    }
+}
+
+/// Reduce an HTML document to readable text: comments, `<!doctype>` and
+/// `<?…?>` instructions are dropped, script/style/noscript/textarea content
+/// is skipped entirely, block-level boundaries become newlines, remaining
+/// tags are stripped, common entities are decoded, and whitespace runs are
+/// collapsed. Good enough for feeding pages to a model — not a spec parser.
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0;
+    while i < html.len() {
+        let c = html[i..].chars().next().unwrap();
+        if c == '<' {
+            if html[i..].starts_with("<!--") {
+                match html[i + 4..].find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if html[i..].starts_with("<!") || html[i..].starts_with("<?") {
+                match html[i..].find('>') {
+                    Some(end) => {
+                        i += end + 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let closing = html.get(i + 1..i + 2) == Some("/");
+            let mut j = i + 1 + usize::from(closing);
+            let name_start = j;
+            while j < html.len() && is_tag_name_byte(bytes[j]) {
+                j += 1;
+            }
+            let name = lower[name_start..j].to_string();
+            while j < html.len() && bytes[j] != b'>' {
+                j += 1;
+            }
+            if j >= html.len() {
+                break; // malformed tail: drop it
+            }
+            let tag_end = j + 1;
+            // Raw-text elements: skip everything until their closing tag.
+            if !closing && matches!(name.as_str(), "script" | "style" | "noscript" | "textarea") {
+                let close = format!("</{name}");
+                match lower[tag_end..].find(&close) {
+                    Some(end) => {
+                        i = tag_end + end + close.len();
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            // Block-level boundaries become newlines so paragraphs stay
+            // separated; <br>/<hr> do the same even when self-closing.
+            let is_block = matches!(
+                name.as_str(),
+                "p" | "div" | "li" | "ul" | "ol" | "tr" | "table" | "section" | "article"
+                    | "header" | "footer" | "nav" | "aside" | "blockquote" | "pre" | "form"
+                    | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br" | "hr"
+            );
+            if is_block && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            i = tag_end;
+            continue;
+        }
+        if c == '&' {
+            let rest = &html[i..];
+            if let Some(end) = rest.find(';') {
+                if end <= 12 {
+                    let ent = &rest[..end + 1];
+                    let decoded = match ent {
+                        "&amp;" => Some("&"),
+                        "&lt;" => Some("<"),
+                        "&gt;" => Some(">"),
+                        "&quot;" => Some("\""),
+                        "&apos;" => Some("'"),
+                        "&nbsp;" => Some(" "),
+                        _ => None,
+                    };
+                    if let Some(d) = decoded {
+                        out.push_str(d);
+                        i += end + 1;
+                        continue;
+                    }
+                    let numeric = ent
+                        .strip_prefix("&#x")
+                        .and_then(|s| u32::from_str_radix(s.trim_end_matches(';'), 16).ok())
+                        .or_else(|| {
+                            ent.strip_prefix("&#")
+                                .and_then(|s| s.trim_end_matches(';').parse::<u32>().ok())
+                        });
+                    if let Some(cp) = numeric.and_then(char::from_u32) {
+                        out.push(cp);
+                        i += end + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push('&');
+            i += c.len_utf8();
+            continue;
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    collapse_ws(&out)
+}
+
+fn is_tag_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')
+}
+
+/// Collapse whitespace: runs of spaces/tabs become one space, runs of
+/// three or more newlines become two (paragraph breaks), ends are trimmed.
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut blanks = 0u8;
+    let mut pending_space = false;
+    for c in s.chars() {
+        if c == '\n' {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            blanks += 1;
+            if blanks <= 2 {
+                out.push('\n');
+            }
+        } else if c.is_whitespace() {
+            if blanks == 0 {
+                pending_space = true;
+            }
+        } else {
+            blanks = 0;
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
 }
 
 async fn git_diff(root: &Path, args: &serde_json::Value) -> ToolExec {
@@ -1695,6 +1955,75 @@ mod tests {
         p
     }
 
+    // ---- fetch_url (pure parts: no network in tests) ----
+
+    #[tokio::test]
+    async fn fetch_url_rejects_bad_input() {
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({})).await;
+        assert!(!exec.ok);
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "ftp://x/y"})).await;
+        assert!(!exec.ok && exec.content.contains("not a valid http(s) URL"));
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({"url": "http://127.0.0.1:1"})).await;
+        assert!(!exec.ok && exec.content.contains("request failed"));
+    }
+
+    /// Serve one HTML response from a local socket and fetch it through
+    /// the real code path: content-type sniffing, streamed body read with
+    /// cap, HTML stripping and truncation — all without external network.
+    #[tokio::test]
+    async fn fetch_url_reads_and_strips_a_local_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let body = format!(
+            "<html><body><h1>Hi</h1><p>{}</p></body></html>",
+            "x".repeat(200_000)
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await; // request head (we ignore it)
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let url = format!("http://127.0.0.1:{port}/");
+        let exec = execute_builtin(std::path::Path::new("."), "fetch_url", &serde_json::json!({ "url": url })).await;
+        server.await.unwrap();
+        assert!(exec.ok, "{}", exec.content);
+        assert!(exec.content.contains("Hi"), "{}", exec.content);
+        // The 200k-char paragraph was cut at the text cap, so the reply is
+        // bounded even though the page was not.
+        // Header line (~40 chars) + capped text; the truncation flag is set.
+        assert!(exec.content.len() <= 64 * 1024 + 64, "{}", exec.content.len());
+        assert!(exec.truncated);
+    }
+
+    #[test]
+    fn html_to_text_strips_markup_and_decodes_entities() {
+        let html = "<html><head><title>T</title><style>body{}</style></head>\
+            <body><!-- note --><script>var x=1;</script>\
+            <h1>Head</h1><p>a &amp; b &#65;&#x42;</p>\
+            <p>second</p><br><textarea>secret</textarea><div>  lots   of   spaces  </div></body></html>";
+        let text = html_to_text(html);
+        assert!(text.contains("Head"));
+        assert!(text.contains("a & b AB"), "{text}");
+        assert!(text.contains("second"));
+        assert!(!text.contains("var x=1"), "{text}");
+        assert!(!text.contains("body{}"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("note"), "{text}");
+        assert!(!text.contains('<'), "{text}");
+        assert!(text.contains("lots of spaces"), "{text}");
+    }
+
     // ---- path sandbox ----
 
     #[test]
@@ -1975,6 +2304,7 @@ mod tests {
                 "search",
                 "git_status",
                 "git_diff",
+                "fetch_url",
                 "write_file",
                 "edit_file",
                 "run_bash",
