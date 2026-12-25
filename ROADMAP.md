@@ -24,8 +24,8 @@ CI or by automated tests.
 
 ## Phase 0 — Keep the repo healthy (days)
 
-- [ ] Push the local commits to `origin` — the default branch is 20+ commits
-      ahead of GitHub; that is the first data-loss risk in the project.
+- [x] Push the local commits to `origin` — done 2026-12-25 (34 commits up,
+      `main` in sync with GitHub).
 - [ ] CI (GitHub Actions), designed around the llama.cpp build cost —
       `llama-cpp-sys` compiles all of llama.cpp in `build.rs`, so every
       job pays ~10–20 min (CPU-only, 8-core runner) or worse:
