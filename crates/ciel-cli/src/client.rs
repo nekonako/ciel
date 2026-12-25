@@ -167,17 +167,6 @@ impl Client {
             .to_string())
     }
 
-    /// POST /v1/agent/run — SSE stream of agent-run events (`type`-tagged
-    /// JSON: run_start, step, text, tool_call, awaiting_approval, approval,
-    /// tool_result, done, error).
-    pub async fn agent_run_stream(&self, body: Value) -> Result<mpsc::Receiver<ServerEvent>> {
-        let resp = self.post("/v1/agent/run", &body).await?;
-        if !resp.status().is_success() {
-            return Err(self.error_response(resp).await);
-        }
-        Ok(sse_receiver(resp).await)
-    }
-
     /// POST /v1/agent/runs/{id}/approve — answer a pending approval gate.
     pub async fn agent_approve(&self, id: &str, approve: bool) -> Result<()> {
         let resp = self

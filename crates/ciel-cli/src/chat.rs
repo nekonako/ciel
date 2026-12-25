@@ -136,8 +136,8 @@ async fn stream_reply(
         "messages": msgs,
         "stream": opts.stream,
         "stream_options": { "include_usage": true },
-        // Chat = agent: the model may inspect (and later edit) the repo
-        // mid-conversation; activity frames render inline below.
+        // Chat = agent: the model may inspect and (with approval) edit the
+        // repo mid-conversation; activity frames render inline below.
         "agent": true,
     });
     // The agent works in whatever directory the user is chatting from.
@@ -184,7 +184,7 @@ async fn stream_reply(
     let pretty = std::io::stdout().is_terminal();
     // Prose arrives in segments — the model may think out loud between tool
     // calls — and each segment gets its own renderer so activity lines below
-    // never collide with a stale cursor (same treatment as `ciel agent`).
+    // never collide with a stale cursor.
     let mut segment = String::new();
     let mut seg_render: Option<render::Stream> = None;
     let mut spinner = pretty.then(render::Spinner::new);
@@ -350,7 +350,6 @@ async fn stream_reply(
     }
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     let note = match finish.as_str() {
-        "max_steps" => format!("  {}", paint(colors::DANGER, "step budget reached")),
         "canceled" => format!("  {}", paint(colors::DANGER, "canceled")),
         _ => String::new(),
     };
@@ -532,7 +531,7 @@ async fn handle_slash(
     line: &str,
     turn_count: usize,
     current_model: Option<&str>,
-    opts: &ChatOptions,
+    _opts: &ChatOptions,
 ) -> Result<SlashAction> {
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
@@ -544,7 +543,6 @@ async fn handle_slash(
                 ("/help", "show this help"),
                 ("/clear", "reset the conversation and clear the screen"),
                 ("/model [model]", "show, load, or select a remote model"),
-                ("/agent <task>", "run a longer coding-agent task (chat already has repo tools)"),
                 ("/save [path]", "save the transcript as Markdown"),
                 ("/stats", "conversation statistics"),
                 ("/quit", "leave (also Ctrl-D)"),
@@ -726,40 +724,6 @@ async fn handle_slash(
                 }
             }
         },
-        "/agent" => {
-            // A full agent run right inside chat: same renderer as the
-            // `ciel agent` subcommand. The task is the rest of the line.
-            let task = line.trim_end().trim_start_matches("/agent").trim().to_string();
-            if task.is_empty() {
-                println!(
-                    "  {}",
-                    colors::muted("usage: /agent <task> — e.g. /agent what does the engine module do?")
-                );
-                return Ok(SlashAction::Continue);
-            }
-            let agent_opts = crate::agent::AgentOptions {
-                cwd: None, // the server's cwd — same repo `ciel start` launched in
-                // A `provider/model-id` session model drives the agent
-                // remotely; otherwise the loaded local model does.
-                model: current_model.filter(|m| m.contains('/')).map(str::to_string),
-                max_steps: None,
-                session: opts.session.clone(),
-                // Prompts in chat, just like `ciel agent` on a tty.
-                auto_approve: false,
-            };
-            match crate::agent::run_task(client, &agent_opts, &task).await {
-                Ok(answer) => {
-                    if !answer.trim().is_empty() {
-                        // The agent's answer joins the conversation, so
-                        // follow-up chat has its context.
-                        messages.push(json!({ "role": "assistant", "content": answer }));
-                        relay::emit_turn("assistant", &answer).await;
-                    }
-                }
-                Err(e) => eprintln!("  {} {e:#}", colors::danger("error:")),
-            }
-            Ok(SlashAction::Continue)
-        }
         "/quit" | "/exit" | "/q" => Ok(SlashAction::Quit),
         other => {
             println!("  {} unknown command '{}'", colors::danger("✗"), other);
