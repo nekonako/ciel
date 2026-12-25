@@ -496,7 +496,7 @@ pub async fn start(opts: &StartArgs) -> Result<()> {
         )?;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let up = member_pid(&root, "voice")
-            .map(|p| alive(p))
+            .map(alive)
             .unwrap_or(false);
         if !up {
             // Headless box (no mic/speaker): the bridge cannot run here, but

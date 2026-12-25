@@ -16,6 +16,13 @@ pub const SUCCESS: &str = "\x1b[38;2;146;155;124m"; // olive #929B7C
 pub const DANGER: &str = "\x1b[38;2;184;137;145m"; // dusty rose #B88991
 pub const RESET: &str = "\x1b[0m";
 
+// SGR *attributes*, not colors: bold/dim render with the terminal's own
+// palette, so UI built from these adapts to the user's theme instead of
+// fighting it. Use them wherever the palette colors would look out of
+// place (the model picker, fzf entries, etc.).
+pub const BOLD: &str = "\x1b[1m";
+pub const DIM: &str = "\x1b[2m";
+
 static COLOR: AtomicBool = AtomicBool::new(false);
 
 /// Call once at startup, after deciding whether colors are wanted.
@@ -68,6 +75,14 @@ pub fn success(s: &str) -> String {
 pub fn danger(s: &str) -> String {
     paint(DANGER, s)
 }
+/// Bold — the terminal renders it in its own emphasis color.
+pub fn bold(s: &str) -> String {
+    paint(BOLD, s)
+}
+/// Dim — the terminal renders it in its own muted color.
+pub fn dim(s: &str) -> String {
+    paint(DIM, s)
+}
 
 /// Pad to a fixed width *before* wrapping with color. Padding a colored
 /// string would let the ANSI escapes count toward the width and break
@@ -85,16 +100,6 @@ pub fn kv(label: &str, value: &str) -> String {
     format!("{} {}", faint(&format!("{label}:")), value)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn pad_helpers_measure_plain_text() {
-        assert_eq!(super::left("ab", 5), "ab   ");
-        assert_eq!(super::right("ab", 5), "   ab");
-        assert_eq!(super::left("", 2), "  ");
-    }
-}
-
 /// Human-readable byte size (binary units, one decimal).
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -108,5 +113,15 @@ pub fn human_bytes(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pad_helpers_measure_plain_text() {
+        assert_eq!(super::left("ab", 5), "ab   ");
+        assert_eq!(super::right("ab", 5), "   ab");
+        assert_eq!(super::left("", 2), "  ");
     }
 }

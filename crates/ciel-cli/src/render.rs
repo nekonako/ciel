@@ -286,7 +286,7 @@ pub fn render_block(block: &str, width: usize) -> Vec<String> {
     let mut i = 0usize;
 
     // Fenced code block: dim text, one blank line of breathing room before.
-    if lines.first().map_or(false, |l| l.trim_start().starts_with("```")) {
+    if lines.first().is_some_and(|l| l.trim_start().starts_with("```")) {
         out.push(String::new());
         i = 1;
         while i < lines.len() && !lines[i].trim().starts_with("```") {
@@ -328,7 +328,7 @@ pub fn render_block(block: &str, width: usize) -> Vec<String> {
 
         // Heading: bold, markers stripped.
         let hashes = t.chars().take_while(|&c| c == '#').count();
-        if hashes >= 1 && hashes <= 6 {
+        if (1..=6).contains(&hashes) {
             let text = t[hashes..].trim();
             if !text.is_empty() {
                 flush_para(&mut para, &mut out);

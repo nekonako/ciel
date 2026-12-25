@@ -130,10 +130,12 @@ fn try_fzf(candidates: &[Candidate], current: Option<&Path>) -> Result<Option<Pa
     let mut entries = String::new();
     for c in candidates {
         // path<TAB>human size — fzf shows the second column as the label.
+        // Plain text: fzf paints entries with its own theme, which follows
+        // the terminal's palette instead of hardcoded RGB codes.
         entries.push_str(&format!(
             "{}\t{}\n",
             c.path.display(),
-            colors::muted(&colors::human_bytes(c.size))
+            colors::human_bytes(c.size)
         ));
     }
     let query = current
@@ -146,11 +148,12 @@ fn try_fzf(candidates: &[Candidate], current: Option<&Path>) -> Result<Option<Pa
             .unwrap_or_else(|| "none".into())
     );
 
+    // No --color: fzf's default theme uses the terminal's own palette, so
+    // the picker stays in sync with whatever colorscheme the user runs.
     let mut child = Command::new("fzf")
-        .args(["--ansi", "--height=45%", "--reverse", "--prompt=Model> "])
+        .args(["--height=45%", "--reverse", "--prompt=Model> "])
         .arg(format!("--header={header}"))
         .arg(format!("--query={query}"))
-        .arg("--color=fg+:36,border:36")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -180,24 +183,26 @@ fn try_fzf(candidates: &[Candidate], current: Option<&Path>) -> Result<Option<Pa
 /// Plain numbered menu on /dev/tty; selection printed to stdout by caller.
 fn menu(candidates: &[Candidate], current: Option<&Path>) -> Result<PathBuf> {
     let mut tty = File::open("/dev/tty")?;
-    eprintln!("{}", colors::strong("Available models:"));
+    // Bold/dim are SGR attributes — the terminal draws them with its own
+    // palette, so the menu matches the user's theme like the fzf picker does.
+    eprintln!("{}", colors::bold("Available models:"));
     for (i, c) in candidates.iter().enumerate() {
         let mark = if is_current(c, current) {
-            colors::muted("  (current)")
+            colors::dim("  (current)")
         } else {
             String::new()
         };
         eprintln!(
-            "  {:>2})  {:>9}  {}{}",
+            "  {:>2})  {}  {}{}",
             i + 1,
-            colors::human_bytes(c.size),
-            colors::strong(&c.path.display().to_string()),
+            colors::dim(&colors::human_bytes(c.size)),
+            colors::bold(&c.path.display().to_string()),
             mark
         );
     }
     eprint!(
         "\n{}",
-        colors::faint(&format!(
+        colors::dim(&format!(
             "Select model [1-{}] (q to quit): ",
             candidates.len()
         ))

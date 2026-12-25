@@ -456,7 +456,11 @@ async fn handle_slash(
                     crate::picker::Mode::Auto,
                 ) {
                     Ok(path) => {
-                        let name = path.display().to_string();
+                        // The picker hands back absolute on-disk paths; the
+                        // server API only accepts paths relative to the models
+                        // directory (a bare file name for top-level models).
+                        let rel = path.strip_prefix(&dir).unwrap_or(&path);
+                        let name = rel.display().to_string();
                         match client.load(&name).await {
                             Ok(v) => {
                                 let loaded = v

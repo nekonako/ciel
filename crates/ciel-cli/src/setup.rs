@@ -34,13 +34,12 @@ fn inventory(root: &std::path::Path) -> VoiceAssets {
     let v = root.join("models/voice");
     let asr = std::fs::read_dir(v.join("asr"))
         .ok()
-        .map(|rd| {
+        .and_then(|rd| {
             rd.flatten()
                 .filter(|e| e.path().join("encoder-int8.onnx").is_file())
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .next()
-        })
-        .flatten();
+        });
     VoiceAssets {
         vad: v.join("vad/silero_vad.onnx").is_file(),
         asr,
