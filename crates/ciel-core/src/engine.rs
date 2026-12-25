@@ -13,7 +13,8 @@
 //! new suffix is decoded. See [`KvState`] for the safety argument behind the
 //! context's erased lifetime.
 
-use std::path::PathBuf;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -24,6 +25,9 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
+use llama_cpp_2::mtmd::{
+    mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText,
+};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -40,6 +44,10 @@ use crate::types::{
 pub struct ModelConfig {
     /// Path to a GGUF model file.
     pub path: PathBuf,
+    /// Optional multimodal projector GGUF (`mmproj*.gguf`) for vision input.
+    /// When `None`, the engine checks the model's directory for a unique
+    /// matching `mmproj*.gguf` file and loads it automatically if compatible.
+    pub mmproj: Option<PathBuf>,
     /// Context window size (tokens).
     pub n_ctx: u32,
     /// Layers to offload to GPU (`0` = CPU only).
@@ -149,6 +157,8 @@ pub struct EngineStatus {
     pub loaded: bool,
     pub model_name: Option<String>,
     pub n_ctx: u32,
+    /// True when a multimodal vision projector (`mmproj`) is loaded and active.
+    pub vision: bool,
 }
 
 enum Command {
@@ -306,6 +316,7 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
         }
     };
     let mut model: Option<LlamaModel> = None;
+    let mut mtmd: Option<MtmdContext> = None;
     let mut cfg: Option<ModelConfig> = None;
     let mut kv = KvState::new();
     let mut status = EngineStatus::default();
@@ -319,8 +330,9 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
             }
 
             Command::Unload { reply } => {
-                // Order: drop the context before the model it was built from.
+                // Order: drop the context and mtmd projector before the model.
                 kv.invalidate();
+                mtmd = None;
                 model = None;
                 cfg = None;
                 status = EngineStatus::default();
@@ -332,8 +344,9 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                 cfg: new_cfg,
                 reply,
             } => {
-                // Drop the previous context and model before loading a new one.
+                // Drop the previous context, projector, and model before loading.
                 kv.invalidate();
+                mtmd = None;
                 model = None;
                 status = EngineStatus::default();
 
@@ -370,6 +383,9 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                             )))
                         })?;
 
+                    let loaded_mtmd = load_mmproj(&m, &new_cfg)?;
+                    let vision = loaded_mtmd.as_ref().is_some_and(|c| c.support_vision());
+
                     let name = new_cfg
                         .path
                         .file_stem()
@@ -378,7 +394,9 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                         loaded: true,
                         model_name: name,
                         n_ctx: new_cfg.n_ctx,
+                        vision,
                     };
+                    mtmd = loaded_mtmd;
                     model = Some(m);
                     cfg = Some(new_cfg);
                     status = new_status.clone();
@@ -404,6 +422,7 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
                 if let Err(e) = run_generation(
                     backend.as_mut(),
                     model.as_ref(),
+                    mtmd.as_mut(),
                     cfg.as_ref(),
                     &mut kv,
                     messages,
@@ -427,8 +446,9 @@ fn engine_main(rx: std_mpsc::Receiver<Command>) {
         }
     }
 
-    // Drop order matters: context before model, model before backend.
+    // Drop order matters: context and mtmd projector before model, model before backend.
     drop(kv);
+    drop(mtmd);
     drop(model);
     drop(backend);
     tracing::info!("engine thread exiting");
@@ -492,9 +512,279 @@ fn update_kv_cache(
     kv_tokens.extend_from_slice(generated);
 }
 
+/// Strip trailing `-00001-of-00002` shard suffix so split GGUFs count as one model.
+fn base_model_key(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    // Pattern: `-NNNNN-of-MMMMM` (15 bytes) or similar `-NNN-of-MMM`.
+    if let Some(of_pos) = stem.rfind("-of-") {
+        let before = &stem[..of_pos];
+        let after = &stem[of_pos + 4..];
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(dash) = before.rfind('-') {
+                let shard = &before[dash + 1..];
+                if !shard.is_empty() && shard.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = bytes;
+                    return &before[..dash];
+                }
+            }
+        }
+    }
+    stem
+}
+
+/// Resolve the `mmproj` path for a model: explicit path when given, otherwise
+/// auto-detect an `mmproj*.gguf` in the same directory when it unambiguously
+/// belongs to this model. Returns `(path, is_explicit)`.
+fn resolve_mmproj(model_path: &Path, explicit: Option<&Path>) -> Option<(PathBuf, bool)> {
+    if let Some(p) = explicit {
+        return Some((p.to_path_buf(), true));
+    }
+    let model_key = base_model_key(
+        model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    )
+    .to_ascii_lowercase();
+
+    // Start at the model's own directory and climb: a repo home above the
+    // quant folder carries the projector for sharded models
+    // (`models/Qwen4-35B-A3B/mmproj-F16.gguf` beside the `UD-IQ3_XXS/`
+    // shard folder).
+    let own_dir = model_path.parent()?;
+    let mut dir = own_dir;
+    loop {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            break;
+        };
+        let mut mmprojs: Vec<PathBuf> = Vec::new();
+        let mut model_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".gguf") {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mmproj") {
+                mmprojs.push(path);
+            } else if !lower.starts_with("dflash-") {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                model_keys.insert(base_model_key(stem).to_ascii_lowercase());
+            }
+        }
+
+        if !mmprojs.is_empty() {
+            // Prefer an mmproj whose filename explicitly references this
+            // model's stem/key.
+            let matching: Vec<&PathBuf> = mmprojs
+                .iter()
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&model_key))
+                })
+                .collect();
+            if matching.len() == 1 {
+                return Some((matching[0].clone(), false));
+            }
+            if dir == own_dir {
+                // The model's own directory: one base model + one projector
+                // is an unambiguous match.
+                if model_keys.len() <= 1 && mmprojs.len() == 1 {
+                    return Some((mmprojs[0].clone(), false));
+                }
+                return None;
+            }
+            // An ancestor level only counts as a clean model home: no other
+            // model files beside the projector(s). With several variants,
+            // prefer F16, else the smallest.
+            if model_keys.is_empty() {
+                let best = mmprojs
+                    .iter()
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().contains("-f16"))
+                    })
+                    .or_else(|| {
+                        mmprojs
+                            .iter()
+                            .min_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX))
+                    });
+                if let Some(hit) = best {
+                    return Some((hit.clone(), false));
+                }
+            }
+            // Shared or ambiguous level — stop climbing, never guess.
+            return None;
+        }
+
+        let Some(up) = dir.parent() else {
+            break;
+        };
+        if up == dir {
+            break;
+        }
+        dir = up;
+    }
+    None
+}
+
+/// Load the multimodal projector for `cfg` if one is configured or auto-detected.
+fn load_mmproj(model: &LlamaModel, cfg: &ModelConfig) -> Result<Option<MtmdContext>> {
+    let Some((path, is_explicit)) = resolve_mmproj(&cfg.path, cfg.mmproj.as_deref()) else {
+        return Ok(None);
+    };
+    let path_str = path.to_str().ok_or_else(|| {
+        CielError::InvalidInput(format!("mmproj path is not valid UTF-8: {}", path.display()))
+    })?;
+    if !path.is_file() {
+        if is_explicit {
+            return Err(CielError::InvalidInput(format!(
+                "mmproj file not found: {}",
+                path.display()
+            )));
+        }
+        return Ok(None);
+    }
+
+    let media_marker = CString::new(mtmd_default_marker())
+        .map_err(|e| CielError::Llama(format!("invalid default media marker: {e}")))?;
+    let params = MtmdContextParams {
+        use_gpu: cfg.n_gpu_layers > 0 || cfg.cpu_moe,
+        print_timings: false,
+        n_threads: cfg.n_threads.unwrap_or(4),
+        media_marker,
+        image_min_tokens: -1,
+        image_max_tokens: -1,
+    };
+
+    match MtmdContext::init_from_file(path_str, model, &params) {
+        Ok(ctx) => {
+            if !ctx.support_vision() {
+                let msg = format!(
+                    "mmproj '{}' does not support vision input",
+                    path.display()
+                );
+                if is_explicit {
+                    return Err(CielError::Unsupported(msg));
+                }
+                tracing::warn!("{msg}");
+                return Ok(None);
+            }
+            tracing::info!(
+                mmproj = %path.display(),
+                explicit = is_explicit,
+                use_gpu = params.use_gpu,
+                "multimodal vision projector loaded"
+            );
+            Ok(Some(ctx))
+        }
+        Err(e) => {
+            if is_explicit {
+                Err(CielError::Llama(format!(
+                    "failed to load mmproj '{}': {e}",
+                    path.display()
+                )))
+            } else {
+                tracing::warn!(
+                    mmproj = %path.display(),
+                    error = %e,
+                    "auto-detected mmproj failed to load; continuing without vision"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Ensure each message with attached images carries one media marker per image.
+fn prepare_media_messages(messages: &[ChatMessage], marker: &str) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|m| {
+            if m.images.is_empty() {
+                return m.clone();
+            }
+            let existing = m.content.matches(marker).count();
+            if existing >= m.images.len() {
+                return m.clone();
+            }
+            let missing = m.images.len() - existing;
+            let mut content = String::new();
+            for _ in 0..missing {
+                content.push_str(marker);
+                content.push('\n');
+            }
+            content.push_str(&m.content);
+            ChatMessage {
+                role: m.role,
+                content,
+                images: m.images.clone(),
+            }
+        })
+        .collect()
+}
+
+fn ensure_context(
+    model: &LlamaModel,
+    backend: &mut LlamaBackend,
+    cfg: Option<&ModelConfig>,
+    kv: &mut KvState,
+    n_ctx: i32,
+    n_batch: u32,
+) -> Result<()> {
+    if kv.ctx.is_some() {
+        return Ok(());
+    }
+    let mut ctx_params = LlamaContextParams::default()
+        .with_n_ctx(std::num::NonZeroU32::new(n_ctx as u32))
+        .with_n_batch(n_batch);
+    if let Some(t) = cfg.and_then(|c| c.n_threads) {
+        ctx_params = ctx_params.with_n_threads(t);
+    }
+    if cfg.is_some_and(|c| c.flash_attn) {
+        ctx_params = ctx_params.with_flash_attention_policy(LLAMA_FLASH_ATTN_TYPE_ENABLED);
+    }
+    if cfg.is_some_and(|c| c.kv_q8) {
+        ctx_params = ctx_params
+            .with_type_k(KvCacheType::Q8_0)
+            .with_type_v(KvCacheType::Q8_0);
+    }
+    if let Some(c) = cfg {
+        let mib = if c.moe_cache_auto {
+            auto_moe_cache_mib()
+        } else {
+            c.moe_cache_mib
+        };
+        if mib > 0 {
+            ctx_params = ctx_params.with_moe_cache((mib as usize) << 20, 0.0);
+        }
+    }
+    let c = model.new_context(backend, ctx_params).map_err(|e| {
+        CielError::Llama(describe_null_failure(format!(
+            "failed to create context: {e}"
+        )))
+    })?;
+    kv.ctx = Some(unsafe { erase_ctx_lifetime(c) });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_generation(
     backend: Option<&mut LlamaBackend>,
     model: Option<&LlamaModel>,
+    mtmd: Option<&mut MtmdContext>,
     cfg: Option<&ModelConfig>,
     kv: &mut KvState,
     messages: Vec<ChatMessage>,
@@ -507,7 +797,84 @@ fn run_generation(
     let n_ctx = cfg.map(|c| c.n_ctx).filter(|&n| n > 0).unwrap_or(2048) as i32;
     let n_batch = 512u32;
 
-    // ---- build prompt ----------------------------------------------------
+    let total_images: usize = messages.iter().map(|m| m.images.len()).sum();
+
+    if total_images > 0 {
+        let mtmd_ctx = mtmd.filter(|m| m.support_vision()).ok_or_else(|| {
+            let name = cfg
+                .and_then(|c| c.path.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "current model".to_string());
+            CielError::Unsupported(format!(
+                "model '{name}' does not support image inputs (no mmproj loaded)"
+            ))
+        })?;
+
+        let mut bitmaps: Vec<MtmdBitmap> = Vec::with_capacity(total_images);
+        for msg in &messages {
+            for bytes in &msg.images {
+                let bmp = MtmdBitmap::from_buffer(mtmd_ctx, bytes, false).map_err(|e| {
+                    CielError::InvalidInput(format!(
+                        "failed to decode image ({e}); supported formats: PNG, JPEG, BMP, GIF"
+                    ))
+                })?;
+                bitmaps.push(bmp);
+            }
+        }
+
+        let marker = mtmd_default_marker();
+        let prepared = prepare_media_messages(&messages, marker);
+        let prompt = build_prompt(model, &prepared, params.use_template);
+        let bitmap_refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
+        let chunks = mtmd_ctx
+            .tokenize(
+                MtmdInputText {
+                    text: prompt,
+                    add_special: true,
+                    parse_special: true,
+                },
+                &bitmap_refs,
+            )
+            .map_err(|e| CielError::InvalidInput(format!("multimodal tokenization failed: {e}")))?;
+
+        let prompt_token_count = chunks.total_tokens();
+        let total_positions = chunks.total_positions();
+        if total_positions >= n_ctx || prompt_token_count >= n_ctx as usize {
+            return Err(CielError::InvalidInput(format!(
+                "prompt + image tokens ({prompt_token_count}) exceed context window ({n_ctx})"
+            )));
+        }
+
+        ensure_context(model, backend, cfg, kv, n_ctx, n_batch)?;
+        kv.tokens.clear();
+        let ctx = kv.ctx.as_mut().expect("context created above");
+        ctx.clear_kv_cache();
+
+        let mut sampler = build_sampler(model, n_ctx, &params)?;
+
+        let n_cur = chunks
+            .eval_chunks(mtmd_ctx, ctx, 0, 0, n_batch as i32, true)
+            .map_err(|e| CielError::Llama(format!("multimodal prefill failed: {e}")))?;
+
+        let mut batch = LlamaBatch::new(n_batch as usize, 1);
+        return decode_loop(
+            model,
+            ctx,
+            &mut sampler,
+            &mut batch,
+            &mut kv.tokens,
+            &[],
+            prompt_token_count,
+            0,
+            n_cur,
+            n_ctx,
+            &params,
+            true,
+            tx,
+        );
+    }
+
+    // ---- text-only path (supports KV-cache prefix reuse) -----------------
     let prompt = build_prompt(model, &messages, params.use_template);
     let mut tokens = model.vocab().tokenize(prompt.as_bytes(), true, true);
     if tokens.is_empty() {
@@ -529,20 +896,6 @@ fn run_generation(
         truncated = true;
     }
 
-    // ---- KV cache resume decision -----------------------------------------
-    //
-    // `kv.tokens` is the exact token sequence materialized in the persistent
-    // context's KV cache. Chat templates are causal, so a multi-turn request
-    // starts with the same tokens already in the cache (system prompt +
-    // history + the previous assistant reply). When the *whole* cache is a
-    // strict prefix of the new prompt, decode only the suffix.
-    //
-    // Suffix reuse requires every decoded position to be strictly greater
-    // than the cache's seq_pos_max: llama.cpp's batch init rejects
-    // non-consecutive positions ("the sequence positions remain
-    // consecutive: Y = X + 1"). That holds only when the entire cached
-    // sequence is consumed as the prefix. A shorter or diverging new prompt
-    // (edited history, exact retry) forces a full re-prefill instead.
     let new_len = tokens.len();
     let full_prefix = !truncated
         && !kv.tokens.is_empty()
@@ -550,43 +903,7 @@ fn run_generation(
         && common_prefix_len(&kv.tokens, &tokens) == kv.tokens.len();
     let decode_from = if full_prefix { kv.tokens.len() } else { 0 };
 
-    // ---- persistent context ------------------------------------------------
-    // Created lazily on the first generation and reused afterwards; the
-    // engine thread owns it (see `KvState` for the drop-order discipline).
-    if kv.ctx.is_none() {
-        let mut ctx_params = LlamaContextParams::default()
-            .with_n_ctx(std::num::NonZeroU32::new(n_ctx as u32))
-            .with_n_batch(n_batch);
-        if let Some(t) = cfg.and_then(|c| c.n_threads) {
-            ctx_params = ctx_params.with_n_threads(t);
-        }
-        if cfg.map_or(false, |c| c.flash_attn) {
-            ctx_params = ctx_params.with_flash_attention_policy(LLAMA_FLASH_ATTN_TYPE_ENABLED);
-        }
-        if cfg.map_or(false, |c| c.kv_q8) {
-            ctx_params = ctx_params
-                .with_type_k(KvCacheType::Q8_0)
-                .with_type_v(KvCacheType::Q8_0);
-        }
-        if let Some(c) = cfg {
-            let mib = if c.moe_cache_auto {
-                auto_moe_cache_mib()
-            } else {
-                c.moe_cache_mib
-            };
-            if mib > 0 {
-                ctx_params = ctx_params.with_moe_cache((mib as usize) << 20, 0.0);
-            }
-        }
-        let c = model
-            .new_context(backend, ctx_params)
-            .map_err(|e| {
-                CielError::Llama(describe_null_failure(format!(
-                    "failed to create context: {e}"
-                )))
-            })?;
-        kv.ctx = Some(unsafe { erase_ctx_lifetime(c) });
-    }
+    ensure_context(model, backend, cfg, kv, n_ctx, n_batch)?;
     if !full_prefix {
         // Fresh prefill: wipe whatever the cache still holds.
         kv.ctx
@@ -595,10 +912,51 @@ fn run_generation(
             .clear_kv_cache();
     }
     let ctx = kv.ctx.as_mut().expect("context created above");
+    let mut sampler = build_sampler(model, n_ctx, &params)?;
 
-    // ---- sampler -----------------------------------------------------------
-    // The grammar (if any) goes first: it masks logits before the other
-    // samplers see them, so constrained output stays valid token by token.
+    // ---- prefill: decode the prompt suffix ----------------------------------
+    // Chunked into batches of at most `n_batch` tokens (required for prompts
+    // longer than the batch size); only the very last token of the entire
+    // prefill needs logits for the first sample.
+    let mut batch = LlamaBatch::new(n_batch as usize, 1);
+    let mut pos = decode_from as i32;
+    let last_pos = new_len as i32 - 1;
+    for chunk in tokens[decode_from..new_len].chunks(n_batch as usize) {
+        batch.clear();
+        for (i, tok) in chunk.iter().enumerate() {
+            let p = pos + i as i32;
+            batch
+                .add(*tok, p, &[0], p == last_pos)
+                .map_err(|e| CielError::Llama(format!("batch add failed: {e}")))?;
+        }
+        ctx.decode(&mut batch)
+            .map_err(|e| CielError::Llama(format!("prefill decode failed: {e}")))?;
+        pos += chunk.len() as i32;
+    }
+    debug_assert_eq!(pos as usize, new_len);
+
+    decode_loop(
+        model,
+        ctx,
+        &mut sampler,
+        &mut batch,
+        &mut kv.tokens,
+        &tokens,
+        prompt_token_count,
+        decode_from,
+        pos,
+        n_ctx,
+        &params,
+        false,
+        tx,
+    )
+}
+
+fn build_sampler(
+    model: &LlamaModel,
+    n_ctx: i32,
+    params: &GenerationParams,
+) -> Result<LlamaSampler> {
     let mut chain: Vec<LlamaSampler> = Vec::new();
     if let Some(g) = &params.grammar {
         chain.push(
@@ -628,46 +986,35 @@ fn run_generation(
         }
         chain.push(LlamaSampler::dist(params.seed));
     }
-    let mut sampler = if chain.len() == 1 {
+    Ok(if chain.len() == 1 {
         chain.pop().expect("chain has exactly one sampler")
     } else {
         LlamaSampler::chain_simple(chain)
-    };
+    })
+}
 
-    // ---- prefill: decode the prompt suffix ----------------------------------
-    // Chunked into batches of at most `n_batch` tokens (required for prompts
-    // longer than the batch size); only the very last token of the entire
-    // prefill needs logits for the first sample.
-    let mut batch = LlamaBatch::new(n_batch as usize, 1);
-    let mut pos = decode_from as i32;
-    let last_pos = new_len as i32 - 1;
-    for chunk in tokens[decode_from..new_len].chunks(n_batch as usize) {
-        batch.clear();
-        for (i, tok) in chunk.iter().enumerate() {
-            let p = pos + i as i32;
-            batch
-                .add(*tok, p, &[0], p == last_pos)
-                .map_err(|e| CielError::Llama(format!("batch add failed: {e}")))?;
-        }
-        ctx.decode(&mut batch)
-            .map_err(|e| CielError::Llama(format!("prefill decode failed: {e}")))?;
-        pos += chunk.len() as i32;
-    }
-    debug_assert_eq!(pos as usize, new_len);
-
+#[allow(clippy::too_many_arguments)]
+fn decode_loop(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext<'static>,
+    sampler: &mut LlamaSampler,
+    batch: &mut LlamaBatch<'_>,
+    kv_tokens: &mut Vec<LlamaToken>,
+    prompt_tokens: &[LlamaToken],
+    prompt_token_count: usize,
+    decode_from: usize,
+    mut n_cur: i32,
+    n_ctx: i32,
+    params: &GenerationParams,
+    mut first_sample_from_last: bool,
+    tx: mpsc::Sender<GenEvent>,
+) -> Result<()> {
     let gen_start = Instant::now();
-    // Next context position: exactly `new_len` — the cache now holds the full
-    // prompt, whether it was prefilled fresh or resumed from the KV cache.
-    let mut n_cur = pos;
     let mut generated = 0usize;
     let mut finish = FinishReason::Length;
-    // Tokens decoded into the KV cache during this generation (stop/EOG
-    // tokens are never decoded), used to update the cache on every exit.
     let mut decoded_gen: Vec<LlamaToken> = Vec::new();
+    let track_kv = !prompt_tokens.is_empty();
 
-    // Byte buffer + hold-back for OpenAI-compatible stop handling:
-    // * never emit bytes that could still be the start of a stop sequence
-    //   (hold back `max_stop_len - 1` bytes), nor an incomplete UTF-8 char.
     let stops: Vec<Vec<u8>> = params
         .stop
         .iter()
@@ -683,12 +1030,15 @@ fn run_generation(
     let mut raw: Vec<u8> = Vec::new();
     let mut emitted = 0usize;
 
-    // ---- decode loop ------------------------------------------------------
     while generated < params.max_tokens && n_cur < n_ctx {
-        // `sample` expects the token index *within the last decoded batch*
-        // (not the context position): the last prompt token after prefill,
-        // and 0 for every subsequent single-token batch below.
-        let sample_idx = batch.n_tokens() - 1;
+        // After multimodal `eval_chunks`, `batch` is empty so `-1` picks the
+        // last evaluated logits in `ctx`.
+        let sample_idx = if first_sample_from_last {
+            first_sample_from_last = false;
+            -1
+        } else {
+            batch.n_tokens() - 1
+        };
         let token = sampler.sample(ctx, sample_idx);
         sampler.accept(token);
 
@@ -700,8 +1050,6 @@ fn run_generation(
         raw.extend_from_slice(&model.vocab().token_to_piece(token, true, None));
         generated += 1;
 
-        // A completed stop sequence is trimmed out of the output
-        // (OpenAI semantics) and reported as the finish reason.
         let stop_hit = if let Some(pos) = find_stop(&raw, &stops) {
             finish = FinishReason::Stop;
             raw.truncate(pos);
@@ -710,8 +1058,6 @@ fn run_generation(
             false
         };
 
-        // Emit a safe prefix: complete UTF-8 only, holding back the tail that
-        // could still turn out to be part of a stop sequence.
         let target = if stop_hit {
             raw.len()
         } else {
@@ -721,11 +1067,13 @@ fn run_generation(
         let safe = emitted + avail.min(target - emitted);
         if safe > emitted {
             let piece = String::from_utf8(raw[emitted..safe].to_vec()).unwrap_or_default();
-            // Dropped receiver (client disconnected) => abort early, but
-            // keep the KV cache consistent with what was decoded.
             if tx.blocking_send(GenEvent::Token { piece }).is_err() {
                 tracing::debug!("generation receiver dropped, aborting");
-                update_kv_cache(&mut kv.tokens, &tokens, &decoded_gen);
+                if track_kv {
+                    update_kv_cache(kv_tokens, prompt_tokens, &decoded_gen);
+                } else {
+                    kv_tokens.clear();
+                }
                 return Ok(());
             }
             emitted = safe;
@@ -740,22 +1088,28 @@ fn run_generation(
             .add(token, n_cur, &[0], true)
             .map_err(|e| CielError::Llama(format!("batch add failed: {e}")))?;
         n_cur += 1;
-        ctx.decode(&mut batch)
+        ctx.decode(batch)
             .map_err(|e| CielError::Llama(format!("decode failed: {e}")))?;
         decoded_gen.push(token);
     }
 
-    // Flush held-back bytes (end of stream: no stop sequence can complete anymore).
     if emitted < raw.len() {
         let rest = String::from_utf8_lossy(&raw[emitted..]).into_owned();
         if tx.blocking_send(GenEvent::Token { piece: rest }).is_err() {
-            update_kv_cache(&mut kv.tokens, &tokens, &decoded_gen);
+            if track_kv {
+                update_kv_cache(kv_tokens, prompt_tokens, &decoded_gen);
+            } else {
+                kv_tokens.clear();
+            }
             return Ok(());
         }
     }
 
-    // The cache now holds the full prompt plus everything decoded above.
-    update_kv_cache(&mut kv.tokens, &tokens, &decoded_gen);
+    if track_kv {
+        update_kv_cache(kv_tokens, prompt_tokens, &decoded_gen);
+    } else {
+        kv_tokens.clear();
+    }
 
     let elapsed = gen_start.elapsed();
     let stats = GenerationStats {
@@ -996,16 +1350,109 @@ mod tests {
         let mut engine = Engine::spawn().unwrap();
         let mut rx = engine
             .generate(
-                vec![ChatMessage {
-                    role: Role::User,
-                    content: "hi".into(),
-                }],
+                vec![ChatMessage::new(Role::User, "hi")],
                 Default::default(),
             )
             .unwrap();
         let ev = rt().block_on(rx.recv()).unwrap();
         assert!(matches!(ev, GenEvent::Error { .. }));
         engine.shutdown();
+    }
+
+    #[test]
+    fn resolve_mmproj_handles_single_and_shared_dirs() {
+        let dir = std::env::temp_dir().join(format!("ciel-mmproj-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Single-model dir (like HF snapshot): auto-detects mmproj.
+        let single = dir.join("single");
+        std::fs::create_dir_all(&single).unwrap();
+        std::fs::write(single.join("Qwen4-35B-00001-of-00002.gguf"), b"").unwrap();
+        std::fs::write(single.join("Qwen4-35B-00002-of-00002.gguf"), b"").unwrap();
+        std::fs::write(single.join("mmproj-F16.gguf"), b"").unwrap();
+        let found = resolve_mmproj(&single.join("Qwen4-35B-00001-of-00002.gguf"), None);
+        assert_eq!(found, Some((single.join("mmproj-F16.gguf"), false)));
+
+        // Multi-model shared dir: does NOT blindly match unrelated mmproj.
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SmolLM2.gguf"), b"").unwrap();
+        std::fs::write(shared.join("Qwen4.gguf"), b"").unwrap();
+        std::fs::write(shared.join("mmproj-F16.gguf"), b"").unwrap();
+        assert_eq!(resolve_mmproj(&shared.join("SmolLM2.gguf"), None), None);
+
+        // Multi-model dir WITH stem-matched mmproj: matches the right one.
+        std::fs::write(shared.join("mmproj-Qwen4-F16.gguf"), b"").unwrap();
+        assert_eq!(
+            resolve_mmproj(&shared.join("Qwen4.gguf"), None),
+            Some((shared.join("mmproj-Qwen4-F16.gguf"), false))
+        );
+        assert_eq!(resolve_mmproj(&shared.join("SmolLM2.gguf"), None), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_mmproj_climbs_to_repo_home_above_quant_folder() {
+        let dir = std::env::temp_dir().join(format!("ciel-mmproj-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Repo home carries the projector above the quant folder — the
+        // layout `ciel pull` produces for sharded models.
+        let home = dir.join("Qwen4-35B-A3B");
+        let quant = home.join("UD-IQ3_XXS");
+        std::fs::create_dir_all(&quant).unwrap();
+        std::fs::write(home.join("mmproj-F16.gguf"), b"").unwrap();
+        std::fs::write(quant.join("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"), b"").unwrap();
+        std::fs::write(quant.join("Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"), b"").unwrap();
+        assert_eq!(
+            resolve_mmproj(&quant.join("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"), None),
+            Some((home.join("mmproj-F16.gguf"), false))
+        );
+
+        // Several projector variants at the home: prefer F16.
+        std::fs::write(home.join("mmproj-BF16.gguf"), b"").unwrap();
+        assert_eq!(
+            resolve_mmproj(&quant.join("Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"), None),
+            Some((home.join("mmproj-F16.gguf"), false))
+        );
+
+        // A shared level above (another model beside the projector) is
+        // ambiguous: stop there, never attach it.
+        let root = dir.join("shared-root");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("other.gguf"), b"").unwrap();
+        std::fs::write(root.join("mmproj-F16.gguf"), b"").unwrap();
+        std::fs::write(sub.join("model.gguf"), b"").unwrap();
+        assert_eq!(resolve_mmproj(&sub.join("model.gguf"), None), None);
+
+        // No projector anywhere: None, after climbing without panic.
+        let lonely = dir.join("lonely/a/b");
+        std::fs::create_dir_all(&lonely).unwrap();
+        std::fs::write(lonely.join("model.gguf"), b"").unwrap();
+        assert_eq!(resolve_mmproj(&lonely.join("model.gguf"), None), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_media_messages_inserts_missing_markers() {
+        let msgs = vec![ChatMessage::with_images(
+            Role::User,
+            "describe these",
+            vec![vec![1, 2], vec![3, 4]],
+        )];
+        let out = prepare_media_messages(&msgs, "<__media__>");
+        assert_eq!(out[0].content, "<__media__>\n<__media__>\ndescribe these");
+
+        let already = vec![ChatMessage::with_images(
+            Role::User,
+            "first <__media__> second <__media__>",
+            vec![vec![1], vec![2]],
+        )];
+        let out2 = prepare_media_messages(&already, "<__media__>");
+        assert_eq!(out2[0].content, "first <__media__> second <__media__>");
     }
 
     #[test]

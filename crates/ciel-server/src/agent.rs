@@ -75,6 +75,7 @@ use crate::openai::{
 use crate::memory::MemoryStore;
 use crate::providers::Resolved;
 use crate::sessions::SessionTurn;
+use crate::vision::{self, ImageAttachment};
 
 /// Per-tool output ceilings — the context window is a shared resource.
 const READ_BYTE_CAP: usize = 64 * 1024;
@@ -144,7 +145,8 @@ const BG_JOB_KEEP_FINISHED: usize = 32;
 /// that discusses with the user and codes in the repository with its tools.
 const SYSTEM_PROMPT: &str = "\
 You are Ciel, the user's assistant, working in the user's repository.
-You have tools to inspect and change files — read_file, list_dir, search, git_status, git_diff, git_log, git_branch, fetch_url, web_search, recall, write_file, edit_file, run_bash — to commit and switch branches with git_commit and git_checkout, and to run background shell jobs via bash_start, bash_output, bash_status and bash_kill.
+You have tools to inspect and change files — read_file, read_image, list_dir, search, git_status, git_diff, git_log, git_branch, fetch_url, web_search, recall, write_file, edit_file, run_bash — to commit and switch branches with git_commit and git_checkout, and to run background shell jobs via bash_start, bash_output, bash_status and bash_kill.
+Use read_image (not read_file) to inspect screenshots, diagrams, or other image files in the repository when the active model supports vision.
 Use web_search to discover pages on the web (titles, URLs, snippets), then fetch_url the best hit to read it in full — web_search finds, fetch_url reads. Neither needs an API key; prefer them over guessing when local knowledge is not enough.
 git_log and git_branch are read-only history/branch inspection; git_commit and git_checkout change the repository and pause for the user's approval like the other write tools.
 Your persistent memory (the 'Persistent memory' section when present) carries facts across sessions. When the user states a durable preference, correction or project decision worth keeping, offer to store it with remember; forget removes an entry by id. Store at most one short fact per remember call and never store secrets.
@@ -157,9 +159,26 @@ Narrate briefly: before starting and between tool batches, say in one short sent
 There is no step limit: take as many steps as the task needs, but prefer targeted reads over broad exploration and skip obviously irrelevant files.
 When you have the answer, reply in plain prose — no JSON envelope.";
 
+/// Vision capability of the active model for this agent run.
+#[derive(Debug, Clone)]
+enum VisionCap {
+    /// Local llama.cpp engine: `(supports_vision, model_label)`.
+    Local { supported: bool, model: String },
+    /// Remote OpenAI-compatible provider: `Some(false)` if explicitly text-only,
+    /// `Some(true)` if vision advertised, `None` if unknown.
+    Remote {
+        supported: Option<bool>,
+        model: String,
+    },
+}
+
 #[derive(Debug)]
 struct RunConfig {
     task: String,
+    /// Optional image attachments from the initial user message.
+    images: Vec<ImageAttachment>,
+    /// Vision capability of the routed model (drives `read_image` gating).
+    vision: VisionCap,
     system: Option<String>,
     cwd: PathBuf,
     n_ctx: u32,
@@ -238,22 +257,26 @@ struct ToolCallRec {
 struct AgentMsg {
     role: Role,
     content: String,
+    images: Vec<ImageAttachment>,
     tool_call_id: Option<String>,
     tool_calls: Vec<ToolCallRec>,
 }
 
 impl AgentMsg {
     fn system(content: String) -> Self {
-        Self { role: Role::System, content, tool_call_id: None, tool_calls: vec![] }
+        Self { role: Role::System, content, images: vec![], tool_call_id: None, tool_calls: vec![] }
     }
     fn user(content: String) -> Self {
-        Self { role: Role::User, content, tool_call_id: None, tool_calls: vec![] }
+        Self { role: Role::User, content, images: vec![], tool_call_id: None, tool_calls: vec![] }
+    }
+    fn user_with_images(content: String, images: Vec<ImageAttachment>) -> Self {
+        Self { role: Role::User, content, images, tool_call_id: None, tool_calls: vec![] }
     }
     fn assistant(content: String, tool_calls: Vec<ToolCallRec>) -> Self {
-        Self { role: Role::Assistant, content, tool_call_id: None, tool_calls }
+        Self { role: Role::Assistant, content, images: vec![], tool_call_id: None, tool_calls }
     }
     fn tool(call_id: String, content: String) -> Self {
-        Self { role: Role::Tool, content, tool_call_id: Some(call_id), tool_calls: vec![] }
+        Self { role: Role::Tool, content, images: vec![], tool_call_id: Some(call_id), tool_calls: vec![] }
     }
 }
 
@@ -274,17 +297,34 @@ fn local_messages(msgs: &[AgentMsg]) -> Vec<ChatMessage> {
                 })
                 .to_string()
             };
-            ChatMessage { role: m.role, content }
+            let images = m.images.iter().map(|i| i.bytes.clone()).collect();
+            ChatMessage::with_images(m.role, content, images)
         })
         .collect()
 }
 
 /// Render the conversation for a remote OpenAI-compatible provider: native
-/// `tool_calls` on the assistant turn, `tool_call_id` on tool results.
+/// `tool_calls` on the assistant turn, `tool_call_id` on tool results, and
+/// OpenAI `image_url` content arrays whenever images are attached.
 fn remote_messages(msgs: &[AgentMsg]) -> Vec<serde_json::Value> {
     msgs.iter()
         .map(|m| {
-            let mut o = serde_json::json!({ "role": m.role.as_str(), "content": m.content });
+            let content_val = if m.images.is_empty() {
+                serde_json::json!(m.content)
+            } else {
+                let mut parts: Vec<serde_json::Value> = Vec::new();
+                if !m.content.trim().is_empty() {
+                    parts.push(serde_json::json!({ "type": "text", "text": m.content }));
+                }
+                for img in &m.images {
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": img.data_url },
+                    }));
+                }
+                serde_json::Value::Array(parts)
+            };
+            let mut o = serde_json::json!({ "role": m.role.as_str(), "content": content_val });
             if !m.tool_calls.is_empty() {
                 o["tool_calls"] = serde_json::Value::Array(
                     m.tool_calls
@@ -330,6 +370,19 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
                     "path": { "type": "string", "description": "file path relative to the agent root" },
                     "offset": { "type": "integer", "description": "0-based line offset to start from" },
                     "limit_lines": { "type": "integer", "description": "maximum number of lines to return" },
+                },
+                "required": ["path"],
+            }),
+        },
+        BuiltinTool {
+            name: "read_image",
+            write: false,
+            description: "Read an image file inside the agent root (png, jpg, jpeg, gif, bmp, webp) \
+                so you can visually inspect it. Fails if the active model does not support vision.",
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "image file path relative to the agent root" },
                 },
                 "required": ["path"],
             }),
@@ -737,6 +790,9 @@ fn read_file(root: &Path, args: &serde_json::Value) -> ToolExec {
         Err(e) => return err(&format!("cannot read: {e}")),
     };
     if raw.iter().take(8192).any(|b| *b == 0) {
+        if vision::sniff_image_mime(&raw).is_some() {
+            return err("binary image file — use read_image to inspect images");
+        }
         return err("binary file");
     }
     let text = String::from_utf8_lossy(&raw);
@@ -769,6 +825,111 @@ fn read_file(root: &Path, args: &serde_json::Value) -> ToolExec {
         return ToolExec { ok: true, content: "(empty file)".to_string(), truncated: false };
     }
     ToolExec { ok: true, content: out, truncated }
+}
+
+/// Read an image file inside `root` for visual inspection, failing cleanly
+/// when the active model does not support vision.
+fn read_image(
+    root: &Path,
+    args: &serde_json::Value,
+    vision: &VisionCap,
+) -> (ToolExec, Option<ImageAttachment>) {
+    match vision {
+        VisionCap::Local { supported: false, model } => {
+            return (
+                err(&format!(
+                    "cannot inspect image: model '{model}' does not support vision (no mmproj loaded)"
+                )),
+                None,
+            );
+        }
+        VisionCap::Remote { supported: Some(false), model } => {
+            return (
+                err(&format!(
+                    "cannot inspect image: model '{model}' does not support vision"
+                )),
+                None,
+            );
+        }
+        _ => {}
+    }
+
+    let req_path = match args.get("path").and_then(serde_json::Value::as_str) {
+        Some(p) => p,
+        None => return (err("missing `path`"), None),
+    };
+    let resolved = match resolve_within(root, req_path) {
+        Ok(p) => p,
+        Err(e) => return (err(&e), None),
+    };
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) => m,
+        Err(e) => return (err(&format!("cannot stat: {e}")), None),
+    };
+    if !meta.is_file() {
+        return (err("not a regular file"), None);
+    }
+    if meta.len() > vision::MAX_LOCAL_IMAGE_BYTES as u64 {
+        return (
+            err(&format!(
+                "image exceeds {} MiB limit ({} bytes)",
+                vision::MAX_LOCAL_IMAGE_BYTES / (1024 * 1024),
+                meta.len()
+            )),
+            None,
+        );
+    }
+    let raw = match std::fs::read(&resolved) {
+        Ok(b) => b,
+        Err(e) => return (err(&format!("cannot read: {e}")), None),
+    };
+    let Some(mime) = vision::sniff_image_mime(&raw) else {
+        return (
+            err("not a recognized image file (supported: png, jpg, gif, bmp, webp)"),
+            None,
+        );
+    };
+    if matches!(vision, VisionCap::Local { .. }) && !vision::supports_local_mtmd(mime) {
+        return (
+            err(&format!(
+                "local vision engine does not support '{mime}' images (use png, jpg, gif, or bmp)"
+            )),
+            None,
+        );
+    }
+    let bytes_len = raw.len();
+    let att = ImageAttachment::from_bytes(mime, raw);
+    (
+        ToolExec {
+            ok: true,
+            content: format!(
+                "Loaded image '{req_path}' ({mime}, {bytes_len} bytes). Inspect the attached image below."
+            ),
+            truncated: false,
+        },
+        Some(att),
+    )
+}
+
+/// Dispatch one agent tool call, returning any image attachment produced by
+/// `read_image` separately so the tool text stays concise.
+async fn execute_agent_tool(
+    root: &Path,
+    name: &str,
+    args: &serde_json::Value,
+    jobs: &JobRegistry,
+    mem: &MemoryStore,
+    vision: &VisionCap,
+) -> (ToolExec, Option<ImageAttachment>) {
+    if name == "read_image" {
+        let root = root.to_path_buf();
+        let args = args.clone();
+        let vision = vision.clone();
+        return tokio::task::spawn_blocking(move || read_image(&root, &args, &vision))
+            .await
+            .unwrap_or_else(|e| (err(&format!("tool task failed: {e}")), None));
+    }
+    (execute_builtin(root, name, args, jobs, mem).await, None)
 }
 
 fn list_dir(root: &Path, args: &serde_json::Value) -> ToolExec {
@@ -2444,26 +2605,33 @@ fn text_chunk_sse(
 pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Response {
     // The task is the last user message; earlier messages are history the
     // session store (when present) or the client already owns.
-    let task = req
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.trim().to_string())
-        .filter(|t| !t.is_empty());
-    let Some(task) = task else {
+    let Some(user_msg) = req.messages.iter().rev().find(|m| m.role == "user") else {
         return error_response(
             StatusCode::BAD_REQUEST,
             "`messages` must contain a user message",
             "invalid_request_error",
         );
     };
+    let task = user_msg.content.as_text().trim().to_string();
+    let image_urls: Vec<String> = user_msg
+        .content
+        .image_urls()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if task.is_empty() && image_urls.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "`messages` must contain a non-empty user message",
+            "invalid_request_error",
+        );
+    }
     let system = req
         .messages
         .iter()
         .rev()
         .find(|m| m.role == "system")
-        .map(|m| m.content.trim().to_string())
+        .map(|m| m.content.as_text().trim().to_string())
         .filter(|s| !s.is_empty());
 
     // Working root for the file tools — same rules as a dedicated run.
@@ -2493,12 +2661,24 @@ pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Respo
         },
         None => None,
     };
-    let (model_label, n_ctx) = match (&remote, &status) {
-        (Some(res), _) => (format!("{}/{}", res.provider, res.model_id), 8192),
-        (None, Ok(s)) if s.loaded => (
-            s.model_name.clone().unwrap_or_else(|| "ciel-local".to_string()),
-            s.n_ctx,
-        ),
+    let (model_label, n_ctx, vision) = match (&remote, &status) {
+        (Some(res), _) => {
+            let label = format!("{}/{}", res.provider, res.model_id);
+            let supported = state.providers.vision_support(res).await;
+            (
+                label.clone(),
+                8192,
+                VisionCap::Remote { supported, model: label },
+            )
+        }
+        (None, Ok(s)) if s.loaded => {
+            let label = s.model_name.clone().unwrap_or_else(|| "ciel-local".to_string());
+            (
+                label.clone(),
+                s.n_ctx,
+                VisionCap::Local { supported: s.vision, model: label },
+            )
+        }
         (None, Ok(_)) => {
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2515,6 +2695,83 @@ pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Respo
         }
     };
 
+    let mut images: Vec<ImageAttachment> = Vec::with_capacity(image_urls.len());
+    if !image_urls.is_empty() {
+        match &vision {
+            VisionCap::Local { supported: false, model } => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "model '{model}' does not support image inputs (no multimodal projector / mmproj loaded)"
+                    ),
+                    "invalid_request_error",
+                );
+            }
+            VisionCap::Remote { supported: Some(false), model } => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("model '{model}' does not support image inputs"),
+                    "invalid_request_error",
+                );
+            }
+            VisionCap::Local { supported: true, .. } => {
+                for url in &image_urls {
+                    match vision::resolve_image_url(&state.providers.http, url).await {
+                        Ok((mime, bytes)) => {
+                            if !vision::supports_local_mtmd(&mime) {
+                                return error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    &format!(
+                                        "local vision engine does not support '{mime}' images (use png, jpg, gif, or bmp)"
+                                    ),
+                                    "invalid_request_error",
+                                );
+                            }
+                            images.push(ImageAttachment::from_bytes(mime, bytes));
+                        }
+                        Err(e) => {
+                            return error_response(
+                                StatusCode::BAD_REQUEST,
+                                &e,
+                                "invalid_request_error",
+                            );
+                        }
+                    }
+                }
+            }
+            VisionCap::Remote { .. } => {
+                for url in &image_urls {
+                    if url.starts_with("data:") {
+                        match vision::decode_data_url(url) {
+                            Ok((mime, bytes)) => {
+                                images.push(ImageAttachment::from_bytes(mime, bytes));
+                            }
+                            Err(e) => {
+                                return error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    &e,
+                                    "invalid_request_error",
+                                );
+                            }
+                        }
+                    } else if url.starts_with("http://") || url.starts_with("https://") {
+                        images.push(ImageAttachment {
+                            mime: String::new(),
+                            bytes: Vec::new(),
+                            data_url: url.clone(),
+                        });
+                    } else {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "unsupported image_url (expected data:image/...;base64,... or http(s)://...)",
+                            "invalid_request_error",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let session = req
         .session
         .as_deref()
@@ -2524,6 +2781,8 @@ pub async fn agent_chat(state: SharedState, req: ChatCompletionRequest) -> Respo
 
     let cfg = RunConfig {
         task,
+        images,
+        vision,
         system,
         cwd,
         n_ctx,
@@ -2656,6 +2915,7 @@ async fn flush_reads(
     reads: &mut Vec<(&ToolCallRec, serde_json::Value)>,
     state: &SharedState,
     cwd: &Path,
+    vision: &VisionCap,
     ev_tx: &mpsc::Sender<AgentEvent>,
     msgs: &mut Vec<AgentMsg>,
 ) -> bool {
@@ -2683,15 +2943,27 @@ async fn flush_reads(
         let arg_value = arg_value.clone();
         async move {
             let started = Instant::now();
-            let exec = execute_builtin(&cwd, &name, &arg_value, jobs, mem).await;
-            (exec, started.elapsed().as_millis() as u64)
+            let (exec, image) = execute_agent_tool(&cwd, &name, &arg_value, jobs, mem, vision).await;
+            (exec, image, started.elapsed().as_millis() as u64)
         }
     }))
     .await;
-    for ((call, _), (exec, duration_ms)) in batch.into_iter().zip(results) {
+    let mut attached_images: Vec<ImageAttachment> = Vec::new();
+    for ((call, _), (exec, image, duration_ms)) in batch.into_iter().zip(results) {
+        if let Some(img) = image {
+            attached_images.push(img);
+        }
         if !emit_tool_result(state, ev_tx, call, exec, duration_ms, msgs).await {
             return false;
         }
+    }
+    // OpenAI-compatible backends require every `role: "tool"` reply right after
+    // `tool_calls`, and only support `image_url` inside `role: "user"` turns.
+    if !attached_images.is_empty() {
+        msgs.push(AgentMsg::user_with_images(
+            "Attached image(s) from read_image:".to_string(),
+            attached_images,
+        ));
     }
     true
 }
@@ -2747,18 +3019,28 @@ async fn run_agent(
         for m in state.sessions.history(sid, *budget) {
             msgs.push(AgentMsg {
                 role: if m.role == "assistant" { Role::Assistant } else { Role::User },
-                content: m.content,
+                content: m.content.as_text(),
+                images: vec![],
                 tool_call_id: None,
                 tool_calls: vec![],
             });
         }
     }
-    msgs.push(AgentMsg::user(cfg.task.clone()));
+    let session_user = if cfg.task.trim().is_empty() && !cfg.images.is_empty() {
+        "[image]".to_string()
+    } else {
+        cfg.task.clone()
+    };
+    if cfg.images.is_empty() {
+        msgs.push(AgentMsg::user(cfg.task.clone()));
+    } else {
+        msgs.push(AgentMsg::user_with_images(cfg.task.clone(), cfg.images.clone()));
+    }
 
     let session: Option<SessionTurn> = cfg.session.map(|(sid, budget)| SessionTurn {
         store: state.sessions.clone(),
         id: sid,
-        user: cfg.task.clone(),
+        user: session_user,
         budget,
     });
 
@@ -2903,16 +3185,20 @@ async fn run_agent(
                 let body = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
                     let excerpt: String = body.chars().take(300).collect();
-                    let _ = send(
-                        &ev_tx,
-                        AgentEvent::Error {
-                            message: format!(
-                                "provider '{}' returned {status}: {excerpt}",
-                                res.provider
-                            ),
-                        },
-                    )
-                    .await;
+                    let msg = if req_msgs.iter().any(|m| !m.images.is_empty())
+                        && vision::remote_rejects_vision(status, &body)
+                    {
+                        format!(
+                            "provider '{}' model '{}' does not support image inputs ({status}): {excerpt}",
+                            res.provider, res.model_id
+                        )
+                    } else {
+                        format!(
+                            "provider '{}' returned {status}: {excerpt}",
+                            res.provider
+                        )
+                    };
+                    let _ = send(&ev_tx, AgentEvent::Error { message: msg }).await;
                     state.relay_activity("error");
                     finish = "error";
                     break 'steps;
@@ -3019,7 +3305,7 @@ async fn run_agent(
             }
 
             // Flush pending reads first so results keep the model's order.
-            if !flush_reads(&mut reads, &state, &cfg.cwd, &ev_tx, &mut msgs).await {
+            if !flush_reads(&mut reads, &state, &cfg.cwd, &cfg.vision, &ev_tx, &mut msgs).await {
                 client_gone = true;
                 break 'steps;
             }
@@ -3083,7 +3369,7 @@ async fn run_agent(
                 break 'steps;
             }
         }
-        if !flush_reads(&mut reads, &state, &cfg.cwd, &ev_tx, &mut msgs).await {
+        if !flush_reads(&mut reads, &state, &cfg.cwd, &cfg.vision, &ev_tx, &mut msgs).await {
             client_gone = true;
             break 'steps;
         }
@@ -3278,6 +3564,74 @@ mod tests {
         assert!(!exec.ok);
     }
 
+    #[test]
+    fn read_file_hints_read_image_on_binary_image() {
+        let root = tmp("read-img-hint");
+        std::fs::write(root.join("shot.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let exec = execute_block(&root, "read_file", serde_json::json!({ "path": "shot.png" }));
+        assert!(!exec.ok);
+        assert!(exec.content.contains("read_image"), "{}", exec.content);
+    }
+
+    #[test]
+    fn read_image_rejects_when_model_lacks_vision() {
+        let root = tmp("read-image-novis");
+        std::fs::write(root.join("shot.png"), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+        let local_no = VisionCap::Local {
+            supported: false,
+            model: "Qwen2.5-0.5B".into(),
+        };
+        let (exec, att) = read_image(&root, &serde_json::json!({ "path": "shot.png" }), &local_no);
+        assert!(!exec.ok && att.is_none());
+        assert!(exec.content.contains("does not support vision"));
+
+        let remote_no = VisionCap::Remote {
+            supported: Some(false),
+            model: "studio/text-only".into(),
+        };
+        let (exec, att) = read_image(&root, &serde_json::json!({ "path": "shot.png" }), &remote_no);
+        assert!(!exec.ok && att.is_none());
+        assert!(exec.content.contains("does not support vision"));
+    }
+
+    #[test]
+    fn read_image_loads_valid_png_and_enforces_format_rules() {
+        let root = tmp("read-image-ok");
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        std::fs::write(root.join("shot.png"), png).unwrap();
+        std::fs::write(root.join("shot.webp"), b"RIFF\x00\x00\x00\x00WEBP").unwrap();
+        std::fs::write(root.join("notes.txt"), b"hello").unwrap();
+
+        let local_yes = VisionCap::Local {
+            supported: true,
+            model: "Qwen4-VL".into(),
+        };
+        let (exec, att) = read_image(&root, &serde_json::json!({ "path": "shot.png" }), &local_yes);
+        assert!(exec.ok, "{}", exec.content);
+        let att = att.expect("attachment must be present");
+        assert_eq!(att.mime, "image/png");
+        assert_eq!(att.bytes, png);
+        assert!(att.data_url.starts_with("data:image/png;base64,"));
+
+        // WebP is rejected for local mtmd (stb_image), allowed for remote.
+        let (exec, att) = read_image(&root, &serde_json::json!({ "path": "shot.webp" }), &local_yes);
+        assert!(!exec.ok && att.is_none());
+        assert!(exec.content.contains("webp"), "{}", exec.content);
+
+        let remote_unknown = VisionCap::Remote {
+            supported: None,
+            model: "studio/vl".into(),
+        };
+        let (exec, att) = read_image(&root, &serde_json::json!({ "path": "shot.webp" }), &remote_unknown);
+        assert!(exec.ok && att.is_some());
+
+        // Non-image file is rejected cleanly.
+        let (exec, att) = read_image(&root, &serde_json::json!({ "path": "notes.txt" }), &local_yes);
+        assert!(!exec.ok && att.is_none());
+        assert!(exec.content.contains("not a recognized image"));
+    }
+
     // ---- list_dir / search ----
 
     #[test]
@@ -3428,6 +3782,27 @@ mod tests {
         assert_eq!(rendered[1]["tool_call_id"], "c1");
     }
 
+    #[test]
+    fn remote_and_local_messages_carry_attached_images() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let att = ImageAttachment::from_bytes("image/png", png.clone());
+        let msgs = vec![AgentMsg::user_with_images("what is this?".into(), vec![att])];
+
+        let remote = remote_messages(&msgs);
+        let parts = remote[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "what is this?");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let local = local_messages(&msgs);
+        assert_eq!(local[0].images, vec![png]);
+    }
+
     // ---- registry ----
 
     #[test]
@@ -3474,6 +3849,7 @@ mod tests {
             names,
             vec![
                 "read_file",
+                "read_image",
                 "list_dir",
                 "search",
                 "git_status",
@@ -3761,7 +4137,8 @@ mod tests {
         ];
         let (ev_tx, mut ev_rx) = mpsc::channel(32);
         let mut msgs = Vec::new();
-        assert!(flush_reads(&mut reads, &state, &root, &ev_tx, &mut msgs).await);
+        let vision = VisionCap::Local { supported: false, model: "test".into() };
+        assert!(flush_reads(&mut reads, &state, &root, &vision, &ev_tx, &mut msgs).await);
         assert!(reads.is_empty());
 
         // All three calls are announced first, then results stream back in

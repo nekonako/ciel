@@ -50,6 +50,87 @@ mod tests {
             ("file.gguf".to_string(), None)
         );
     }
+
+    #[test]
+    fn related_files_pulls_all_shards_plus_mmproj() {
+        // Real-world layout: several quant folders, drafts, several projectors.
+        let list = vec![
+            ("mmproj-F16.gguf".to_string(), 10),
+            ("MTP/dflash-Qwen4-Q8_0.gguf".to_string(), 20),
+            ("UD-IQ3_XXS/Qwen4-00002-of-00002.gguf".to_string(), 30),
+            ("UD-IQ3_XXS/Qwen4-00001-of-00002.gguf".to_string(), 31),
+            ("UD-IQ1_S/Qwen4-00001-of-00002.gguf".to_string(), 40),
+        ];
+        let group = super::related_files(&list, "UD-IQ3_XXS/Qwen4-00002-of-00002.gguf");
+        let paths: Vec<&str> = group.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "UD-IQ3_XXS/Qwen4-00001-of-00002.gguf", // loader first
+                "UD-IQ3_XXS/Qwen4-00002-of-00002.gguf",
+                "mmproj-F16.gguf",
+            ]
+        );
+    }
+
+    #[test]
+    fn related_files_prefers_f16_projector() {
+        let list = vec![
+            ("mmproj-BF16.gguf".to_string(), 10),
+            ("mmproj-F16.gguf".to_string(), 11),
+            ("model-Q4_K_M.gguf".to_string(), 30),
+        ];
+        let group = super::related_files(&list, "model-Q4_K_M.gguf");
+        let paths: Vec<&str> = group.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["model-Q4_K_M.gguf", "mmproj-F16.gguf"]);
+    }
+
+    #[test]
+    fn related_files_picking_a_projector_pulls_only_it() {
+        let list = vec![
+            ("mmproj-F16.gguf".to_string(), 10),
+            ("model.gguf".to_string(), 30),
+        ];
+        let group = super::related_files(&list, "mmproj-F16.gguf");
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].0, "mmproj-F16.gguf");
+    }
+
+    #[test]
+    fn related_files_single_file_model_gets_just_the_projector() {
+        let list = vec![
+            ("mmproj-F16.gguf".to_string(), 10),
+            ("MTP/dflash-Q4_K_M.gguf".to_string(), 20),
+            ("model-Q4_K_M.gguf".to_string(), 30),
+        ];
+        let group = super::related_files(&list, "model-Q4_K_M.gguf");
+        let paths: Vec<&str> = group.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["model-Q4_K_M.gguf", "mmproj-F16.gguf"]);
+    }
+
+    #[test]
+    fn related_files_selected_missing_from_tree_still_included() {
+        let list = vec![("UD-Q4/Qwen4-00002-of-00002.gguf".to_string(), 30)];
+        let group = super::related_files(&list, "UD-Q4/Qwen4-00001-of-00002.gguf");
+        let paths: Vec<&str> = group.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["UD-Q4/Qwen4-00001-of-00002.gguf", "UD-Q4/Qwen4-00002-of-00002.gguf"]
+        );
+    }
+
+    #[test]
+    fn related_files_never_mixes_other_quant_folders() {
+        // Same model base name in a different quant folder must not match.
+        let list = vec![
+            ("IQ4_XS/Qwen4-00001-of-00003.gguf".to_string(), 30),
+            ("IQ4_XS/Qwen4-00002-of-00003.gguf".to_string(), 31),
+            ("IQ4_XS/Qwen4-00003-of-00003.gguf".to_string(), 32),
+        ];
+        let group = super::related_files(&list, "IQ4_XS/Qwen4-00002-of-00003.gguf");
+        assert_eq!(group.len(), 3);
+        assert_eq!(group[0].0, "IQ4_XS/Qwen4-00001-of-00003.gguf");
+    }
 }
 
 /// One entry from the repo tree API (files and directories).
@@ -245,7 +326,7 @@ pub async fn files(repo: &str) -> Result<()> {
     println!(
         "\n  {}",
         colors::faint(&format!(
-            "download one with:  ciel pull {repo} <FILE>   (or `ciel pull {repo}` to pick interactively)"
+            "pull the model with:  ciel pull {repo} <FILE>   (shards + mmproj come along; `ciel pull {repo}` picks interactively)"
         ))
     );
     Ok(())
@@ -275,27 +356,152 @@ pub async fn pull(client: &Client, repo_arg: &str, file: Option<&str>) -> Result
     pull_repo(client, &repo, file).await
 }
 
-/// The heart of `ciel pull`: pick the file when needed, download through the
-/// server, then load the fresh model so chat works immediately.
+/// The heart of `ciel pull`: pick the file when needed, then pull every
+/// file the model needs to run — all sibling shards plus the repo's mmproj
+/// projector — and load the model (with its projector) so chat works
+/// immediately. Downloads run one at a time (the server serialises them).
 async fn pull_repo(client: &Client, repo: &str, file: Option<String>) -> Result<()> {
-    let file = match file {
+    let list = list_repo_gguf(repo).await?;
+    let selected = match file {
         Some(f) => f,
-        None => {
-            let list = list_repo_gguf(repo).await?;
-            match list.len() {
-                0 => bail!("no .gguf files found in {repo}"),
-                1 => list[0].0.clone(),
-                _ => choose_file(repo, &list)?,
+        None => match list.len() {
+            0 => bail!("no .gguf files found in {repo}"),
+            1 => list[0].0.clone(),
+            _ => choose_file(repo, &list)?,
+        },
+    };
+    let group = related_files(&list, &selected);
+    if group.len() > 1 {
+        let total: u64 = group.iter().map(|(_, s)| *s).sum();
+        println!(
+            "  {} — {} files, {} total",
+            colors::muted("model needs"),
+            group.len(),
+            human_size(total)
+        );
+    }
+    let mut loader_rel: Option<String> = None;
+    let mut mmproj_rel: Option<String> = None;
+    for (path, _size) in &group {
+        match download(client, repo, path).await? {
+            Some(rel) => {
+                if path.to_ascii_lowercase().contains("mmproj") {
+                    mmproj_rel = Some(rel);
+                } else if loader_rel.is_none() {
+                    loader_rel = Some(rel);
+                }
+            }
+            None => {
+                // Ctrl-C: the server keeps the current file going.
+                println!(
+                    "  {}",
+                    colors::muted("cancelled — run the same pull again to continue")
+                );
+                return Ok(());
             }
         }
-    };
-    match download(client, repo, &file).await? {
-        Some(path) => {
-            load_after_download(client, &path).await;
-            Ok(())
-        }
-        None => Ok(()), // cancelled by the user
     }
+    if let Some(main) = loader_rel {
+        load_after_download(client, &main, mmproj_rel.as_deref()).await;
+    }
+    Ok(())
+}
+
+/// File stem without directory or extension: `a/b/c.gguf` -> `c`.
+fn stem_of(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[..i],
+        _ => name,
+    }
+}
+
+/// Parent directory of a path ("" for root-level files).
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(a, _)| a).unwrap_or("")
+}
+
+/// Parse a split-model stem: `Qwen4-00001-of-00002` -> Some(("Qwen4", 1)).
+pub(crate) fn split_stem(stem: &str) -> Option<(String, u32)> {
+    let of_pos = stem.rfind("-of-")?;
+    let after = &stem[of_pos + 4..];
+    if after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let before = &stem[..of_pos];
+    let dash = before.rfind('-')?;
+    let shard = &before[dash + 1..];
+    if shard.is_empty() || !shard.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((before[..dash].to_string(), shard.parse().ok()?))
+}
+
+/// Shard number for ordering (0 for non-split files).
+pub(crate) fn shard_no(path: &str) -> u32 {
+    split_stem(stem_of(path)).map(|(_, n)| n).unwrap_or(0)
+}
+
+/// The repo's mmproj projector: prefer an F16 file, else the smallest
+/// (the list arrives sorted by size).
+fn pick_mmproj(list: &[(String, u64)]) -> Option<(String, u64)> {
+    let mm: Vec<&(String, u64)> = list
+        .iter()
+        .filter(|(p, _)| p.to_ascii_lowercase().contains("mmproj"))
+        .collect();
+    // `-f16`, not bare `f16`: "mmproj-bf16" also contains "f16".
+    mm.iter()
+        .find(|(p, _)| p.to_ascii_lowercase().contains("-f16"))
+        .map(|e| (*e).clone())
+        .or_else(|| mm.first().map(|e| (*e).clone()))
+}
+
+/// Every GGUF needed to run `selected`: its sibling shards (same directory,
+/// same `-NNNNN-of-MMMMM` base — so other quantisations never mix in),
+/// ordered with the lowest shard (the loader file) first, plus the repo's
+/// mmproj projector when `selected` is the main model. Draft files
+/// (`dflash*`, `mtp*`) and projectors are never expanded further.
+fn related_files(list: &[(String, u64)], selected: &str) -> Vec<(String, u64)> {
+    let sel_lower = stem_of(selected).to_ascii_lowercase();
+    let is_aux = sel_lower.contains("mmproj")
+        || sel_lower.starts_with("dflash")
+        || sel_lower.starts_with("mtp");
+    let sel_parent = parent_of(selected);
+    let sel_split = split_stem(stem_of(selected));
+
+    let mut group: Vec<(String, u64)> = Vec::new();
+    for entry in list {
+        if parent_of(&entry.0) != sel_parent {
+            continue;
+        }
+        let entry_split = split_stem(stem_of(&entry.0));
+        // Siblings share the split *base* but differ in shard number.
+        let same = match (&sel_split, &entry_split) {
+            (Some((a, _)), Some((b, _))) => a == b,
+            _ => stem_of(&entry.0) == stem_of(selected),
+        };
+        if same {
+            group.push(entry.clone());
+        }
+    }
+    if !group.iter().any(|(p, _)| p == selected) {
+        group.push((selected.to_string(), 0));
+    }
+    group.sort_by(|a, b| {
+        shard_no(&a.0)
+            .cmp(&shard_no(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut out = group;
+    if !is_aux {
+        if let Some(m) = pick_mmproj(list) {
+            if !out.iter().any(|(p, _)| *p == m.0) {
+                out.push(m);
+            }
+        }
+    }
+    out
 }
 
 /// `ciel pull` with no arguments — the whole funnel: search -> pick repo ->
@@ -355,8 +561,9 @@ pub async fn funnel(client: &Client) -> Result<()> {
 }
 
 /// Load the freshly downloaded model so the user lands straight in chat.
-async fn load_after_download(client: &Client, path: &str) {
-    match client.load(path).await {
+/// `mmproj` activates the multimodal projector when one was pulled along.
+async fn load_after_download(client: &Client, path: &str, mmproj: Option<&str>) {
+    match client.load_model(path, mmproj).await {
         Ok(v) => {
             let name = v
                 .get("model")

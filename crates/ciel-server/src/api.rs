@@ -176,19 +176,6 @@ pub(crate) fn clamp_max_tokens(requested: Option<usize>, n_ctx: u32) -> usize {
     requested.unwrap_or(512).min(n_ctx.max(1) as usize)
 }
 
-fn build_messages(req: &[ChatMessageReq]) -> std::result::Result<Vec<ChatMessage>, String> {
-    req.iter()
-        .map(|m| {
-            Role::parse(&m.role)
-                .map(|role| ChatMessage {
-                    role,
-                    content: m.content.clone(),
-                })
-                .ok_or_else(|| format!("invalid role: '{}'", m.role))
-        })
-        .collect()
-}
-
 fn stop_vec(field: Option<StopField>) -> Vec<String> {
     field.map(StopField::into_vec).unwrap_or_default()
 }
@@ -307,14 +294,15 @@ fn tool_call_delta(name: &str, arguments: &str) -> ToolCallDelta {
 
 /// GET /health
 ///
-/// Besides liveness, reports the loaded model id and its context window so
-/// clients can show a token meter without parsing /v1/models.
+/// Besides liveness, reports the loaded model id, context window, and vision
+/// capability so clients can adapt without parsing /v1/models.
 pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
     let status = state.engine.status().await.ok();
     Json(serde_json::json!({
         "status": "ok",
         "model": status.as_ref().and_then(|s| s.model_name.clone()),
         "n_ctx": status.as_ref().map(|s| s.n_ctx).unwrap_or(0),
+        "vision": status.as_ref().is_some_and(|s| s.vision),
     }))
 }
 
@@ -385,10 +373,15 @@ pub async fn chat_completions(
     if req.agent.unwrap_or(false) {
         return crate::agent::agent_chat(state, req).await;
     }
-    let mut messages = match build_messages(&req.messages) {
-        Ok(m) => m,
-        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg, "invalid_request_error"),
-    };
+    for m in &req.messages {
+        if Role::parse(&m.role).is_none() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid role: '{}'", m.role),
+                "invalid_request_error",
+            );
+        }
+    }
 
     // ---- shared conversation session (Ciel extension) ----------------
     // When `session` is set the stored history — not the messages the client
@@ -396,6 +389,8 @@ pub async fn chat_completions(
     // page) writes to and reads from the same assistant memory. The request
     // contributes its system prompt (if any, last writer wins) and its last
     // user message as the new turn.
+    let mut effective_req_msgs: Vec<ChatMessageReq> = req.messages.clone();
+    let mut session_user_content: Option<MessageContent> = None;
     let session = {
         let id = req
             .session
@@ -410,7 +405,7 @@ pub async fn chat_completions(
                     .iter()
                     .rev()
                     .find(|m| m.role == "system")
-                    .map(|m| m.content.clone())
+                    .map(|m| m.content.as_text())
                     .filter(|s| !s.trim().is_empty());
                 state.sessions.set_system(id, system);
                 let Some(user) = req.messages.iter().rev().find(|m| m.role == "user") else {
@@ -420,40 +415,42 @@ pub async fn chat_completions(
                         "invalid_request_error",
                     );
                 };
-                let user = user.content.clone();
+                let user_content = user.content.clone();
+                let user_summary = {
+                    let t = user_content.as_text();
+                    if t.trim().is_empty() && user_content.has_images() {
+                        "[image]".to_string()
+                    } else {
+                        t
+                    }
+                };
                 let budget = (state.n_ctx / 2).max(512) as usize;
                 let history = state.sessions.history(id, budget);
-                let mut msgs: Vec<ChatMessage> = Vec::new();
+                let mut msgs: Vec<ChatMessageReq> = Vec::new();
                 if let Some(sys) = state.sessions.get(id).and_then(|s| s.system) {
-                    msgs.push(ChatMessage {
-                        role: Role::System,
-                        content: sys,
+                    msgs.push(ChatMessageReq {
+                        role: "system".to_string(),
+                        content: MessageContent::Text(sys),
                     });
                 }
-                for m in history {
-                    msgs.push(ChatMessage {
-                        role: if m.role == "assistant" {
-                            Role::Assistant
-                        } else {
-                            Role::User
-                        },
-                        content: m.content,
-                    });
-                }
-                msgs.push(ChatMessage {
-                    role: Role::User,
-                    content: user.clone(),
+                msgs.extend(history);
+                msgs.push(ChatMessageReq {
+                    role: "user".to_string(),
+                    content: user_content.clone(),
                 });
-                messages = msgs;
+                effective_req_msgs = msgs;
+                session_user_content = Some(user_content);
                 Some(SessionTurn {
                     store: state.sessions.clone(),
                     id: id.to_string(),
-                    user,
+                    user: user_summary,
                     budget,
                 })
             }
         }
     };
+
+    let has_images = effective_req_msgs.iter().any(|m| m.content.has_images());
 
     // ---- tools / response_format ------------------------------------
     // Validation happens before the model check: bad input is a 4xx
@@ -524,7 +521,27 @@ pub async fn chat_completions(
         None => None,
     };
     if let Some(res) = remote {
-        return remote_chat(state, bytes, &req, res, session, tool_mode).await;
+        if has_images && state.providers.vision_support(&res).await == Some(false) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "model '{}/{}' does not support image inputs",
+                    res.provider, res.model_id
+                ),
+                "invalid_request_error",
+            );
+        }
+        return remote_chat(
+            state,
+            bytes,
+            &req,
+            res,
+            session,
+            session_user_content,
+            tool_mode,
+            has_images,
+        )
+        .await;
     }
 
     let mut grammar_spec = match req.response_format {
@@ -572,28 +589,6 @@ pub async fn chat_completions(
         }
     }
 
-    // `auto` mode: the model is not grammar-constrained (it may also answer
-    // in plain text), so inject the tool manifest into the system prompt.
-    let mut messages = messages;
-    if matches!(tool_mode, ToolMode::Auto) {
-        let manifest = tool_manifest(&tools);
-        if messages.first().map(|m| m.role == Role::System) == Some(true) {
-            messages[0].content = format!("{manifest}\n\n{}", messages[0].content);
-        } else {
-            messages.insert(
-                0,
-                ChatMessage {
-                    role: Role::System,
-                    content: manifest,
-                },
-            );
-        }
-    }
-    let tool_ctx = ToolCtx {
-        mode: tool_mode,
-        names: tool_names,
-    };
-
     let status = match state.engine.status().await {
         Ok(s) => s,
         Err(e) => {
@@ -611,6 +606,36 @@ pub async fn chat_completions(
             "server_error",
         );
     }
+    if has_images && !status.vision {
+        let model_name = status.model_name.as_deref().unwrap_or("current model");
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "model '{model_name}' does not support image inputs (no multimodal projector / mmproj loaded)"
+            ),
+            "invalid_request_error",
+        );
+    }
+
+    let mut messages = Vec::with_capacity(effective_req_msgs.len());
+    for m in &effective_req_msgs {
+        match crate::vision::to_local_message(&state.providers.http, m).await {
+            Ok(msg) => messages.push(msg),
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, &e, "invalid_request_error"),
+        }
+    }
+    if matches!(tool_mode, ToolMode::Auto) {
+        let manifest = tool_manifest(&tools);
+        if messages.first().map(|m| m.role == Role::System) == Some(true) {
+            messages[0].content = format!("{manifest}\n\n{}", messages[0].content);
+        } else {
+            messages.insert(0, ChatMessage::new(Role::System, manifest));
+        }
+    }
+    let tool_ctx = ToolCtx {
+        mode: tool_mode,
+        names: tool_names,
+    };
     let params = GenerationParams {
         temperature: req.temperature.unwrap_or(0.7),
         top_k: req.top_k.unwrap_or(40),
@@ -652,13 +677,16 @@ pub async fn chat_completions(
 /// turn is recorded back into the store. Tool calls pass through natively
 /// (remote backends speak OpenAI `tool_calls`); like the local path, turns
 /// made with tools enabled are not recorded.
+#[allow(clippy::too_many_arguments)]
 async fn remote_chat(
     state: SharedState,
     bytes: axum::body::Bytes,
     req: &ChatCompletionRequest,
     res: Resolved,
     session: Option<SessionTurn>,
+    session_user_content: Option<MessageContent>,
     tool_mode: ToolMode,
+    has_images: bool,
 ) -> Response {
     // Forward the client's JSON with three edits: the remote model id, the
     // session history (when a session is set), and no `session` key.
@@ -681,7 +709,11 @@ async fn remote_chat(
         for m in state.sessions.history(&sess.id, sess.budget) {
             msgs.push(serde_json::json!({ "role": m.role, "content": m.content }));
         }
-        msgs.push(serde_json::json!({ "role": "user", "content": sess.user }));
+        let user_val = session_user_content
+            .as_ref()
+            .and_then(|c| serde_json::to_value(c).ok())
+            .unwrap_or_else(|| serde_json::json!(sess.user));
+        msgs.push(serde_json::json!({ "role": "user", "content": user_val }));
         fwd["messages"] = serde_json::Value::Array(msgs);
     }
     if let Some(obj) = fwd.as_object_mut() {
@@ -713,7 +745,7 @@ async fn remote_chat(
     // answers are, so voice/avatar/CLI keep sharing one memory.
     let record = session.filter(|_| matches!(tool_mode, ToolMode::Off));
 
-    if req.stream.unwrap_or(false) {
+    if req.stream.unwrap_or(false) && status.is_success() {
         // Relay the provider's SSE stream verbatim, accumulating content
         // deltas so the finished turn can be recorded into the session.
         let recorder = Arc::new(Mutex::new(TurnRecorder {
@@ -741,13 +773,28 @@ async fn remote_chat(
             .into_response();
     }
 
-    // Non-streaming: relay the JSON answer and record the turn.
+    // Non-streaming (or failed stream handshake): relay the JSON answer and record the turn.
     let content_type = resp
         .headers()
         .get(header::CONTENT_TYPE)
         .cloned()
         .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/json"));
     let body = resp.bytes().await.unwrap_or_default();
+    if has_images && !status.is_success() {
+        let body_str = String::from_utf8_lossy(&body);
+        if crate::vision::remote_rejects_vision(status, &body_str) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "model '{}/{}' rejected image input: {}",
+                    res.provider,
+                    res.model_id,
+                    body_str.chars().take(300).collect::<String>()
+                ),
+                "invalid_request_error",
+            );
+        }
+    }
     if let Some(sess) = &record {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
             if let Some(text) = v["choices"][0]["message"]["content"].as_str() {
@@ -1170,10 +1217,7 @@ pub async fn legacy_completions(
             .clone()
             .unwrap_or_else(|| "ciel-local".into())
     });
-    let messages = vec![ChatMessage {
-        role: Role::User,
-        content: req.prompt,
-    }];
+    let messages = vec![ChatMessage::new(Role::User, req.prompt)];
 
     let id = request_id();
     let created = now();
@@ -1387,6 +1431,9 @@ pub async fn embeddings(State(state): State<SharedState>, bytes: axum::body::Byt
 pub struct LoadRequest {
     /// Path relative to the models directory, e.g. `org/repo/file.gguf`.
     pub file: String,
+    /// Optional multimodal projector GGUF path relative to the models directory.
+    #[serde(default)]
+    pub mmproj: Option<String>,
 }
 
 /// POST /api/load — load a model from the models directory into the engine.
@@ -1442,8 +1489,43 @@ pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Byt
         }
     };
     let path = state.models_dir.join(rel);
+    let mmproj = match req.mmproj.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(m) => {
+            if !valid_model_file(m) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "`mmproj` must be a relative .gguf path inside the models directory",
+                    "invalid_request_error",
+                );
+            }
+            match match_rel_path(&candidates, m) {
+                PathMatch::Exact(rel) | PathMatch::Unique(rel) => Some(state.models_dir.join(rel)),
+                PathMatch::Ambiguous(mut cands) => {
+                    cands.sort();
+                    let list: Vec<String> = cands.iter().map(|c| format!("`{c}`")).collect();
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        &format!(
+                            "`{m}` matches several mmproj files — be more specific: {}",
+                            list.join(", ")
+                        ),
+                        "invalid_request_error",
+                    );
+                }
+                PathMatch::NotFound => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        &format!("mmproj file `{m}` not found in the models directory"),
+                        "invalid_request_error",
+                    );
+                }
+            }
+        }
+    };
     let cfg = ModelConfig {
         path,
+        mmproj,
         n_ctx: state.n_ctx,
         n_gpu_layers: state.n_gpu_layers,
         cpu_moe: state.cpu_moe,
@@ -1459,6 +1541,7 @@ pub async fn load_model(State(state): State<SharedState>, bytes: axum::body::Byt
             "status": "ok",
             "model": status.model_name,
             "n_ctx": status.n_ctx,
+            "vision": status.vision,
         }))
         .into_response(),
         Err(e) => error_response(

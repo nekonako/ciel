@@ -35,6 +35,15 @@ pub struct Resolved {
     pub api_key: String,
 }
 
+/// Model metadata advertised by a remote provider's `/models` endpoint.
+#[derive(Debug, Clone)]
+struct RemoteModelMeta {
+    id: String,
+    /// `Some(false)` when `/models` explicitly declares text-only / no vision;
+    /// `Some(true)` when vision is declared; `None` when unknown.
+    vision: Option<bool>,
+}
+
 /// One configured provider, with a short-lived cache of its model ids.
 struct Entry {
     base_url: String,
@@ -43,7 +52,7 @@ struct Entry {
     key_env: Option<String>,
     /// Model served when the provider is selected without a model id.
     model: Option<String>,
-    cache: Mutex<Option<(Instant, Vec<String>)>>,
+    cache: Mutex<Option<(Instant, Vec<RemoteModelMeta>)>>,
 }
 
 /// The provider registry. Empty (and inert) unless ciel.toml configures one.
@@ -185,27 +194,43 @@ impl Providers {
         names.sort();
         let mut out = Vec::new();
         for name in names {
-            for id in self.ids(&self.entries[name]).await {
-                out.push((name.clone(), id));
+            for m in self.models(&self.entries[name]).await {
+                out.push((name.clone(), m.id));
             }
         }
         out
     }
 
-    /// Cached model ids of one provider (30 s TTL; a failed refresh falls
+    /// Best-effort capability check from the provider's `/models` metadata.
+    /// Returns `Some(false)` only when the provider explicitly advertised that
+    /// the model lacks vision; `None` means unknown (let the provider decide).
+    pub async fn vision_support(&self, resolved: &Resolved) -> Option<bool> {
+        let entry = self.entries.get(&resolved.provider)?;
+        self.models(entry)
+            .await
+            .into_iter()
+            .find(|m| m.id == resolved.model_id)
+            .and_then(|m| m.vision)
+    }
+
+    async fn ids(&self, entry: &Entry) -> Vec<String> {
+        self.models(entry).await.into_iter().map(|m| m.id).collect()
+    }
+
+    /// Cached model metadata of one provider (30 s TTL; a failed refresh falls
     /// back to the stale cache, then to empty — a listing being unreachable
     /// must never fail a chat request).
-    async fn ids(&self, entry: &Entry) -> Vec<String> {
+    async fn models(&self, entry: &Entry) -> Vec<RemoteModelMeta> {
         {
             let cache = entry.cache.lock().expect("provider cache poisoned");
-            if let Some((at, ids)) = cache.as_ref() {
+            if let Some((at, models)) = cache.as_ref() {
                 if at.elapsed() < LIST_TTL {
-                    return ids.clone();
+                    return models.clone();
                 }
             }
         }
         let url = format!("{}/models", entry.base_url);
-        let ids = match self
+        let models = match self
             .http
             .get(url)
             .bearer_auth(&entry.api_key)
@@ -220,9 +245,11 @@ impl Providers {
                     .map(|arr| {
                         arr.iter()
                             .filter_map(|m| {
-                                m.get("id")
-                                    .and_then(|id| id.as_str())
-                                    .map(str::to_string)
+                                let id = m.get("id").and_then(|id| id.as_str())?.to_string();
+                                Some(RemoteModelMeta {
+                                    id,
+                                    vision: parse_model_vision(m),
+                                })
                             })
                             .collect::<Vec<_>>()
                     })
@@ -230,12 +257,12 @@ impl Providers {
             }
             _ => {
                 let cache = entry.cache.lock().expect("provider cache poisoned");
-                return cache.as_ref().map(|(_, ids)| ids.clone()).unwrap_or_default();
+                return cache.as_ref().map(|(_, models)| models.clone()).unwrap_or_default();
             }
         };
         *entry.cache.lock().expect("provider cache poisoned") =
-            Some((Instant::now(), ids.clone()));
-        ids
+            Some((Instant::now(), models.clone()));
+        models
     }
 
     fn mk(&self, provider: &str, entry: &Entry, model_id: String) -> Resolved {
@@ -246,6 +273,27 @@ impl Providers {
             api_key: entry.api_key.clone(),
         }
     }
+}
+
+/// Inspect optional capability/modality fields from `/models` entries.
+/// Returns `None` when no recognized vision metadata is present.
+fn parse_model_vision(m: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = m.pointer("/capabilities/vision").and_then(serde_json::Value::as_bool) {
+        return Some(b);
+    }
+    if let Some(b) = m.get("vision").and_then(serde_json::Value::as_bool) {
+        return Some(b);
+    }
+    for key in ["/capabilities/input_modalities", "/input_modalities", "/modalities"] {
+        if let Some(arr) = m.pointer(key).and_then(serde_json::Value::as_array) {
+            let has_img = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|s| s.eq_ignore_ascii_case("image") || s.eq_ignore_ascii_case("vision"));
+            return Some(has_img);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

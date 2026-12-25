@@ -14,6 +14,14 @@ pub enum CielError {
     #[error("no model loaded")]
     ModelNotLoaded,
 
+    /// The loaded model does not support the requested capability (e.g. vision).
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
+    /// Caller-supplied input could not be processed (e.g. corrupt image).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     /// The engine thread died or stopped accepting commands.
     #[error("engine thread unavailable")]
     EngineGone,

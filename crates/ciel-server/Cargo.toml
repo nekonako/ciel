@@ -25,6 +25,7 @@ ciel-core = { path = "../ciel-core" }
 ciel-voice = { path = "../ciel-voice" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 tokio.workspace = true
 tokio-stream.workspace = true
 futures-util = "0.3"

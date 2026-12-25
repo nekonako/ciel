@@ -39,6 +39,31 @@ impl Role {
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    /// Optional raw image bytes (PNG, JPEG, BMP, GIF, etc.) attached to this
+    /// message. Processed via llama.cpp's multimodal context when vision is
+    /// available; rejected with [`crate::CielError::Unsupported`] otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Vec<u8>>,
+}
+
+impl ChatMessage {
+    /// Create a plain text chat message with no image attachments.
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// Create a chat message carrying one or more raw encoded images.
+    pub fn with_images(role: Role, content: impl Into<String>, images: Vec<Vec<u8>>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            images,
+        }
+    }
 }
 
 #[cfg(test)]

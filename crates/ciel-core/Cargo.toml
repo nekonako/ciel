@@ -13,7 +13,7 @@ default = []
 cuda = ["llama-cpp-2/cuda"]
 
 [dependencies]
-llama-cpp-2.workspace = true
+llama-cpp-2 = { workspace = true, features = ["mtmd"] }
 llama-cpp-sys-2.workspace = true
 serde.workspace = true
 thiserror.workspace = true

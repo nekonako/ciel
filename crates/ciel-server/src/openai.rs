@@ -72,8 +72,136 @@ impl ChatCompletionRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessageReq {
     pub role: String,
-    /// String content only for now (multimodal arrays are a TODO).
-    pub content: String,
+    /// String or OpenAI multimodal content array (`text` + `image_url`).
+    #[serde(default, deserialize_with = "deserialize_null_content")]
+    pub content: MessageContent,
+}
+
+fn deserialize_null_content<'de, D>(deserializer: D) -> Result<MessageContent, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<MessageContent>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Message `content`: either a plain string or an OpenAI array of content parts.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl Default for MessageContent {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl From<String> for MessageContent {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+impl MessageContent {
+    /// Concatenated text of the message (ignoring `image_url` parts).
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Parts(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    if let ContentPart::Text { text } = p {
+                        if !out.is_empty() && !text.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str(text);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// True if any part is an `image_url`.
+    pub fn has_images(&self) -> bool {
+        match self {
+            Self::Text(_) => false,
+            Self::Parts(parts) => parts
+                .iter()
+                .any(|p| matches!(p, ContentPart::ImageUrl { .. })),
+        }
+    }
+
+    /// All `image_url` strings in order.
+    pub fn image_urls(&self) -> Vec<&str> {
+        match self {
+            Self::Text(_) => Vec::new(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::ImageUrl { image_url } => Some(image_url.url()),
+                    ContentPart::Text { .. } => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// True when the message carries neither non-empty text nor any image.
+    pub fn is_empty(&self) -> bool {
+        self.as_text().trim().is_empty() && !self.has_images()
+    }
+
+    /// Rough token estimate for session budget trimming (avoids counting raw
+    /// base64 image blobs as text tokens).
+    pub fn est_tokens(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len().div_ceil(4),
+            Self::Parts(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text { text } => text.len().div_ceil(4),
+                    ContentPart::ImageUrl { .. } => 512,
+                })
+                .sum(),
+        }
+    }
+}
+
+/// One element of an OpenAI multimodal `content` array.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlSpec },
+}
+
+/// OpenAI `image_url` value: `{"url": "...", "detail": "..."}` or a bare string.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum ImageUrlSpec {
+    Url(String),
+    Object {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+impl ImageUrlSpec {
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Url(u) => u,
+            Self::Object { url, .. } => url,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

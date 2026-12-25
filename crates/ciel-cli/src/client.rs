@@ -164,7 +164,17 @@ impl Client {
 
     /// POST /api/load {file} — load a model file into the engine.
     pub async fn load(&self, file: &str) -> Result<Value> {
-        let resp = self.post("/api/load", &json!({ "file": file })).await?;
+        self.load_model(file, None).await
+    }
+
+    /// POST /api/load {file, mmproj?} — load a model file, optionally
+    /// activating its multimodal projector in the same step.
+    pub async fn load_model(&self, file: &str, mmproj: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "file": file });
+        if let Some(m) = mmproj {
+            body["mmproj"] = json!(m);
+        }
+        let resp = self.post("/api/load", &body).await?;
         self.json_ok(resp).await
     }
 

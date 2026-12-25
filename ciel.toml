@@ -21,7 +21,14 @@ host = "0.0.0.0"          # "127.0.0.1" to listen locally only
 port = 8080
 # Startup model — set the same way as Unsloth Studio's server does
 # (split GGUF: point at the -00001 shard, llama.cpp finds the rest).
-model = "models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+model = "models/Qwen4-35B-A3B/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+# Multimodal projector GGUF for vision input. Required for image support
+# (read_image / vision chat): the base Qwen4 GGUF is text-only, the vision
+# encoder lives in this separate projector file. Auto-detection only works
+# when a single unambiguous `mmproj*.gguf` sits next to the model; with many
+# models sharing models/ it must be set explicitly (as here). This is a real
+# copy of the same HF-cached mmproj-F16.gguf that Unsloth Studio's llama-server loads.
+mmproj = "models/Qwen4-35B-A3B/mmproj-F16.gguf"
 ctx_size = 65000
 n_gpu_layers = 1000
 # Unsloth MoE strategy (llama.cpp --n-cpu-moe): routed expert FFNs -> CPU,

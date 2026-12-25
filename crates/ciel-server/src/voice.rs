@@ -477,19 +477,16 @@ fn generate_answer(
     let history = state.sessions.history(&sid, budget);
     let mut messages: Vec<ChatMessage> = history
         .into_iter()
-        .map(|m| ChatMessage {
-            role: match m.role.as_str() {
+        .map(|m| ChatMessage::new(
+            match m.role.as_str() {
                 "user" => Role::User,
                 "assistant" => Role::Assistant,
                 _ => Role::System,
             },
-            content: m.content,
-        })
+            m.content.as_text(),
+        ))
         .collect();
-    messages.push(ChatMessage {
-        role: Role::User,
-        content: user_text.to_string(),
-    });
+    messages.push(ChatMessage::new(Role::User, user_text));
 
     let params = GenerationParams {
         // Mild sampling + repeat penalty: greedy decoding makes small models

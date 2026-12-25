@@ -39,10 +39,7 @@ async fn generate(
     prompt: &str,
     params: GenerationParams,
 ) -> (String, FinishReason, usize) {
-    let messages = vec![ChatMessage {
-        role: Role::User,
-        content: prompt.into(),
-    }];
+    let messages = vec![ChatMessage::new(Role::User, prompt)];
     let mut rx = engine.generate(messages, params).expect("generate");
     let mut text = String::new();
     let mut finish = FinishReason::Length;
@@ -191,17 +188,11 @@ async fn generate_messages(
 }
 
 fn user(content: &str) -> ChatMessage {
-    ChatMessage {
-        role: Role::User,
-        content: content.into(),
-    }
+    ChatMessage::new(Role::User, content)
 }
 
 fn assistant(content: String) -> ChatMessage {
-    ChatMessage {
-        role: Role::Assistant,
-        content,
-    }
+    ChatMessage::new(Role::Assistant, content)
 }
 
 #[tokio::test]

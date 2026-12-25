@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::openai::ChatMessageReq;
+use crate::openai::{ChatMessageReq, MessageContent};
 
 /// One stored conversation. `system` is the most recently sent system prompt
 /// (last channel wins); `messages` are plain user/assistant turns.
@@ -84,13 +84,9 @@ impl SessionTurn {
     }
 }
 
-/// Rough token estimate: 1 token per ~4 characters (good enough for a budget).
-fn est_tokens(s: &str) -> usize {
-    s.len().div_ceil(4)
-}
-
+/// Rough token estimate: 1 token per ~4 text chars (+ ~512 per image).
 fn est_total(messages: &[ChatMessageReq]) -> usize {
-    messages.iter().map(|m| est_tokens(&m.content)).sum()
+    messages.iter().map(|m| m.content.est_tokens()).sum()
 }
 
 /// The shared session registry. Cheap to clone (Arc inside); the REST
@@ -225,11 +221,11 @@ impl SessionStore {
         let s = map.entry(id.to_string()).or_default();
         s.messages.push(ChatMessageReq {
             role: "user".into(),
-            content: user.to_string(),
+            content: MessageContent::Text(user.to_string()),
         });
         s.messages.push(ChatMessageReq {
             role: "assistant".into(),
-            content: assistant.to_string(),
+            content: MessageContent::Text(assistant.to_string()),
         });
         s.messages = trim(std::mem::take(&mut s.messages), budget);
         s.updated = now_unix();
@@ -317,8 +313,8 @@ mod tests {
         let h = s.history("main", 10_000);
         assert_eq!(h.len(), 4);
         assert_eq!(h[0].role, "user");
-        assert_eq!(h[1].content, "hello");
-        assert_eq!(h[3].content, "fine");
+        assert_eq!(h[1].content.as_text(), "hello");
+        assert_eq!(h[3].content.as_text(), "fine");
         let l = s.list();
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].0, "main");
@@ -337,7 +333,7 @@ mod tests {
         let s = SessionStore::persisted(dir.clone()).unwrap();
         let h = s.history("ciel", 10_000);
         assert_eq!(h.len(), 2);
-        assert_eq!(h[1].content, "hello");
+        assert_eq!(h[1].content.as_text(), "hello");
         assert_eq!(s.get("ciel").unwrap().system.as_deref(), Some("be brief"));
         assert_eq!(s.list().len(), 1);
         // Deletes reach the disk too, so the file does not come back.
@@ -399,7 +395,7 @@ mod tests {
         let h = s.history("main", 3);
         assert!(h.len() <= 4);
         // The newest exchange always survives.
-        assert_eq!(h.last().unwrap().content, "a9");
+        assert_eq!(h.last().unwrap().content.as_text(), "a9");
     }
 
     #[test]

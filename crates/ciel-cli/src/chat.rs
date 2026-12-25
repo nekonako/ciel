@@ -5,12 +5,15 @@
 //! both take the one-shot path with no decoration.
 
 use std::io::{IsTerminal, Write};
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use base64::Engine as _;
+
+
 use crate::{
+    clip::{self, ClipImage},
     client::{Client, ServerEvent},
     colors::{self, paint},
     relay, render,
@@ -174,8 +177,6 @@ async fn stream_reply(
 
     let mut rx = client.chat_stream(body).await?;
     let mut reply = String::new();
-    let mut usage: Option<u64> = None;
-    let started = Instant::now();
     let mut cancelled = false;
 
     // Production rendering when attached to a terminal: a spinner while the
@@ -191,8 +192,6 @@ async fn stream_reply(
     let mut first_token = false;
     // Run id from the agent's `run_start` frame, for Ctrl-C cancellation.
     let mut run_id: Option<String> = None;
-    let mut steps = 0u64;
-    let mut finish = String::new();
     // Activity decoration goes to stderr when piped, so scripts reading
     // stdout get the answer alone; a tty sees everything on stdout.
     let act = |line: String| {
@@ -296,10 +295,7 @@ async fn stream_reply(
                     let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error");
                     act(format!("  {} {msg}", colors::danger("\u{2717}")));
                 }
-                "done" => {
-                    steps = v.get("steps").and_then(Value::as_u64).unwrap_or(0);
-                    finish = v.get("finish").and_then(Value::as_str).unwrap_or("").to_string();
-                }
+                "done" => {}
                 _ => {} // forward-compatible: ignore unknown agent events
             }
             continue;
@@ -326,12 +322,6 @@ async fn stream_reply(
                 std::io::stdout().flush()?;
             }
         }
-        if let Some(tokens) = v
-            .pointer("/usage/completion_tokens")
-            .and_then(Value::as_u64)
-        {
-            usage = Some(tokens);
-        }
     }
 
     // End the last prose segment (the final answer when tools were used).
@@ -348,30 +338,6 @@ async fn stream_reply(
     if !pretty && !reply.trim().is_empty() {
         println!(); // the streamed text had no trailing newline
     }
-    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-    let note = match finish.as_str() {
-        "canceled" => format!("  {}", paint(colors::DANGER, "canceled")),
-        _ => String::new(),
-    };
-    let stats = if steps > 0 {
-        format!(
-            "{} {} steps · {:.1}s{note}",
-            paint(colors::FAINT, "—"),
-            steps,
-            elapsed
-        )
-    } else {
-        match usage {
-            Some(tokens) => format!(
-                "{} {:.1}s · {:.0} tok/s",
-                paint(colors::FAINT, "—"),
-                elapsed,
-                tokens as f64 / elapsed
-            ),
-            None => format!("{} {:.1}s", paint(colors::FAINT, "—"), elapsed),
-        }
-    };
-    eprintln!("{stats}");
     Ok(reply)
 }
 /// Interactive chat session.
@@ -383,69 +349,59 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
     let history_path = history_path();
     let _ = rl.load_history(&history_path);
 
-    let health = client.health().await.ok();
+    let mut health = client.health().await.ok();
     let mut model = health.as_ref().and_then(|h| h.model.clone());
-    print_banner(
-        client.base(),
-        model.as_deref(),
-        health.as_ref().map(|h| h.n_ctx),
-    );
+    let mut n_ctx = health.as_ref().map(|h| h.n_ctx);
 
-    // Preferred model from config: load it when nothing is served yet.
+    // Preferred model from config: load it when nothing is served yet —
+    // resolved before the startup screen so the banner shows the truth.
+    let mut load_error = None;
     if model.is_none() {
         if let Some(preferred) = crate::config::Config::load().ok().and_then(|c| c.model) {
             if preferred.contains('/') {
                 // A `provider/model-id` preference — remote, nothing to
                 // load; the server routes chat requests carrying it.
                 model = Some(preferred);
-                println!(
-                    "  {} {}",
-                    colors::success("using"),
-                    colors::strong(&format!("remote model {}", model.clone().unwrap_or_default()))
-                );
             } else {
                 match client.load(&preferred).await {
                     Ok(v) => {
                         model = v.get("model").and_then(Value::as_str).map(str::to_string);
-                        println!(
-                            "  {} {}",
-                            colors::success("loaded"),
-                            colors::strong(&model.clone().unwrap_or_default())
-                        );
                     }
-                    Err(e) => eprintln!(
-                        "  {} could not auto-load '{}': {e}",
-                        colors::danger("warn"),
-                        preferred
-                    ),
+                    Err(e) => {
+                        load_error = Some(format!("could not auto-load '{preferred}': {e}"))
+                    }
                 }
             }
         }
+        if model.is_some() {
+            // Refresh so the banner (and status strip) know the real ctx.
+            health = client.health().await.ok();
+            n_ctx = health.as_ref().map(|h| h.n_ctx);
+        }
     }
 
-    if opts.session_enabled() {
-        println!(
-            "  {} shared session '{}': the server holds this conversation and it is also visible to the voice daemon and the avatar page",
-            colors::success("note"),
-            opts.session.as_deref().unwrap_or_default().trim()
-        );
-    }
+    let session_label = opts
+        .session_enabled()
+        .then(|| opts.session.as_deref().unwrap_or("").trim().to_string());
+    startup_screen(
+        client.base(),
+        health.is_some(),
+        model.as_deref(),
+        n_ctx,
+        session_label.clone(),
+        load_error.as_deref(),
+    );
 
     let mut messages: Vec<Value> = Vec::new();
     let mut turn_count = 0usize;
+    // Images queued for the next user message (`/image`, dragged paths, @mentions).
+    let mut pending: Vec<Attachment> = Vec::new();
 
     loop {
-        let prompt = match model.as_deref() {
-            Some(m) => {
-                let short = m.rsplit('/').next().unwrap_or(m);
-                format!(
-                    "{}{}",
-                    colors::faint(&format!("[{short}] ")),
-                    paint(colors::PRIMARY, "❯ ")
-                )
-            }
-            None => paint(colors::PRIMARY, "❯ "),
-        };
+        // Clean input: the prompt on its own, no rules, no status strip —
+        // context lives in the startup screen. The single blank line after
+        // each reply (Stream::finish) is the only separator.
+        let prompt = paint(colors::PRIMARY, "> ");
         let mut line = match rl.readline(&prompt) {
             Ok(l) => l,
             Err(ReadlineError::Interrupted) => continue,
@@ -476,19 +432,61 @@ pub async fn repl(client: &Client, opts: &mut ChatOptions) -> Result<()> {
             line = text;
         }
 
+        // A line that is only a path to an image file (drag & drop, copied
+        // file location) attaches instead of being sent as literal text.
+        // Checked before slash commands so absolute paths like /tmp/x.png
+        // are recognized; real commands are never existing image files.
+        if let Some(path) = clip::lone_image_path(&line) {
+            match clip::load_file(&path) {
+                Ok(img) => {
+                    push_attachment(&mut pending, img, path.to_string_lossy().to_string());
+                }
+                Err(e) => eprintln!("  {} {e:#}", colors::danger("error:")),
+            }
+            continue;
+        }
+
         if line.starts_with('/') {
-            match handle_slash(client, &mut messages, &line, turn_count, model.as_deref(), opts).await {
+            match handle_slash(client, &mut messages, &mut pending, &line, turn_count, model.as_deref(), opts).await {
                 Ok(SlashAction::Continue) => {}
-                Ok(SlashAction::Model(m)) => model = Some(m),
+                Ok(SlashAction::Model(m)) => {
+                    model = Some(m);
+                }
                 Ok(SlashAction::Quit) => break,
                 Err(e) => eprintln!("{} {e:#}", colors::danger("error:")),
             }
             continue;
         }
 
-        let _ = rl.add_history_entry(&line);
-        relay::emit_turn("user", &line).await;
-        messages.push(json!({ "role": "user", "content": line }));
+        // `@path` mentions of image files are pulled out and attached; the
+        // rest of the message goes as typed.
+        let line = extract_image_mentions(&line, &mut pending);
+        if !line.is_empty() {
+            let _ = rl.add_history_entry(&line);
+        }
+        // The relay carries text only — note attachments so the avatar/voice
+        // side still sees something happened.
+        let attach_note = if pending.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "[{} image{} attached]",
+                pending.len(),
+                if pending.len() > 1 { "s" } else { "" }
+            )
+        };
+        let display = match (line.is_empty(), attach_note.is_empty()) {
+            (true, false) => attach_note,
+            (false, true) => line.clone(),
+            (false, false) => format!("{line}  {attach_note}"),
+            (true, true) => String::new(),
+        };
+        relay::emit_turn("user", &display).await;
+        messages.push(json!({
+            "role": "user",
+            "content": user_content(&line, &pending),
+        }));
+        pending.clear();
         turn_count += 1;
 
         // With a shared session the server already holds the history, so only
@@ -525,9 +523,120 @@ enum SlashAction {
     Quit,
 }
 
+/// Most images attached to a single message — more just bloats the context.
+const MAX_ATTACHMENTS: usize = 4;
+
+/// An image riding along with the next user message, already encoded as an
+/// OpenAI `image_url` data URL.
+struct Attachment {
+    data_url: String,
+}
+
+fn attachment_from(img: ClipImage) -> Attachment {
+    Attachment {
+        data_url: format!(
+            "data:{};base64,{}",
+            img.format.mime(),
+            base64::engine::general_purpose::STANDARD.encode(&img.bytes)
+        ),
+    }
+}
+
+/// Announce + queue a captured image, enforcing the per-message cap.
+/// Returns whether the image was actually queued.
+fn push_attachment(pending: &mut Vec<Attachment>, img: ClipImage, label: impl Into<String>) -> bool {
+    if pending.len() >= MAX_ATTACHMENTS {
+        println!(
+            "  {} at most {MAX_ATTACHMENTS} images per message",
+            colors::danger("✗")
+        );
+        return false;
+    }
+    let label = label.into();
+    println!(
+        "  {} attached {} ({} · {})",
+        colors::success("📎"),
+        colors::strong(&label),
+        img.format.ext().to_uppercase(),
+        img.human_size()
+    );
+    pending.push(attachment_from(img));
+    true
+}
+
+/// Build the wire `content` for a user message: a plain string when nothing
+/// is attached, an OpenAI multimodal array (`text` + `image_url` parts)
+/// otherwise — exactly what the server's vision path consumes.
+fn user_content(text: &str, images: &[Attachment]) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut parts = vec![json!({ "type": "text", "text": text })];
+    for img in images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": img.data_url },
+        }));
+    }
+    json!(parts)
+}
+
+/// Pull `@path` image-file mentions out of a message: each one that resolves
+/// to a real image is attached and removed from the text; anything else
+/// (emails, prose, code) stays exactly as typed.
+fn extract_image_mentions(line: &str, pending: &mut Vec<Attachment>) -> String {
+    if !line.contains('@') {
+        return line.to_string();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        // Not an @-token start: pass the character through untouched.
+        if chars[i] != '@' || i + 1 >= chars.len() || chars[i + 1].is_whitespace() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Scan the mentioned token: runs to the next whitespace, honouring
+        // backslash-escaped spaces inside it (the shape a terminal leaves
+        // behind when a path containing spaces is dropped).
+        let mut token = String::new();
+        let mut j = i + 1;
+        while j < chars.len() && !chars[j].is_whitespace() {
+            if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == ' ' {
+                token.push(' ');
+                j += 2;
+            } else {
+                token.push(chars[j]);
+                j += 1;
+            }
+        }
+        // Drop one pair of enclosing quotes, if present.
+        let cleaned = if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
+            token[1..token.len() - 1].to_string()
+        } else {
+            token.clone()
+        };
+        // A readable image → attach it and drop the token from the text.
+        // Anything else (unresolvable path, cap reached) stays as typed.
+        let attached = match clip::load_file(&clip::expand_home(&cleaned)) {
+            Ok(img) => push_attachment(pending, img, cleaned.clone()),
+            Err(_) => false,
+        };
+        if !attached {
+            out.push('@');
+            out.push_str(&cleaned);
+        }
+        i = j;
+    }
+    out
+}
+
 async fn handle_slash(
     client: &Client,
     messages: &mut Vec<Value>,
+    pending: &mut Vec<Attachment>,
     line: &str,
     turn_count: usize,
     current_model: Option<&str>,
@@ -543,6 +652,7 @@ async fn handle_slash(
                 ("/help", "show this help"),
                 ("/clear", "reset the conversation and clear the screen"),
                 ("/model [model]", "show, load, or select a remote model"),
+                ("/image [path]", "attach an image — no path: capture the clipboard; path: attach that file"),
                 ("/save [path]", "save the transcript as Markdown"),
                 ("/stats", "conversation statistics"),
                 ("/quit", "leave (also Ctrl-D)"),
@@ -570,7 +680,11 @@ async fn handle_slash(
         "/stats" => {
             let chars: usize = messages
                 .iter()
-                .filter_map(|m| m.get("content").and_then(Value::as_str).map(str::len))
+                .map(|m| {
+                    content_to_markdown(m.get("content").unwrap_or(&Value::Null))
+                        .chars()
+                        .count()
+                })
                 .sum();
             println!(
                 "  {} turns · {} messages · {} chars sent",
@@ -724,6 +838,39 @@ async fn handle_slash(
                 }
             }
         },
+        "/image" => {
+            // The whole remainder of the line is the path — it may contain
+            // spaces (drag & drop leaves quotes or "\\ " escapes behind).
+            let arg = line[cmd.len()..].trim();
+            if arg.is_empty() {
+                // No argument: capture whatever image sits on the system
+                // clipboard (wl-paste / xclip / osascript / powershell).
+                match clip::from_clipboard().await {
+                    Ok(Some(img)) => {
+                        push_attachment(pending, img, "clipboard");
+                    }
+                    Ok(None) => println!(
+                        "  {} nothing image-like on the clipboard — copy an image first, or use `/image <path>`",
+                        colors::muted("·")
+                    ),
+                    Err(e) => println!("  {} {e:#}", colors::danger("✗")),
+                }
+            } else {
+                let cleaned = arg
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(arg)
+                    .replace("\\ ", " ");
+                let path = clip::expand_home(&cleaned);
+                match clip::load_file(&path) {
+                    Ok(img) => {
+                        push_attachment(pending, img, path.to_string_lossy().to_string());
+                    }
+                    Err(e) => println!("  {} {e:#}", colors::danger("✗")),
+                }
+            }
+            Ok(SlashAction::Continue)
+        }
         "/quit" | "/exit" | "/q" => Ok(SlashAction::Quit),
         other => {
             println!("  {} unknown command '{}'", colors::danger("✗"), other);
@@ -732,45 +879,106 @@ async fn handle_slash(
     }
 }
 
-/// Print the welcome banner of an interactive session: one status line for
-/// the server and the loaded model, plus the next actions when nothing is
-/// loaded yet. The shared-session note sells the app's best feature.
-fn print_banner(url: &str, model: Option<&str>, n_ctx: Option<u64>) {
+/// The startup screen: one compact block — version + server, the loaded
+/// model + ctx + session, and a single dim tip line. Nothing repeats in the
+/// REPL; each prompt is just `> `.
+fn startup_screen(
+    url: &str,
+    server_ok: bool,
+    model: Option<&str>,
+    n_ctx: Option<u64>,
+    session: Option<String>,
+    load_error: Option<&str>,
+) {
     println!();
+    let server = if server_ok {
+        format!("{} {}", colors::success("server ✓"), colors::muted(url))
+    } else {
+        format!("{} {}", colors::danger("server ✗"), colors::muted(url))
+    };
     println!(
-        "  {}  {} — terminal chat for local models",
-        colors::primary("✦"),
-        colors::strong("ciel")
-    );
-    println!(
-        "  {} {} {}",
-        colors::faint("server"),
-        colors::success("✓"),
-        colors::muted(url)
+        "  {}  {}",
+        colors::strong(&format!("ciel CLI {}", env!("CARGO_PKG_VERSION"))),
+        server
     );
     match model {
-        Some(m) => match n_ctx {
-            Some(ctx) => println!(
-                "  {} {} {}",
-                colors::faint("model "),
-                colors::strong(m),
-                colors::muted(&format!("(ctx {ctx})"))
-            ),
-            None => println!("  {} {}", colors::faint("model "), colors::strong(m)),
-        },
+        Some(m) => {
+            let mut line = colors::muted(short_model(m)).to_string();
+            if let Some(ctx) = n_ctx.filter(|c| *c > 0) {
+                line.push_str(&format!(
+                    "  {}",
+                    colors::faint(&format!("ctx {}", human_ctx(ctx)))
+                ));
+            }
+            if let Some(s) = &session {
+                line.push_str(&colors::faint(&format!("  session \"{s}\"")));
+            }
+            println!("  {line}");
+        }
         None => println!(
-            "  {} {} — {}",
-            colors::faint("model "),
-            colors::danger("nothing loaded"),
-            colors::muted("`/model` to pick one · `ciel pull` to download one")
+            "  {}  {}",
+            colors::muted("no model loaded"),
+            colors::text("`/model` to pick one")
         ),
+    }
+    if let Some(err) = load_error {
+        println!("  {} {err}", colors::danger("auto-load failed:"));
     }
     println!(
         "  {}",
-        colors::faint("this session is shared with voice + the avatar page")
+        colors::faint("/image clipboard · drop files or @mention paths — /help for commands")
     );
-    println!("  {}", colors::faint("/help for commands · Ctrl-D to quit"));
-    println!();
+}
+
+/// Model name without any `provider/` or folder prefix.
+fn short_model(m: &str) -> &str {
+    m.rsplit('/').next().unwrap_or(m)
+}
+
+/// Context window as a compact label: 32768 → "32k".
+fn human_ctx(n: u64) -> String {
+    if n >= 1024 {
+        format!("{}k", n / 1024)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Message content as plain Markdown text: strings pass through; multimodal
+/// arrays become their text parts plus a note about the attached images.
+fn content_to_markdown(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            let mut images = 0usize;
+            for p in parts {
+                match p.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                text.push(' ');
+                            }
+                            text.push_str(t);
+                        }
+                    }
+                    Some("image_url") => images += 1,
+                    _ => {}
+                }
+            }
+            if images > 0 {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!(
+                    "> 📎 {images} image{} attached",
+                    if images > 1 { "s" } else { "" }
+                ));
+            }
+            text
+        }
+        _ => String::new(),
+    }
 }
 
 /// Write the conversation to `path` as a simple Markdown document.
@@ -780,7 +988,7 @@ fn render_markdown(messages: &[Value], path: &std::path::Path) -> Result<()> {
     doc.push_str("# ciel conversation\n\n");
     for m in messages {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
-        let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+        let content = content_to_markdown(m.get("content").unwrap_or(&Value::Null));
         let title = match role {
             "user" => "you",
             "system" => "system",

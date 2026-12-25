@@ -22,7 +22,7 @@
 //! engine.load(ModelConfig { path: "model.gguf".into(), ..Default::default() }).await?;
 //!
 //! let mut rx = engine.generate(
-//!     vec![ChatMessage { role: Role::User, content: "Hello!".into() }],
+//!     vec![ChatMessage::new(Role::User, "Hello!")],
 //!     Default::default(),
 //! )?;
 //! while let Some(ev) = rx.recv().await {

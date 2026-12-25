@@ -112,6 +112,8 @@ pub struct RemoteProvider {
 #[serde(default)]
 pub struct ServerSection {
     pub model: Option<PathBuf>,
+    /// Optional multimodal vision projector (`mmproj*.gguf`) for the startup model.
+    pub mmproj: Option<PathBuf>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub ctx_size: Option<u32>,

@@ -7,4 +7,5 @@ pub mod memory;
 pub mod openai;
 pub mod providers;
 pub mod sessions;
+pub mod vision;
 pub mod voice;

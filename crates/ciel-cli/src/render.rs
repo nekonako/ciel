@@ -14,20 +14,82 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::colors;
 
-/// Terminal width in columns (fallback 80 when unknown).
-pub fn term_width() -> usize {
-    terminal_size::terminal_size()
-        .map(|(w, _)| usize::from(w.0))
-        .unwrap_or(80)
-        .clamp(24, 240)
+/// Terminal size in (columns, rows), probing every source we can think of.
+///
+/// Order: `$COLUMNS`/`$ROWS` (set by shells and some terminal wrappers),
+/// the `terminal_size` crate (ioctl on stdout/stderr/`/dev/tty`), then a
+/// direct `TIOCGWINSZ` on `/dev/tty`. A source reporting zero — web
+/// terminals and some PTYs come up with an unset window size before the
+/// first resize — is treated as a miss and we keep probing, so we never
+/// silently render at a tiny clamped width.
+fn term_size() -> Option<(usize, usize)> {
+    if let Some(size) = env_size(std::env::var("COLUMNS").ok(), std::env::var("ROWS").ok()) {
+        return Some(size);
+    }
+    if let Some((w, h)) = terminal_size::terminal_size() {
+        let size = (usize::from(w.0), usize::from(h.0));
+        if is_sane(size) {
+            return Some(size);
+        }
+    }
+    ioctl_tty()
 }
 
-/// Terminal height in rows (fallback 24 when unknown).
+fn env_size(cols: Option<String>, rows: Option<String>) -> Option<(usize, usize)> {
+    let cols = cols?.trim().parse().ok()?;
+    let rows = rows?.trim().parse().ok()?;
+    is_sane((cols, rows)).then_some((cols, rows))
+}
+
+/// A zero-sized window (unset PTY size) is a probe miss, not a real size.
+fn is_sane((cols, rows): (usize, usize)) -> bool {
+    cols > 0 && rows > 0
+}
+
+#[repr(C)]
+struct Winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+/// Direct `TIOCGWINSZ` on the controlling terminal — the last-resort probe
+/// when stdout/stderr probes fail or report zero (e.g. stdout piped but the
+/// tty itself is alive, or a pty the caller forgot to size at creation).
+fn ioctl_tty() -> Option<(usize, usize)> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    let file = OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `ws` is a valid pointer-sized struct for the ioctl command.
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            libc::TIOCGWINSZ,
+            &mut ws as *mut Winsize,
+        )
+    };
+    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        Some((usize::from(ws.ws_col), usize::from(ws.ws_row)))
+    } else {
+        None
+    }
+}
+
+/// Terminal width in columns (fallback 80 when truly unknown).
+pub fn term_width() -> usize {
+    term_size().map_or(80, |(cols, _)| cols).clamp(24, 512)
+}
+
+/// Terminal height in rows (fallback 24 when truly unknown).
 pub fn term_height() -> usize {
-    terminal_size::terminal_size()
-        .map(|(_, h)| usize::from(h.0))
-        .unwrap_or(24)
-        .clamp(6, 240)
+    term_size().map_or(24, |(_, rows)| rows).clamp(6, 512)
 }
 
 /// Text emphasis used by the renderer.

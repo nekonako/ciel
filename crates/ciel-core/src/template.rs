@@ -70,14 +70,8 @@ mod tests {
     #[test]
     fn chatml_renders_and_ends_with_assistant_tag() {
         let msgs = vec![
-            ChatMessage {
-                role: Role::System,
-                content: "be nice".into(),
-            },
-            ChatMessage {
-                role: Role::User,
-                content: "hi".into(),
-            },
+            ChatMessage::new(Role::System, "be nice"),
+            ChatMessage::new(Role::User, "hi"),
         ];
         let out = fallback_chatml(&msgs);
         assert!(out.contains("<|im_start|>system\nbe nice<|im_end|>"));

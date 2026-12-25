@@ -14,6 +14,7 @@ mod agent;
 mod assistant;
 mod chat;
 mod client;
+mod clip;
 mod colors;
 mod config;
 mod hub;
@@ -122,7 +123,9 @@ enum Cmd {
     },
 
     /// Download a GGUF model; with no arguments, opens the guided funnel
-    /// (search -> pick repo -> pick file -> download -> load)
+    /// (search -> pick repo -> pick file -> download -> load). Pulling a
+    /// file also pulls everything the model needs to run: its sibling
+    /// shards and the repo's mmproj projector.
     Pull {
         /// Repository (`owner/name`), a full `owner/name/file.gguf` path,
         /// or a search query (omit entirely for the guided funnel)

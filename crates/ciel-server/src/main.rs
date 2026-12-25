@@ -1,6 +1,6 @@
 //! ciel-server — OpenAI-compatible HTTP server for local GGUF models.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ciel_core::engine::{Engine, ModelConfig};
@@ -25,6 +25,12 @@ struct Args {
     /// later at runtime via `POST /api/load` (or the app's Model hub).
     #[arg(long)]
     model: Option<PathBuf>,
+
+    /// Path to a multimodal vision projector GGUF (`mmproj*.gguf`) for the
+    /// startup model. Optional: when omitted, the model's directory is
+    /// checked for an unambiguous matching `mmproj*.gguf`.
+    #[arg(long)]
+    mmproj: Option<PathBuf>,
 
     /// Start with no local model at all — overrides `model` in ciel.toml.
     /// The app's remote-model flow uses this so the brain stays empty
@@ -180,7 +186,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = if args.no_model {
         None
     } else {
-        args.model.or_else(|| fs.model.clone())
+        args.model.clone().or_else(|| fs.model.clone())
+    };
+    let mmproj = if args.no_model {
+        None
+    } else {
+        startup_mmproj(
+            args.mmproj.clone(),
+            args.model.as_deref(),
+            fs.model.as_deref(),
+            fs.mmproj.clone(),
+        )
     };
     let host = args
         .host
@@ -273,6 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = model {
         let cfg = ModelConfig {
             path,
+            mmproj,
             n_ctx: ctx_size,
             n_gpu_layers,
             cpu_moe,
@@ -300,9 +317,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[ciel] loading model {} ...", cfg.path.display());
         let status = engine.load(cfg).await?;
         println!(
-            "[ciel] model '{}' loaded (ctx={})",
+            "[ciel] model '{}' loaded (ctx={}, vision={})",
             status.model_name.as_deref().unwrap_or("?"),
-            status.n_ctx
+            status.n_ctx,
+            if status.vision { "on" } else { "off" }
         );
     } else {
         println!("[ciel] no startup model — load one with POST /api/load or the app's Model hub");
@@ -421,4 +439,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+/// Projector for the startup load. An explicit `--mmproj` always wins.
+/// Otherwise the config's projector pairs with the config's model — when
+/// `--model` overrides it with a different file, the config's mmproj is
+/// dropped and the engine auto-detects one beside the chosen model
+/// (otherwise picking a small model would try to load the big model's
+/// projector).
+fn startup_mmproj(
+    cli_mmproj: Option<PathBuf>,
+    cli_model: Option<&Path>,
+    cfg_model: Option<&Path>,
+    cfg_mmproj: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(m) = cli_mmproj {
+        return Some(m);
+    }
+    match cli_model {
+        // `--model` pins a model: keep the config's projector only when it
+        // pairs with the same model (equal paths).
+        Some(m) if cfg_model == Some(m) => cfg_mmproj,
+        Some(_) => None,
+        None => cfg_mmproj,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_mmproj_pairs_config_projector_only_with_its_own_model() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        // Explicit CLI flag always wins.
+        assert_eq!(
+            startup_mmproj(p("/x/mmproj.gguf"), None, None, p("/cfg/mmproj.gguf")),
+            p("/x/mmproj.gguf")
+        );
+        // No CLI model: the config pair stands.
+        assert_eq!(
+            startup_mmproj(
+                None,
+                None,
+                Some(Path::new("/cfg/model.gguf")),
+                p("/cfg/mmproj.gguf")
+            ),
+            p("/cfg/mmproj.gguf")
+        );
+        // CLI model equal to the config's: keep the config's projector.
+        assert_eq!(
+            startup_mmproj(
+                None,
+                Some(Path::new("/cfg/model.gguf")),
+                Some(Path::new("/cfg/model.gguf")),
+                p("/cfg/mmproj.gguf")
+            ),
+            p("/cfg/mmproj.gguf")
+        );
+        // CLI model differs (the picker's choice): the config's projector is
+        // dropped — the engine auto-detects beside the chosen file.
+        assert_eq!(
+            startup_mmproj(
+                None,
+                Some(Path::new("/models/SmolLM2.gguf")),
+                Some(Path::new("/cfg/model.gguf")),
+                p("/cfg/mmproj.gguf")
+            ),
+            None
+        );
+    }
 }
