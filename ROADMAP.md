@@ -149,9 +149,11 @@ the tool loop until the model stops calling tools, errors, or is canceled.
       session recording.
 - [x] **B — CLI renderer** — Claude-Code-style activity lines inline in the
       chat stream, y/n approval prompts, Ctrl-C cancels the run (not the REPL).
-- [x] **C — write tools + policy** — `write_file`/`edit_file` pause on the
-      approval gate while reads run automatically (agent-root sandboxed, 1 MiB
-      cap). `run_bash` still to come.
+- [x] **C — write tools + policy** — `write_file`/`edit_file`/`run_bash` pause
+      on the approval gate while reads run automatically (agent-root sandboxed,
+      1 MiB cap). `run_bash` runs bash (sh fallback) with a root-contained
+      `cwd`, a wall-clock timeout that kills the command, and a 32 KiB output
+      cap; stdout/stderr and the exit code go back to the model.
 - [x] **D — relay wiring** — the loop pushes activity cues (thinking /
       using_tool / writing / debugging / error / idle) to the avatar param
       relay through the voice crate's bridge, so the face watches agent work
