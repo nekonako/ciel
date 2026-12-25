@@ -30,6 +30,9 @@
 #
 
 MODEL ?= models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+# "explicit" when the user pinned MODEL (command line / env), "auto" otherwise.
+# auto -> serve/smoke/assistant open the interactive model picker (scripts/pick-model.sh).
+MODEL_PICKED := $(if $(filter command line environment override,$(origin MODEL)),explicit,auto)
 PORT ?= 8080
 URL ?= http://127.0.0.1:$(PORT)
 VOICE_MODELS ?= models/voice
@@ -153,7 +156,7 @@ ifeq ($(GPU),0)
 export CUDA_VISIBLE_DEVICES :=
 endif
 
-.PHONY: help doctor test check e2e smoke verify release serve get cli run \
+.PHONY: help doctor test check e2e smoke verify release serve get models cli run \
        voice voice-selftest voice-selftest-llm voice-models kws-models voice-status voice-listen voice-run voice-backend voice-doctor say \
        avatar-install avatar-server avatar-dev avatar-e2e \
        assistant assistant-stop assistant-status
@@ -192,14 +195,14 @@ test: ## Unit + integration tests (model-gated tests skip; CPU-only unless TEST_
 check: ## cargo check across the workspace (all targets)
 	cargo check --workspace --all-targets
 
-e2e: ## Full test suite against a real GGUF model (MODEL=... to override)
-	@test -f $(MODEL) || { echo "missing model: $(MODEL) — pick MODEL=... or run: make get"; exit 1; }
+e2e: ## Full test suite against a real GGUF model (MODEL=... to override; see 'make models')
+	@test -f $(MODEL) || { echo "missing model: $(MODEL) — run 'make models' to list local models, then: make e2e MODEL=<path>"; exit 1; }
 	CIEL_TEST_MODEL=$(MODEL) cargo test --workspace -- --test-threads=1
 
-smoke: release ## Boot the server, roundtrip it through the CLI, tear down (GPU=0 for CPU-only)
-	@test -f $(MODEL) || { echo "missing model: $(MODEL)"; exit 1; }
-	@set -e; \
-	./target/release/ciel-server --model $(MODEL) --port $(PORT) & SERVER=$$!; \
+smoke: release ## Boot the server, roundtrip it through the CLI, tear down (picks a model interactively; GPU=0 for CPU-only)
+	@model=$$(bash scripts/pick-model.sh "$(MODEL)" $(MODEL_PICKED)) || exit 1; \
+	set -e; \
+	./target/release/ciel-server --model "$$model" --port $(PORT) & SERVER=$$!; \
 	trap 'kill $$SERVER 2>/dev/null; wait $$SERVER 2>/dev/null || true' EXIT; \
 	echo "[smoke] waiting for $(URL)/health"; \
 	for i in $$(seq 1 60); do curl -sf $(URL)/health >/dev/null 2>&1 && break; sleep 1; done; \
@@ -212,8 +215,13 @@ verify: test e2e voice-selftest ## Full automated suite: unit + e2e + voice self
 release: ## Build optimized binaries (server + CLI). GPU=1 adds CUDA (Linux only)
 	cargo build --release -p ciel-server -p ciel-cli $(if $(filter 1,$(GPU)),--features ciel-core/cuda,)
 
-serve: release ## Run the server (PORT=..., MODEL=... to override)
-	./target/release/ciel-server --model $(MODEL) --port $(PORT)
+serve: release ## Run the server — interactive model picker (MODEL=... to skip it, PORT=... to change port)
+	@model=$$(bash scripts/pick-model.sh "$(MODEL)" $(MODEL_PICKED)) || exit 1; \
+	echo "[ciel] model: $$model"; \
+	./target/release/ciel-server --model "$$model" --port $(PORT)
+
+models: ## List local GGUF models with their sizes
+	@find -L models -type f -name '*.gguf' ! -path 'models/voice/*' -exec du -hL -- {} + | sort -k2
 
 get: ## Download a model from Hugging Face (REPO=... FILE=...)
 	@{ [ -n "$(REPO)" ] && [ -n "$(FILE)" ]; } || { echo "usage: make get REPO=<hf-repo> FILE=<file.gguf> — e.g. make get REPO=unsloth/SmolLM2-135M-Instruct-GGUF FILE=SmolLM2-135M-Instruct-Q4_K_M.gguf"; exit 1; }

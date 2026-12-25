@@ -10,11 +10,15 @@
 #   scripts/assistant.sh --status   show what is running
 #   scripts/assistant-stop.sh       stop everything
 #
-# Env overrides: MODEL, PORT, RELAY_PORT, PAGE_PORT, VOICE_MODELS,
+# Env overrides: MODEL (unset = interactive model picker), PORT, RELAY_PORT, PAGE_PORT, VOICE_MODELS,
 #                VOICE_WS_PORT, SESSION, SKIP_BUILD=1, GPU, GPU_MIN_FREE_MB
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# No MODEL pinned -> interactive picker (falls back to the default without a tty).
+if [ -z "${MODEL:-}" ]; then
+  MODEL="$(bash scripts/pick-model.sh models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf auto)" || { printf '[assistant] model selection failed\n' >&2; exit 1; }
+fi
 MODEL=${MODEL:-models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf}
 PORT=${PORT:-8080}
 RELAY_PORT=${RELAY_PORT:-8790}
