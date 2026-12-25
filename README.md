@@ -256,6 +256,11 @@ and stop-sequence trimming.
 - **Structured output & tools**: `response_format` and forced `tool_choice` compile JSON Schemas
   to GBNF grammars applied as a sampler mask; `auto` mode injects a deterministic tool manifest
   into the system prompt and parses the `{"name", "arguments"}` envelope from the reply.
+- **Agent**: a chat turn (`"agent": true`) runs a tool loop — the model can read
+  files, search, and write/edit within an agent root (writes pause on an approval
+  prompt), with no step limit. The loop pushes activity cues (thinking, using_tool,
+  writing, idle, …) to the avatar param relay (`[voice] avatar` in ciel.toml), so
+  the rendered face watches the agent work from any channel.
 - **Voice**: `ciel-voice` links `sherpa-onnx` with the `shared` feature (mode `shared`).
   With `--avatar [ws://host:port/]` (on `run` or `say`) each synthesized sentence — plus the
   `[emotion]` tag parsed from the model reply — is forwarded to the `ciel-avatar` parameter

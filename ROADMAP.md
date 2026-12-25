@@ -152,8 +152,11 @@ the tool loop until the model stops calling tools, errors, or is canceled.
 - [x] **C — write tools + policy** — `write_file`/`edit_file` pause on the
       approval gate while reads run automatically (agent-root sandboxed, 1 MiB
       cap). `run_bash` still to come.
-- [ ] **D — relay wiring** — activity events into the shared session so the
-      avatar face watches the agent work (see Phase 4 item).
+- [x] **D — relay wiring** — the loop pushes activity cues (thinking /
+      using_tool / writing / debugging / error / idle) to the avatar param
+      relay through the voice crate's bridge, so the face watches agent work
+      from any channel (CLI, page, voice). Enable with `[voice] avatar` in
+      ciel.toml; no relay configured = silent no-op.
 
 ## Explicitly out of scope (for now)
 
