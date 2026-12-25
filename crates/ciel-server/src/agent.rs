@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
@@ -70,7 +70,7 @@ use crate::providers::Resolved;
 use crate::sessions::SessionTurn;
 
 /// Assistant turns generated per run before it gives up.
-const DEFAULT_MAX_STEPS: usize = 12;
+const DEFAULT_MAX_STEPS: usize = 16;
 const MAX_STEPS_CAP: usize = 64;
 
 /// Per-tool output ceilings — the context window is a shared resource.
@@ -99,6 +99,8 @@ You are Ciel, the user's assistant.
 You have tools to inspect the user's repository — read files, list directories, search the codebase, check git state.
 Use them whenever a question involves files or code; answer directly otherwise and never invent file contents.
 Call one tool at a time and keep arguments precise.
+Narrate briefly: before starting and between tool batches, say in one short sentence what you are doing and why — the user watches your activity live and should never be left guessing.
+Work efficiently: you have a limited step budget, so prefer targeted reads over broad exploration, skip obviously irrelevant files, and always keep the last step for the final answer. If you are warned that steps are running low, stop exploring and answer with what you have.
 When you have the answer, reply in plain prose — no JSON envelope.";
 
 // ---------- request ----------
@@ -408,14 +410,30 @@ fn resolve_within(root: &Path, arg: &str) -> Result<PathBuf, String> {
 /// Dispatch one tool call. The caller checks `name` against the registry;
 /// anything unknown gets an error result rather than a panic.
 pub(crate) async fn execute_builtin(root: &Path, name: &str, args: &serde_json::Value) -> ToolExec {
+    // The file tools are synchronous walkers; run them on the blocking pool
+    // so a slow tree never stalls a tokio worker — and `duration_ms` reflects
+    // the tool's own work, not runtime queue wait.
     match name {
-        "read_file" => read_file(root, args),
-        "list_dir" => list_dir(root, args),
-        "search" => search(root, args),
+        "read_file" => blocking_tool(root, args, read_file).await,
+        "list_dir" => blocking_tool(root, args, list_dir).await,
+        "search" => blocking_tool(root, args, search).await,
         "git_status" => git(root, &["status", "--porcelain=v1", "--branch"]).await,
         "git_diff" => git_diff(root, args).await,
         other => err(&format!("unknown tool: {other}")),
     }
+}
+
+/// Run a sync builtin on the blocking pool, mapping JoinError to a tool error.
+async fn blocking_tool(
+    root: &Path,
+    args: &serde_json::Value,
+    f: fn(&Path, &serde_json::Value) -> ToolExec,
+) -> ToolExec {
+    let root = root.to_path_buf();
+    let args = args.clone();
+    tokio::task::spawn_blocking(move || f(&root, &args))
+        .await
+        .unwrap_or_else(|e| err(&format!("tool task failed: {e}")))
 }
 
 fn read_file(root: &Path, args: &serde_json::Value) -> ToolExec {
@@ -501,7 +519,12 @@ fn list_dir(root: &Path, args: &serde_json::Value) -> ToolExec {
 
 /// Directories never walked into by `search` (build output and VCS metadata
 /// drown real hits).
-const SEARCH_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
+const SEARCH_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "models", "dist"];
+
+/// Hard wall-clock budget for one `search` call. A pathological tree (huge
+/// vendored data dirs, slow mounts) must never stall an agent step forever;
+/// past the deadline the partial result is returned as truncated.
+const SEARCH_TIME_BUDGET: Duration = Duration::from_secs(8);
 
 fn search(root: &Path, args: &serde_json::Value) -> ToolExec {
     let query = match args.get("query").and_then(serde_json::Value::as_str).map(str::trim) {
@@ -520,8 +543,13 @@ fn search(root: &Path, args: &serde_json::Value) -> ToolExec {
     let mut hits: Vec<String> = Vec::new();
     let mut bytes = 0usize;
     let mut truncated = false;
+    let started = Instant::now();
 
     'outer: while let Some(dir) = stack.pop() {
+        if started.elapsed() > SEARCH_TIME_BUDGET {
+            truncated = true;
+            break 'outer;
+        }
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(_) => continue,
@@ -1189,13 +1217,28 @@ async fn run_agent(
             break;
         }
 
+        // Transient budget warning — shown to the model for this turn only,
+        // never recorded in history, so it stops burning steps on exploration.
+        let remaining = cfg.max_steps.saturating_sub(step);
+        let mut req_msgs = msgs.clone();
+        if remaining <= 2 && step > 1 {
+            let note = if remaining == 0 {
+                "[ciel] This is your last step. Stop exploring and write your final answer now with what you have.".to_string()
+            } else {
+                format!("[ciel] Step budget: {remaining} step(s) left. Stop exploring and write your final answer now with what you have.")
+            };
+            req_msgs.push(AgentMsg::user(note));
+        }
+
         // ---- one assistant turn ----
         let (content, calls): (String, Vec<ToolCallRec>) = match &remote {
             None => {
-                let mut params = GenerationParams::default();
-                params.temperature = cfg.temperature;
-                params.max_tokens = clamp_max_tokens(Some(2048), cfg.n_ctx);
-                let mut rx = match state.engine.generate(local_messages(&msgs), params) {
+                let params = GenerationParams {
+                    temperature: cfg.temperature,
+                    max_tokens: clamp_max_tokens(Some(2048), cfg.n_ctx),
+                    ..Default::default()
+                };
+                let mut rx = match state.engine.generate(local_messages(&req_msgs), params) {
                     Ok(rx) => rx,
                     Err(e) => {
                         let _ = send(&ev_tx, AgentEvent::Error { message: format!("engine: {e}") })
@@ -1250,7 +1293,7 @@ async fn run_agent(
             Some(res) => {
                 let body = serde_json::json!({
                     "model": res.model_id,
-                    "messages": remote_messages(&msgs),
+                    "messages": remote_messages(&req_msgs),
                     "tools": native_tools,
                     "tool_choice": "auto",
                     "stream": false,
@@ -1458,6 +1501,104 @@ async fn run_agent(
         }
     }
 
+    // ---- budget exhausted without an answer: force one wrap-up turn ----
+    // The user must always get a report, even if the model spent every step
+    // exploring. This turn carries no tools, so no further calls are possible.
+    if finish == "max_steps" && !client_gone {
+        let mut req_msgs = msgs.clone();
+        req_msgs.push(AgentMsg::user(
+            "[ciel] Step budget exhausted. Based on everything you have gathered, write the final answer for the user now — plain prose, no tool calls."
+                .to_string(),
+        ));
+        let mut forced = String::new();
+        let mut failed = false;
+        match &remote {
+            None => {
+                let params = GenerationParams {
+                    temperature: cfg.temperature,
+                    max_tokens: clamp_max_tokens(Some(1024), cfg.n_ctx),
+                    ..Default::default()
+                };
+                match state.engine.generate(local_messages(&req_msgs), params) {
+                    Ok(mut rx) => loop {
+                        tokio::select! {
+                            ev = rx.recv() => match ev {
+                                Some(GenEvent::Token { piece }) => {
+                                    forced.push_str(&piece);
+                                    if !send(&ev_tx, AgentEvent::Text { text: piece }).await {
+                                        client_gone = true;
+                                        break;
+                                    }
+                                }
+                                Some(GenEvent::Done { .. }) => break,
+                                Some(GenEvent::Error { message }) => {
+                                    let _ = send(&ev_tx, AgentEvent::Error { message }).await;
+                                    failed = true;
+                                    break;
+                                }
+                                None => break,
+                            },
+                            _ = cancel_rx.changed() => {
+                                if *cancel_rx.borrow_and_update() {
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    Err(_) => failed = true,
+                }
+            }
+            Some(res) => {
+                let body = serde_json::json!({
+                    "model": res.model_id,
+                    "messages": remote_messages(&req_msgs),
+                    "stream": false,
+                    "temperature": cfg.temperature,
+                });
+                let url = format!("{}/chat/completions", res.base_url);
+                let sent = state
+                    .providers
+                    .http
+                    .post(&url)
+                    .bearer_auth(&res.api_key)
+                    .json(&body)
+                    .send()
+                    .await;
+                match sent {
+                    Ok(resp) => {
+                        if !resp.status().is_success() {
+                            failed = true;
+                        } else {
+                            let text = resp.text().await.unwrap_or_default();
+                            match serde_json::from_str::<serde_json::Value>(&text) {
+                                Ok(v) => {
+                                    forced = v["choices"][0]["message"]["content"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string()
+                                }
+                                Err(_) => failed = true,
+                            }
+                        }
+                    }
+                    Err(_) => failed = true,
+                }
+                if !failed
+                    && !forced.is_empty()
+                    && !send(&ev_tx, AgentEvent::Text { text: forced.clone() }).await
+                {
+                    client_gone = true;
+                }
+            }
+        }
+        if !failed && !client_gone && !forced.trim().is_empty() {
+            if let Some(sess) = &session {
+                sess.record(&forced);
+            }
+            finish = "answer";
+        }
+    }
+
     if !client_gone {
         let _ = send(&ev_tx, AgentEvent::Done { steps, finish }).await;
     }
@@ -1586,6 +1727,22 @@ mod tests {
         let empty = tmp("list-empty");
         let exec = execute_block(&empty, "list_dir", serde_json::json!({}));
         assert_eq!(exec.content, "(empty directory)");
+    }
+
+    #[test]
+    fn search_real_repo_stays_within_budget() {
+        // Regression guard: the workspace holds multi-GB model artifacts and
+        // build trees; search must skip heavy dirs and stay fast.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let t = Instant::now();
+        let out = search(root, &serde_json::json!({ "query": "#[test]" }));
+        let took = t.elapsed();
+        eprintln!("search over the real repo: {took:?}, truncated={}", out.truncated);
+        assert!(out.ok);
+        assert!(took < Duration::from_secs(10), "search took {took:?}");
     }
 
     #[test]
