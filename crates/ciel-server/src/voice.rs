@@ -264,9 +264,6 @@ fn pipeline_loop(
     };
     let wake_gated = kws.is_some();
     let mut kws_stream = kws.as_ref().map(|k| k.stream());
-    // While TTS is speaking, the mic hears the assistant's own voice; wake
-    // hits from that echo must not open the gate (self-wake loop).
-    let mut tts_busy = false;
     let mut window: Vec<f32> = Vec::new();
     // Freshness of the last wake-word hit: a completed VAD segment is only
     // transcribed when a wake word fired within active_timeout_secs before it.
@@ -325,9 +322,12 @@ fn pipeline_loop(
                 s.accept_waveform(cfg.target_sample_rate as i32, &win);
                 k.decode_ready(s);
                 if let Some(res) = k.poll(s) {
-                    if tts_busy {
-                        tracing::debug!(keyword = %res.keyword, "kws wake ignored (assistant speaking)");
-                    } else {
+                    // No "assistant speaking" busy guard here: speak() blocks
+                    // this single-threaded loop, so the KWS poller can never
+                    // observe a busy state (echo self-wake is bounded by the
+                    // wake_recent expiry instead). If playback ever becomes
+                    // async, reintroduce the flag around the speak() call.
+                    {
                         let now = Instant::now();
                         tracing::info!(keyword = %res.keyword, json = %res.json, "kws wake hit");
                         wake_recent = Some(now);
@@ -430,11 +430,9 @@ fn pipeline_loop(
                     Ok(answer) if !answer.is_empty() => {
                         tracing::info!(%answer, "reply");
                         emit(serde_json::json!({ "type": "reply", "text": answer }));
-                        tts_busy = true;
                         if let Some(tts) = &tts {
                             speak(&answer, tts, settings, emit, emit_audio);
                         }
-                        tts_busy = false;
                     }
                     Ok(_) => {
                         emit(serde_json::json!({ "type": "error", "message": "empty answer" }));
