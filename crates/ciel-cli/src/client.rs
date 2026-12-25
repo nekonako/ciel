@@ -65,6 +65,14 @@ pub struct LocalFile {
     pub modified: i64,
 }
 
+/// One stored conversation from `GET /api/sessions`.
+#[derive(Debug)]
+pub struct SessionInfo {
+    pub id: String,
+    pub turns: u64,
+    pub updated: u64,
+}
+
 impl Client {
     pub fn new(base: &str) -> Result<Client> {
         let http = reqwest::Client::builder()
@@ -108,6 +116,30 @@ impl Client {
             }
         }
         Ok(out)
+    }
+
+    /// GET /api/sessions — stored conversations, newest activity first.
+    pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        let resp = self.get("/api/sessions").await?;
+        let v: Value = self.json_ok(resp).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("sessions").and_then(Value::as_array) {
+            for s in arr {
+                out.push(SessionInfo {
+                    id: s.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    turns: s.get("turns").and_then(Value::as_u64).unwrap_or(0),
+                    updated: s.get("updated").and_then(Value::as_u64).unwrap_or(0),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// DELETE /api/sessions/{id} — drop one stored conversation.
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
+        let resp = self.delete(&format!("/api/sessions/{id}")).await?;
+        self.json_ok(resp).await?;
+        Ok(())
     }
 
     /// GET /v1/models — every model the server can serve. Remote-provider

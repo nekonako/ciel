@@ -124,6 +124,11 @@ pub struct ServerSection {
     /// Wake-word (KWS) sensitivity for /voice. Lower = more sensitive
     /// (0.05 default; try 0.02 for quiet mics, 0.15+ against noise).
     pub kws_threshold: Option<f32>,
+    /// Directory where conversation sessions persist across restarts
+    /// (one JSON file per session id). Default:
+    /// ~/.local/share/ciel/sessions. An empty string disables disk
+    /// persistence (memory only).
+    pub sessions_dir: Option<PathBuf>,
 }
 
 /// `[voice]` — read by the `ciel-voice` binary (every subcommand).

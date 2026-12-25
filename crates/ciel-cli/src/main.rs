@@ -31,7 +31,7 @@ use config::Config;
 /// Subcommand names, for the bare-prompt shorthand (`ciel "hello"`).
 const SUBCOMMANDS: &[&str] = &[
     "chat", "agent", "models", "test", "ls", "load", "unload", "hub", "files", "pull",
-    "config", "assistant", "pick-model", "start", "stop", "status", "setup", "help",
+    "config", "assistant", "pick-model", "start", "stop", "status", "setup", "sessions", "help",
 ];
 
 #[derive(Parser)]
@@ -84,6 +84,13 @@ enum Cmd {
 
     /// Check server connectivity, models, and library size
     Test,
+
+    /// List the conversations stored on the server (they survive restarts)
+    Sessions {
+        /// Delete the session with this id instead of listing
+        #[arg(long, value_name = "ID")]
+        delete: Option<String>,
+    },
 
     /// List GGUF files in the server's models directory
     Ls,
@@ -437,6 +444,49 @@ async fn run(cli: Cli) -> Result<()> {
                     colors::faint(&rel_time(f.modified))
                 );
             }
+            Ok(())
+        }
+
+        Cmd::Sessions { delete } => {
+            if let Some(id) = delete {
+                client.delete_session(&id).await?;
+                println!("{} deleted session '{}'", colors::success("\u{2713}"), id);
+                return Ok(());
+            }
+            let sessions = client.sessions().await?;
+            if sessions.is_empty() {
+                println!(
+                    "{}",
+                    colors::muted("no sessions yet — just chat; `ciel` records the conversation")
+                );
+                return Ok(());
+            }
+            let wid = sessions
+                .iter()
+                .map(|s| s.id.chars().count())
+                .max()
+                .unwrap_or(2)
+                .min(40);
+            println!(
+                "  {} {} {}",
+                colors::faint(&colors::left("TURNS", 6)),
+                colors::faint(&colors::left("SESSION", wid)),
+                colors::faint("UPDATED")
+            );
+            for s in sessions {
+                let id_cell = colors::left(&ellipsis(&s.id, wid), wid);
+                println!(
+                    "  {} {} {}",
+                    colors::muted(&colors::left(&s.turns.to_string(), 6)),
+                    colors::strong(&id_cell),
+                    colors::faint(&rel_time(s.updated as i64))
+                );
+            }
+            println!();
+            println!(
+                "{}",
+                colors::faint("resume one with: ciel chat --session <id>")
+            );
             Ok(())
         }
 

@@ -1760,13 +1760,16 @@ pub async fn download_model(
 
 // ---------- shared sessions ----------
 
-/// GET /api/sessions — list stored conversations with their turn counts.
+/// GET /api/sessions — list stored conversations with their turn counts,
+/// newest activity first.
 async fn list_sessions(State(state): State<SharedState>) -> Json<serde_json::Value> {
     let sessions: Vec<serde_json::Value> = state
         .sessions
         .list()
         .into_iter()
-        .map(|(id, turns)| serde_json::json!({ "id": id, "turns": turns }))
+        .map(|(id, turns, updated)| {
+            serde_json::json!({ "id": id, "turns": turns, "updated": updated })
+        })
         .collect();
     Json(serde_json::json!({ "sessions": sessions }))
 }

@@ -135,6 +135,17 @@ struct Args {
     /// Default: server.voice_session in ciel.toml, else "ciel".
     #[arg(long)]
     voice_session: Option<String>,
+
+    /// Directory where conversation sessions persist across restarts, one
+    /// JSON file per session id. Default: server.sessions_dir in ciel.toml,
+    /// else ~/.local/share/ciel/sessions.
+    #[arg(long)]
+    sessions_dir: Option<PathBuf>,
+
+    /// Keep sessions in memory only — nothing is written to disk and
+    /// restarts start fresh (overrides sessions_dir).
+    #[arg(long)]
+    no_session_store: bool,
 }
 
 #[tokio::main]
@@ -210,6 +221,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         voice_wake
     };
     let voice_lang = args.voice_lang.or_else(|| fs.voice_lang.clone());
+    // Session persistence: --no-session-store (or an empty
+    // server.sessions_dir in ciel.toml) keeps sessions in memory only;
+    // otherwise every session is one JSON file that survives restarts.
+    let sessions_dir = if args.no_session_store {
+        None
+    } else {
+        let dir = args
+            .sessions_dir
+            .or_else(|| fs.sessions_dir.clone())
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join(".local/share/ciel/sessions")
+            });
+        if dir.as_os_str().is_empty() { None } else { Some(dir) }
+    };
     let voice_session = args
         .voice_session
         .or_else(|| fs.voice_session.clone())
@@ -268,6 +294,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut state = ApiState::new(engine, models_dir);
+    // Conversation sessions persist to disk (one JSON file per session id)
+    // so `ciel chat --session <id>` resumes after a restart. Fall back to
+    // memory-only when the directory cannot be prepared — a broken data
+    // dir must never keep the server from starting.
+    if let Some(dir) = sessions_dir {
+        match ciel_server::sessions::SessionStore::persisted(dir.clone()) {
+            Ok(store) => {
+                println!("[ciel] sessions persist in {}", dir.display());
+                state.sessions = store;
+            }
+            Err(e) => eprintln!(
+                "[ciel] warning: sessions stay in memory only ({} not writable: {e})",
+                dir.display()
+            ),
+        }
+    } else {
+        println!("[ciel] sessions: memory only (--no-session-store)");
+    }
     // Runtime settings reused by POST /api/load for models fetched later.
     state.n_ctx = ctx_size;
     state.n_gpu_layers = n_gpu_layers;
