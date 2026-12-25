@@ -49,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -114,6 +114,21 @@ const WEB_SEARCH_MAX_RESULTS: usize = 10;
 const WEB_SEARCH_TEXT_CAP: usize = 24 * 1024;
 const DDG_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const DDG_LITE_ENDPOINT: &str = "https://lite.duckduckgo.com/lite/";
+
+/// A configured search provider (ciel.toml `[web_search]`). When set, the
+/// web_search tool queries its JSON endpoint instead of scraping
+/// DuckDuckGo — for datacenter IPs DDG answers with a bot challenge.
+#[derive(Debug, Clone)]
+pub struct WebSearchProvider {
+    /// SearXNG-compatible base URL, queried as `{endpoint}?q=..&format=json`.
+    pub endpoint: String,
+    /// Optional bearer token for providers that want one.
+    pub api_key: Option<String>,
+}
+
+/// Provider override, set once at startup from ciel.toml. `None` = default
+/// DuckDuckGo scraping.
+static WEB_SEARCH_PROVIDER: OnceLock<WebSearchProvider> = OnceLock::new();
 
 /// Background-job ceilings: per-stream capture, default/returned tail, and
 /// wall-clock bounds in seconds (a background job is unattended, so it gets
@@ -1375,10 +1390,85 @@ async fn fetch_ddg(
     Ok(if lite { parse_ddg_lite(&html) } else { parse_ddg_html(&html) })
 }
 
-/// Search DuckDuckGo and hand the model title + URL + snippet per hit.
-/// The primary HTML endpoint is tried first; the lightweight one is the
-/// fallback when the primary errors out or serves an empty (challenged)
-/// page. No API key, no browser — option 1 of the web-access design.
+/// Query a configured SearXNG-compatible JSON endpoint. `{endpoint}` must
+/// contain `{query}` or be a base URL — `?q=` is appended. `format=json`
+/// makes SearXNG emit `{"results": [{"title", "url", "content"}, ...]}`.
+async fn fetch_search_provider(
+    provider: &WebSearchProvider,
+    query: &str,
+) -> Result<Vec<SearchHit>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(WEB_SEARCH_TIMEOUT)
+        .user_agent(FETCH_USER_AGENT)
+        .build()
+        .map_err(|e| format!("client error: {e}"))?;
+    let url = format!("{}?q={}&format=json", provider.endpoint, urlencode(query));
+    let mut req = client.get(&url);
+    if let Some(key) = &provider.api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status} from search provider"));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("reading body failed: {e}"))?;
+    let cap = bytes.len().min(WEB_SEARCH_BODY_CAP);
+    let hits = parse_provider_json(&bytes[..cap])?;
+    Ok(hits)
+}
+
+/// Parse a SearXNG-shaped JSON body into search hits. Tolerates missing
+/// fields: `content` is the snippet, `title`/`url` are required.
+fn parse_provider_json(body: &[u8]) -> Result<Vec<SearchHit>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let results = value
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("no \"results\" array in response")?;
+    let mut hits = Vec::new();
+    for r in results {
+        let title = r.get("title").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+        let url = r.get("url").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+        if url.is_empty() || !url.starts_with("http") {
+            continue;
+        }
+        let snippet = r.get("content").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+        hits.push(SearchHit {
+            title: collapse_ws(title),
+            url: url.to_string(),
+            snippet: collapse_ws(snippet),
+        });
+    }
+    Ok(hits)
+}
+
+/// Percent-encode a query string value (space -> %20, keep unreserved).
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Search DuckDuckGo (or the configured provider) and hand the model
+/// title + URL + snippet per hit. DuckDuckGo needs no API key, no browser —
+/// option 1 of the web-access design — with the lightweight endpoint as
+/// fallback. When ciel.toml sets `[web_search] endpoint`, that provider
+/// replaces DuckDuckGo entirely (useful when DDG answers datacenter IPs
+/// with a bot challenge).
+pub fn set_web_search_provider(provider: WebSearchProvider) {
+    let _ = WEB_SEARCH_PROVIDER.set(provider);
+}
+
 async fn web_search(args: &serde_json::Value) -> ToolExec {
     let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("").trim();
     if query.is_empty() {
@@ -1389,6 +1479,15 @@ async fn web_search(args: &serde_json::Value) -> ToolExec {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(WEB_SEARCH_DEFAULT_RESULTS as u64)
         .clamp(1, WEB_SEARCH_MAX_RESULTS as u64) as usize;
+
+    // Configured provider wins over DuckDuckGo scraping.
+    if let Some(provider) = WEB_SEARCH_PROVIDER.get() {
+        return match fetch_search_provider(provider, query).await {
+            Ok(hits) => finish_search(query, hits, max),
+            Err(e) => err(&format!("web_search: provider failed: {e}")),
+        };
+    }
+
     let client = match reqwest::Client::builder()
         .timeout(WEB_SEARCH_TIMEOUT)
         .user_agent(FETCH_USER_AGENT)
@@ -1407,8 +1506,19 @@ async fn web_search(args: &serde_json::Value) -> ToolExec {
     }
     let hits = match result {
         Ok(h) => h,
-        Err(e) => return err(&format!("web_search: {e}")),
+        Err(e) => {
+            return err(&format!(
+                "web_search: {e} — DuckDuckGo may be blocking this server; \
+                 set [web_search] endpoint in ciel.toml to a SearXNG instance"
+            ))
+        }
     };
+    finish_search(query, hits, max)
+}
+
+/// Format search hits into the tool output the model sees, capped at
+/// [`WEB_SEARCH_TEXT_CAP`].
+fn finish_search(query: &str, hits: Vec<SearchHit>, max: usize) -> ToolExec {
     let hits: Vec<SearchHit> = hits.into_iter().take(max).collect();
     if hits.is_empty() {
         return ToolExec {
@@ -3708,6 +3818,45 @@ mod tests {
     }
 
     // ---- web_search ----
+
+    #[test]
+    fn provider_json_parses_searxng_shape() {
+        let body = br#"{"results": [
+            {"title": "Tokio - Rust", "url": "https://docs.rs/tokio", "content": "A runtime."},
+            {"title": "No url", "content": "skipped"},
+            {"title": "Bad", "url": "javascript:alert(1)", "content": "skipped"}
+        ]}"#;
+        let hits = parse_provider_json(body).expect("parses");
+        assert_eq!(hits.len(), 1, "url-less and non-http hits are skipped");
+        assert_eq!(hits[0].url, "https://docs.rs/tokio");
+        assert_eq!(hits[0].snippet, "A runtime.");
+        // Missing "results" array is an error, not a panic.
+        assert!(parse_provider_json(b"{}").is_err());
+        assert!(parse_provider_json(b"not json").is_err());
+    }
+
+    #[test]
+    fn urlencode_escapes_query_values() {
+        assert_eq!(urlencode("rust tokio"), "rust%20tokio");
+        assert_eq!(urlencode("a&b=c"), "a%26b%3Dc");
+        assert_eq!(urlencode("safe-_.~1"), "safe-_.~1");
+    }
+
+    #[test]
+    fn finish_search_formats_and_caps() {
+        let hits = vec![SearchHit {
+            title: "T".into(),
+            url: "https://x.dev".into(),
+            snippet: "s".into(),
+        }];
+        let out = finish_search("q", hits, 5);
+        assert!(out.ok);
+        assert!(out.content.contains("1. T"));
+        assert!(out.content.contains("https://x.dev"));
+        // No hits at all -> friendly empty result, not an error.
+        let empty = finish_search("q", vec![], 5);
+        assert!(empty.ok && empty.content.contains("no results"));
+    }
 
     #[tokio::test]
     async fn web_search_requires_a_query() {

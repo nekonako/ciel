@@ -65,6 +65,17 @@ voice_lang = "en"                 # "auto" = detect per utterance
 # default = "studio"   # serve requests that name no model while nothing
 #                      # is loaded locally (a loaded local model always wins)
 
+# ----------------------------------------------------------------------------
+# Web search for the agent's web_search tool (optional)
+# ----------------------------------------------------------------------------
+# Default: DuckDuckGo scraping — no API key, no account, no config needed.
+# It can be blocked from datacenter/server IPs; in that case point this at
+# any SearXNG instance (or anything speaking the same shape):
+#
+# [web_search]
+# endpoint = "https://search.example.org/search"   # {query} is appended
+# api_key = "..."                                   # optional bearer token
+
 [providers.studio]
 base_url = "http://127.0.0.1:8888/v1"
 # Never commit the key: point this at an environment variable and export it

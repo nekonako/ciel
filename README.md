@@ -261,9 +261,11 @@ and stop-sequence trimming.
   to GBNF grammars applied as a sampler mask; `auto` mode injects a deterministic tool manifest
   into the system prompt and parses the `{"name", "arguments"}` envelope from the reply.
 - **Agent**: a chat turn (`"agent": true`) runs a tool loop — the model can read
-  files, search, fetch web pages (`fetch_url`), write/edit, and run shell
-  commands within an agent root (writes and `run_bash` pause on an approval
-  prompt), with no step limit. Conversations persist server-side, so a session
+  files, search, web-search + fetch pages (`web_search`, `fetch_url`),
+  git history/commits, write/edit, and run shell commands within an agent
+  root (writes and `run_bash` pause on an approval prompt), with no step
+  limit. Cross-session memory (`remember`/`recall`/`forget`) and REST
+  (`/api/memory`) keep durable facts across restarts. Conversations persist server-side, so a session
   (`ciel chat --session <id>`) resumes after a restart.
   The loop pushes activity cues (thinking, using_tool, writing, idle, …) to the
   avatar param relay (`[voice] avatar` in ciel.toml), so

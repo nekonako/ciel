@@ -162,6 +162,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One config file for the whole setup; flags win over it, file over defaults.
     let file = ciel_voice::file_config::load(args.config.as_deref());
     let fs = &file.server;
+    // Optional search provider override for the agent's web_search tool:
+    // without it, DuckDuckGo scraping (no API key) is used.
+    if let Some(endpoint) = file
+        .web_search
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        println!("[ciel] web_search provider: {endpoint}");
+        ciel_server::agent::set_web_search_provider(ciel_server::agent::WebSearchProvider {
+            endpoint: endpoint.to_string(),
+            api_key: file.web_search.api_key.clone(),
+        });
+    }
     let model = if args.no_model {
         None
     } else {

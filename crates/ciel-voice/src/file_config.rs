@@ -62,10 +62,26 @@ pub struct FileConfig {
     pub server: ServerSection,
     pub voice: VoiceSection,
     pub provider: ProviderSection,
+    /// `[web_search]` — search provider for the agent's web_search tool.
+    #[serde(default)]
+    pub web_search: WebSearchSection,
     /// `[providers.<name>]` — named remote backends, e.g.
     /// `[providers.studio]`. Chat requests whose `model` resolves to one are
     /// forwarded there instead of running on the local engine.
     pub providers: std::collections::HashMap<String, RemoteProvider>,
+}
+
+/// `[web_search]` — where the agent's web_search tool looks things up.
+/// Defaults to keyless DuckDuckGo scraping; set `endpoint` to a
+/// SearXNG-compatible JSON search when DDG blocks the server's IP.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WebSearchSection {
+    /// SearXNG base URL, queried as `{endpoint}?q=<query>&format=json`.
+    /// Example: `"http://127.0.0.1:8081/search"` for a local SearXNG.
+    pub endpoint: Option<String>,
+    /// Optional bearer token (SearXNG ignores it; some frontends want one).
+    pub api_key: Option<String>,
 }
 
 /// `[provider]` — routing defaults for the remote backends in `[providers]`.
