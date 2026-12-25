@@ -56,6 +56,10 @@ pub struct ApiState {
     /// `server.moe_cache_mib = "auto"`: size the cache from the free VRAM
     /// at load time instead of a fixed MiB.
     pub moe_cache_auto: bool,
+    /// Avatar relay bridge (ciel.toml `[voice] avatar`): the agent loop
+    /// pushes activity cues here so the avatar face watches agent work
+    /// from any channel. `None` = no relay configured (or bridge dead).
+    pub avatar_tx: Option<std::sync::mpsc::Sender<ciel_voice::avatar::Outbox>>,
 }
 
 impl ApiState {
@@ -76,6 +80,17 @@ impl ApiState {
             kv_q8: false,
             moe_cache_mib: 0,
             moe_cache_auto: false,
+            avatar_tx: None,
+        }
+    }
+
+    /// Push a lifecycle cue to the avatar relay (Phase D): "thinking" |
+    /// "writing" | "using_tool" | "debugging" | "error" | "idle". No-op
+    /// when no relay is configured; never blocks (unbounded channel, and
+    /// the bridge thread drops jobs silently while the relay is down).
+    pub fn relay_activity(&self, activity: &str) {
+        if let Some(tx) = &self.avatar_tx {
+            let _ = tx.send(ciel_voice::avatar::Outbox::activity("ciel", activity));
         }
     }
 }
@@ -1967,5 +1982,66 @@ mod tests {
             match_rel_path(&cands, "file.gguf"),
             PathMatch::Ambiguous(_)
         ));
+    }
+
+    /// Minimal stand-in for the avatar param relay: accepts ws connections
+    /// and collects every text frame a controller (the bridge) pushes.
+    async fn fake_relay() -> (std::net::SocketAddr, tokio::sync::broadcast::Receiver<String>) {
+        let (tx, _rx) = tokio::sync::broadcast::channel::<String>(16);
+        let tx = Arc::new(tx);
+        let relay_tx = tx.clone();
+        let app = axum::Router::new().fallback(move |ws: axum::extract::ws::WebSocketUpgrade| {
+            let tx = relay_tx.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if let axum::extract::ws::Message::Text(t) = msg {
+                            let _ = tx.send(t.to_string());
+                        }
+                    }
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let rx = tx.subscribe();
+        (addr, rx)
+    }
+
+    /// Phase D: a configured avatar relay receives the agent loop's
+    /// activity cues through the shared voice-crate bridge.
+    #[tokio::test]
+    async fn relay_activity_pushes_cues_through_the_bridge() {
+        let (addr, mut rx) = fake_relay().await;
+        let mut state = ApiState::new(Engine::spawn().unwrap(), std::env::temp_dir());
+
+        // Without a relay configured the cue is a silent no-op.
+        state.relay_activity("thinking");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        // Wire the bridge to the fake relay, exactly like main.rs does.
+        let bridge = ciel_voice::avatar::spawn(format!("ws://{addr}/"), true);
+        state.avatar_tx = Some(bridge.sender());
+
+        state.relay_activity("using_tool");
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("bridge must deliver within 5s")
+            .expect("relay sender is alive");
+        let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({ "event": { "channel": "ciel", "activity": "using_tool" } })
+        );
+
+        // Dropping every sender lets the bridge thread drain and exit.
+        state.avatar_tx = None;
+        drop(bridge);
     }
 }

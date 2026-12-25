@@ -114,8 +114,9 @@ struct RunConfig {
 
 // ---------- events ----------
 
-/// One SSE frame of a run. Clients render these; the avatar relay will too
-/// (Phase D: activity events drive the face).
+/// One SSE frame of a run. Clients render these, and the loop pushes a
+/// matching activity cue to the avatar relay as it runs (Phase D), so the
+/// face watches the agent from any channel.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -1248,8 +1249,11 @@ async fn run_agent(
             client_gone = true;
             break;
         }
+        // Phase D: the avatar face watches the run from any channel.
+        state.relay_activity("thinking");
 
         let req_msgs = msgs.clone();
+        let mut wrote_text = false; // first prose delta flips the face to "writing"
 
         // ---- one assistant turn ----
         let (content, calls): (String, Vec<ToolCallRec>) = match &remote {
@@ -1264,6 +1268,7 @@ async fn run_agent(
                     Err(e) => {
                         let _ = send(&ev_tx, AgentEvent::Error { message: format!("engine: {e}") })
                             .await;
+                        state.relay_activity("error");
                         finish = "error";
                         break 'steps;
                     }
@@ -1274,6 +1279,10 @@ async fn run_agent(
                     tokio::select! {
                         ev = rx.recv() => match ev {
                             Some(GenEvent::Token { piece }) => {
+                                if !wrote_text {
+                                    wrote_text = true;
+                                    state.relay_activity("writing");
+                                }
                                 text.push_str(&piece);
                                 if !send(&ev_tx, AgentEvent::Text { text: piece }).await {
                                     client_gone = true;
@@ -1300,6 +1309,7 @@ async fn run_agent(
                 }
                 if let Some(m) = gen_err {
                     let _ = send(&ev_tx, AgentEvent::Error { message: m }).await;
+                    state.relay_activity("error");
                     finish = "error";
                     break 'steps;
                 }
@@ -1339,6 +1349,7 @@ async fn run_agent(
                             },
                         )
                         .await;
+                        state.relay_activity("error");
                         finish = "error";
                         break 'steps;
                     }
@@ -1357,6 +1368,7 @@ async fn run_agent(
                         },
                     )
                     .await;
+                    state.relay_activity("error");
                     finish = "error";
                     break 'steps;
                 }
@@ -1370,6 +1382,7 @@ async fn run_agent(
                             },
                         )
                         .await;
+                        state.relay_activity("error");
                         finish = "error";
                         break 'steps;
                     }
@@ -1419,11 +1432,12 @@ async fn run_agent(
                 // The remote path is non-streaming, so the whole answer
                 // arrives at once — emit it as a single text delta so every
                 // client renders it like a local generation.
-                if !content.is_empty()
-                    && !send(&ev_tx, AgentEvent::Text { text: content.clone() }).await
-                {
-                    client_gone = true;
-                    break 'steps;
+                if !content.is_empty() {
+                    state.relay_activity("writing");
+                    if !send(&ev_tx, AgentEvent::Text { text: content.clone() }).await {
+                        client_gone = true;
+                        break 'steps;
+                    }
                 }
 
                 (content, calls)
@@ -1458,6 +1472,7 @@ async fn run_agent(
                 client_gone = true;
                 break 'steps;
             }
+            state.relay_activity("using_tool");
 
             // Approval gate: read-only tools run automatically; write tools
             // pause for the user's explicit yes unless auto-approve is on.
@@ -1514,6 +1529,10 @@ async fn run_agent(
                 client_gone = true;
                 break 'steps;
             }
+            if !exec.ok {
+                // A failed tool means the model is about to try another way.
+                state.relay_activity("debugging");
+            }
             let mut fed = exec.content;
             if exec.truncated {
                 fed.push_str("\n[output truncated]");
@@ -1524,6 +1543,11 @@ async fn run_agent(
 
     if !client_gone {
         let _ = send(&ev_tx, AgentEvent::Done { steps, finish }).await;
+    }
+    // The face settles back to neutral unless the run errored (an "error"
+    // cue keeps its preset until the renderer's staleness timer takes over).
+    if finish != "error" {
+        state.relay_activity("idle");
     }
     // ev_tx drops here: the HTTP stream ends with `data: [DONE]`, and any
     // in-flight engine generation aborts with the dropped rx.

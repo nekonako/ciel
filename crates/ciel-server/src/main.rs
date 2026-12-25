@@ -295,6 +295,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              which is not set — remote requests will fail until it is exported"
         );
     }
+    // Avatar relay (ciel.toml `[voice] avatar`, same key the voice daemon
+    // reads): the agent loop pushes activity cues through this bridge so the
+    // avatar face watches agent work from any channel — CLI, page or voice.
+    // The bridge thread outlives this scope: it exits once every sender is
+    // dropped, and the state below holds one for the process lifetime.
+    if let Some(url) = file.voice.avatar_url() {
+        let bridge = ciel_voice::avatar::spawn(url.clone(), true);
+        state.avatar_tx = Some(bridge.sender());
+        drop(bridge);
+        println!("[ciel] avatar relay: {url} (agent activity)");
+    }
     let state: SharedState = Arc::new(state);
     let kws_threshold = args.kws_threshold.or(fs.kws_threshold);
     let voice_settings = ciel_server::voice::VoiceSettings {
