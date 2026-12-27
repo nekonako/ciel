@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "UserPromptSubmit": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "MessageDisplay": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "Stop": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ],
+    "StopFailure": [
+      { "matcher": "*", "hooks": [ { "type": "http", "url": "http://127.0.0.1:8791/phase", "timeout": 5, "name": "ciel-avatar" } ] }
+    ]
+  }
+}

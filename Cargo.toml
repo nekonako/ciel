@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["avatar"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
